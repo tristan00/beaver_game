@@ -73,7 +73,12 @@ fn choose(
     stand_in: Query<(Entity, &BeaverSprite), With<StandIn>>,
     mut cam: Query<(Entity, &mut Camera, Option<&RenderLayers>), With<PortraitCam>>,
 ) {
-    let want = hud.as_ref().and_then(|h| match h.page() { Some(crate::hud::Page::Beaver(id)) => Some(id.0), _ => None });
+    let cand = hud.as_ref().and_then(|h| match h.detail() { Some(crate::hud::Detail::Candidate(id)) => Some(id), _ => None });
+    let want = hud.as_ref().and_then(|h| match h.detail() {
+        Some(crate::hud::Detail::Beaver(id)) => Some(id.0),
+        Some(crate::hud::Detail::Candidate(id)) => Some(u64::MAX - id.0),
+        _ => None,
+    });
     if focus.0 != want {
         focus.0 = want;
     }
@@ -103,15 +108,20 @@ fn choose(
     }
     let Some(id) = den else { return };
     let s = &sim.0;
-    let bid = sim::colony::BeaverId(id);
-    let features = s.colony.looks_of(bid);
-    let (pose, look, age) = match s.colony.beaver(bid) {
-        Some(b) => (Pose::Rest, look_of(s, bid), b.age_days),
-        None => (Pose::Idle, Look::default(), sim::colony::ADULT_DAYS),
+    let (features, pose, look, age) = if let Some(req) = cand.and_then(|rid| s.society.get(rid)) {
+        (req.candidate.looks.clone(), Pose::Idle, Look::default(), req.candidate.age_days)
+    } else {
+        let bid = sim::colony::BeaverId(id);
+        let features = s.colony.looks_of(bid);
+        let (pose, look, age) = match s.colony.beaver(bid) {
+            Some(b) => (Pose::Rest, look_of(s, bid), b.age_days),
+            None => (Pose::Idle, Look::default(), sim::colony::ADULT_DAYS),
+        };
+        (features, pose, look, age)
     };
     commands.spawn((
         StandIn,
-        BeaverSprite { id, pose, load: None, yaw: 0.0, wet: false, look, features: features.clone() },
+        BeaverSprite { id, pose, load: None, yaw: 0.0, slope: Vec2::ZERO, wet: false, kit: super::kit_factor(age), look, features: features.clone() },
         Transform::from_translation(AT).with_scale(Vec3::splat(BEAVER_SIZE * age_scale_days(age) * looks_size(&features))),
         Visibility::Inherited,
         Propagate(RenderLayers::layer(LAYER)),
@@ -134,8 +144,8 @@ impl Shot {
             Pose::Carry => Shot { side: 0.35, dist: 3.4, up: 1.2, aim: 0.9, ahead: 0.0 },
             Pose::Forage => Shot { side: 1.1, dist: 3.4, up: 1.2, aim: 0.9, ahead: 0.2 },
             Pose::Watch => Shot { side: 0.6, dist: 3.4, up: 1.2, aim: 0.9, ahead: 0.0 },
-            Pose::Swim => Shot { side: 0.4, dist: 3.0, up: 0.7, aim: 0.25, ahead: 0.0 },
-            Pose::Gnaw | Pose::Dig | Pose::Work | Pose::Mend | Pose::Handle => Shot { side: 1.1, dist: 3.0, up: 1.1, aim: 0.55, ahead: 0.35 },
+            Pose::Swim | Pose::Push => Shot { side: 0.4, dist: 3.0, up: 0.7, aim: 0.25, ahead: 0.0 },
+            Pose::Gnaw | Pose::Buck | Pose::Dig | Pose::Work | Pose::Mend | Pose::Handle => Shot { side: 1.1, dist: 3.0, up: 1.1, aim: 0.55, ahead: 0.35 },
             _ => Shot { side: 0.6, dist: 2.8, up: 1.0, aim: 0.5, ahead: 0.0 },
         }
     }

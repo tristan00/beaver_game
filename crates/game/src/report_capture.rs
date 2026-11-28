@@ -161,10 +161,10 @@ fn capture(mut frame: Local<u32>, cli: Res<Cli>, sim: Res<Sim>, mut clock: ResMu
         std::fs::create_dir_all(dir).expect("create report directory");
         canopy.0 = shot != 0 && shot != 14;
         hud.overlay = match shot {
-            2 => Some(crate::hud::Overlay::Colony(ColonyTab::Population)),
-            3 => Some(crate::hud::Overlay::Colony(ColonyTab::Jobs)),
-            4 => Some(crate::hud::Overlay::Ledger(crate::hud::LedgerTab::Dams)),
-            13 => Some(crate::hud::Overlay::Ledger(crate::hud::LedgerTab::Stores)),
+            2 => Some(crate::hud::Overlay::Colony(ColonyTab::Families)),
+            3 => Some(crate::hud::Overlay::Colony(ColonyTab::Work)),
+            4 => { hud.works_tab = crate::hud::WorksTab::Dams; Some(crate::hud::Overlay::Ledger(crate::hud::LedgerView::tab(crate::hud::LedgerTab::Works))) }
+            13 => Some(crate::hud::Overlay::Ledger(crate::hud::LedgerView::tab(crate::hud::LedgerTab::Stores))),
             _ => None,
         };
         *lens = if shot == 1 { MapLens::Water } else { MapLens::World };

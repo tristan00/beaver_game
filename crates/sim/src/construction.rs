@@ -2,16 +2,23 @@ use crate::{SimError, SimState, agents, buildings, maintenance, water};
 
 impl SimState {
     pub fn unlocked(&self, kind: buildings::BuildingKind) -> Result<(), buildings::BuildError> {
-        match kind.spec().requires {
-            Some(need) if !self.buildings.buildings.iter().any(|b| b.kind == need && self.finished(b)) => Err(buildings::BuildError::Locked(need)),
-            _ => Ok(()),
+        let spec = kind.spec();
+        for &need in spec.requires.iter().chain(&spec.requires_all) {
+            if !self.buildings.buildings.iter().any(|b| b.kind == need && self.finished(b)) {
+                return Err(buildings::BuildError::Locked(need));
+            }
         }
+        if spec.requires_pop > 0 && self.colony.population() < spec.requires_pop {
+            return Err(buildings::BuildError::LockedPop(spec.requires_pop));
+        }
+        Ok(())
     }
 
     pub fn finished(&self, b: &buildings::Building) -> bool {
         b.is_complete()
             && (b.dam.is_none() || !crate::dams::has_work_for(self, b.id, false))
             && b.canal.as_deref().is_none_or(|k| k.cells.iter().all(|c| c.done))
+            && b.basin.as_deref().is_none_or(|k| k.cells.iter().all(|c| c.done))
     }
 
     pub fn check_site(&self, kind: buildings::BuildingKind, pos: water::Cell) -> Result<(), buildings::BuildError> {
@@ -38,6 +45,9 @@ impl SimState {
         if kind.is_canal() {
             return Err(SimError::InvalidCommand("draw a canal from water onto land".into()));
         }
+        if kind.is_basin() {
+            return Err(SimError::InvalidCommand("drag an area on land to dig a pond".into()));
+        }
         self.check_site(kind, pos).map_err(|e| SimError::InvalidCommand(e.to_string()))?;
         let terrain = buildings::Terrain { depth: &self.water.depth };
         let id = self
@@ -57,31 +67,30 @@ impl SimState {
     }
 
     pub fn cancel_site(&mut self, id: buildings::BuildingId) -> Result<Vec<buildings::Amount>, SimError> {
+        let b = self.buildings.building(id).ok_or_else(|| SimError::InvalidCommand(format!("no building {}", id.0)))?;
+        let (kind, pos, complete, works) = (b.kind, b.pos, b.is_complete(), b.dam.is_some() || b.canal.is_some() || b.basin.is_some());
         if self.maintenance.jobs.contains_key(&id) {
-            let works = self.buildings.building(id).is_some_and(|b| b.dam.is_some() || b.canal.is_some());
-            if !works {
-                return maintenance::cancel(self, id);
-            }
             maintenance::cancel(self, id)?;
         }
-        let b = self.buildings.building(id).ok_or_else(|| SimError::InvalidCommand(format!("no building {}", id.0)))?;
-        if b.dam.is_some() || b.canal.is_some() {
+        if works {
             self.tear_down_works(id)?;
-        } else if b.is_complete() {
-            return Err(SimError::InvalidCommand(format!("{} is finished; only unfinished sites can be cancelled", b.kind.spec().name)));
+        } else if complete {
+            self.remove_complete(id, kind, pos, false);
+            return Ok(Vec::new());
         }
-        self.release_beavers(id);
         let mut refunded = Vec::new();
+        self.release_beavers(id);
         if let Some(i) = self.work.places.iter().position(|p| p.building == id) {
             let place = self.work.places.remove(i);
             for &(g, a) in place.site.as_ref().map(|s| s.delivered.as_slice()).unwrap_or(&[]) {
                 if a > 0.0 {
-                    let put = self.refund_or_drop(self.buildings.building(id).map_or((0, 0), |b| b.pos), g, a);
+                    let put = self.refund_or_drop(pos, g, a);
                     refunded.push((g, put));
                 }
             }
         }
         self.buildings.buildings.retain(|b| b.id != id);
+        crate::supply::tidy(self);
         Ok(refunded)
     }
 
@@ -104,12 +113,7 @@ impl SimState {
         stored
     }
 
-    pub(crate) fn wreck(&mut self, id: buildings::BuildingId) {
-        let Some(b) = self.buildings.building(id) else { return };
-        let (kind, pos) = (b.kind, b.pos);
-        if self.maintenance.jobs.contains_key(&id) {
-            let _ = maintenance::cancel(self, id);
-        }
+    fn remove_complete(&mut self, id: buildings::BuildingId, kind: buildings::BuildingKind, pos: crate::water::Cell, wrecked: bool) {
         let (w, h) = kind.spec().footprint;
         let spot = (pos.0 + w / 2, pos.1 + h / 2);
         for g in buildings::Good::all() {
@@ -123,16 +127,29 @@ impl SimState {
         self.work.places.retain(|p| p.building != id);
         self.work.balanced.remove(&id);
         self.work.fills.remove(&id);
+        self.work.nurseries.remove(&id);
         self.maintenance.mending.remove(&id);
         self.buildings.buildings.retain(|b| b.id != id);
+        crate::supply::tidy(self);
         if kind.is_home() {
             for b in self.colony.beavers.iter_mut().filter(|b| b.lodge == Some(id)) {
                 b.lodge = None;
             }
             self.colony.house_homeless(&self.buildings.buildings);
         }
-        self.buildings.wrecked.insert(id);
-        crate::trace::event(format!("BUILDING_WRECKED {} id={} kind={kind:?}", crate::trace::sim_stamp(), id.0));
+        if wrecked {
+            self.buildings.wrecked.insert(id);
+            crate::trace::event(format!("BUILDING_WRECKED {} id={} kind={kind:?}", crate::trace::sim_stamp(), id.0));
+        }
+    }
+
+    pub(crate) fn wreck(&mut self, id: buildings::BuildingId) {
+        let Some(b) = self.buildings.building(id) else { return };
+        let (kind, pos) = (b.kind, b.pos);
+        if self.maintenance.jobs.contains_key(&id) {
+            let _ = maintenance::cancel(self, id);
+        }
+        self.remove_complete(id, kind, pos, true);
     }
 
     pub(crate) fn release_beavers(&mut self, id: buildings::BuildingId) {

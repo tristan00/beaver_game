@@ -333,7 +333,7 @@ pub struct Water {
     pub_rows: Vec<Vec<(u32, u32)>>,
     full_publish: bool,
     dam_cells: Vec<u32>,
-    ice_any: bool,
+    pub(crate) ice_any: bool,
     since_environment: f64,
     #[serde(skip)]
     bed_live: Option<Vec<u32>>,
@@ -371,7 +371,10 @@ impl Water {
 
     pub fn lone_film(&self, x: i32, y: i32) -> bool {
         let h = self.depth_at(x, y);
-        h < LONE_FILM_M && [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().all(|&(dx, dy)| self.depth_at(x + dx, y + dy) <= SHOW_MIN_M)
+        h < LONE_FILM_M
+            && [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+                .iter()
+                .all(|&(dx, dy)| self.depth_at(x + dx, y + dy) <= SHOW_MIN_M)
     }
 
     pub fn dam_film(&self, x: i32, y: i32) -> bool {
@@ -759,6 +762,33 @@ impl Water {
         Ok(())
     }
 
+    pub fn dig_basin(&mut self, height: &mut HeightGrid, cells: &[Cell], depth: f32) -> Result<(), WaterError> {
+        assert_eq!(height.width(), self.depth.width(), "terrain size must match water size");
+        let idx = self.check_cells(cells)?;
+        Self::check_positive("basin depth", depth)?;
+        self.revision = self.revision.wrapping_add(1);
+        self.nav_revision = self.nav_revision.wrapping_add(1);
+        self.topology_revision = self.topology_revision.wrapping_add(1);
+        for i in idx {
+            height[i] -= depth;
+            self.bed_live = None;
+            self.riverbed[i] = 1.0;
+        }
+        Ok(())
+    }
+
+    pub fn silt_basin(&mut self, height: &mut HeightGrid, cell: Cell, amount: f32, ground: f32) -> Result<(), WaterError> {
+        let i = self.check(cell.0, cell.1)?;
+        Self::check_positive("silt", amount)?;
+        let h = &mut height[i];
+        *h = (*h + amount).min(ground);
+        self.bed_live = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.nav_revision = self.nav_revision.wrapping_add(1);
+        self.topology_revision = self.topology_revision.wrapping_add(1);
+        Ok(())
+    }
+
     pub(crate) fn clear_navigation_changes(&mut self) {
         for &i in &self.nav_cells {self.nav_marked[i]=false;}
         self.nav_cells.clear();
@@ -1002,37 +1032,54 @@ impl Water {
                 } else {
                     (&rows[y], &pub_rows[y])
                 };
-                let mut across = 0;
+                let mut across = 0u64;
                 for &(a, b) in now.iter().chain(before) {
                     let (a, b) = (a as usize, b as usize);
                     if a >= b {
                         continue;
                     }
-                    across |= crate::grid::Due::across(a, b);
+                    if full {
+                        across |= crate::grid::Due::across(a, b);
+                    }
                     for x in a..b {
                         let i = y * n + x;
                         let h = h[i];
                         let was = depth[i];
-                        if (was.to_bits() != h.to_bits()) & ((was <= SHALLOW) | (h <= SHALLOW)) {
-                            edge.moved(i, x, y, was, h);
-                        }
                         let qxc = 0.5 * (qx[y * w1 + x] + qx[y * w1 + x + 1]);
                         let qyc = 0.5 * (qy[y * n + x] + qy[(y + 1) * n + x]);
+                        let still = qxc.to_bits() == 0 && qyc.to_bits() == 0;
+                        if !full && was.to_bits() == h.to_bits() && still && velocity[i].0.to_bits() == 0 && velocity[i].1.to_bits() == 0 && discharge[i].to_bits() == 0 && !channel[i] {
+                            continue;
+                        }
+                        if was.to_bits() != h.to_bits() {
+                            if (was <= SHALLOW) | (h <= SHALLOW) {
+                                edge.moved(i, x, y, was, h);
+                            }
+                            across |= crate::grid::Due::across(x, x + 1);
+                        }
                         depth[i] = h;
-                        width[i] = if h > 0.0 { dx } else { 0.0 };
-                        if qxc.to_bits() == 0 && qyc.to_bits() == 0 {
+                        if full || (was > 0.0) != (h > 0.0) {
+                            width[i] = if h > 0.0 { dx } else { 0.0 };
+                        }
+                        if still {
                             discharge[i] = 0.0;
-                            flowed(i, velocity[i], (0.0, 0.0));
-                            velocity[i] = (0.0, 0.0);
+                            if velocity[i].0.to_bits() != 0 || velocity[i].1.to_bits() != 0 {
+                                flowed(i, velocity[i], (0.0, 0.0));
+                                velocity[i] = (0.0, 0.0);
+                                across |= crate::grid::Due::across(x, x + 1);
+                            }
                             channel[i] = false;
                             continue;
                         }
                         let q = (qxc * qxc + qyc * qyc).sqrt();
                         let (vx, vy) = if h > FACE_DRY { (qxc / h, qyc / h) } else { (0.0, 0.0) };
                         discharge[i] = q * dx;
-                        flowed(i, velocity[i], (vx, vy));
-                        velocity[i] = (vx, vy);
-                        channel[i] = h > 0.0 && (vx * vx + vy * vy).sqrt() > MOVING && lake[i].is_nan();
+                        if velocity[i].0.to_bits() != vx.to_bits() || velocity[i].1.to_bits() != vy.to_bits() {
+                            flowed(i, velocity[i], (vx, vy));
+                            velocity[i] = (vx, vy);
+                            across |= crate::grid::Due::across(x, x + 1);
+                        }
+                        channel[i] = h > 0.0 && (vx * vx + vy * vy) > MOVING * MOVING && lake[i].is_nan();
                     }
                 }
                 if across != 0 {
@@ -1331,5 +1378,25 @@ impl StillPond {
         flooded.sort_unstable();
         drop(_p);
         Ok(StillPond { n, flooded, level, crest, spill_at })
+    }
+}
+
+impl Water {
+    pub(crate) fn redact_hidden(&mut self, seen: impl Fn(Cell) -> bool) {
+        self.sources.retain(|s| seen((s.x, s.y)));
+        self.engine = Engine::new(self.engine.kind());
+        let n = self.n;
+        for i in 0..n * n {
+            if !seen((i % n, i / n)) {
+                if let Some(v) = self.h.get_mut(i) { *v = 0.0; }
+                if let Some(v) = self.z.get_mut(i) { *v = 0.0; }
+                if let Some(v) = self.src.get_mut(i) { *v = 0.0; }
+            }
+        }
+        self.qx.fill(0.0);
+        self.qy.fill(0.0);
+        self.source_cells.retain(|&i| seen((i % n, i / n)));
+        self.rows.clear();
+        self.pub_rows.clear();
     }
 }

@@ -15,6 +15,11 @@ pub const SHALLOW: Color = Color::srgb(0.44, 0.83, 0.88);
 pub const EARTH: Color = Color::srgb(0.29, 0.23, 0.16);
 pub const VIEW_W: f32 = 294.0;
 
+pub(super) fn has_builders(s: &sim::SimState, id: BuildingId) -> bool {
+    sim::agents::builders_on(s, id) > 0
+        || s.agents.by_id.values().any(|a| matches!(a.assignment, Some(sim::agents::Assignment::Build(None))) && sim::agents::place_in_lodge_range(s, a.id, id))
+}
+
 pub fn history_row(u: &mut Ui, icon: Icon, col: Color, name: &str, days: usize, max_days: usize, fracs: impl IntoIterator<Item = f32>) {
     let w = ((VIEW_W - 20.0) / max_days as f32).floor().max(2.0);
     u.row(6.0, |r| {
@@ -60,7 +65,8 @@ pub fn works_panel(
 }
 
 pub fn abs_box(left: f32, top: f32, w: f32, h: f32) -> Node {
-    Node { position_type: PositionType::Absolute, left: Val::Px(left), top: Val::Px(top), width: Val::Px(w.max(0.0)), height: Val::Px(h.max(0.0)), ..default() }
+    let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+    Node { position_type: PositionType::Absolute, left: Val::Px(fin(left)), top: Val::Px(fin(top)), width: Val::Px(fin(w).max(0.0)), height: Val::Px(fin(h).max(0.0)), ..default() }
 }
 
 pub fn dashes(u: &mut Ui, from: f32, to: f32, top: f32, col: Color) {
@@ -278,5 +284,5 @@ pub fn chips(c: &Ctx, u: &mut Ui, id: BuildingId, gates: &[sim::gates::Gate], ro
 
 pub fn crew_button(r: &mut Ui, n: usize, icon: Icon, what: &str, hint: bool) {
     let word = format!("{n}");
-    r.small_button(Some(icon), Some(&word), Some(HudAction::Overlay(Some(super::Overlay::Colony(super::ColonyTab::Jobs)))), Tip::name(what).line("Open the jobs", ""), if hint { Small::Hint } else { Small::Idle });
+    r.small_button(Some(icon), Some(&word), Some(HudAction::Overlay(Some(super::Overlay::Colony(super::ColonyTab::Work)))), Tip::name(what).line("Open work", ""), if hint { Small::Hint } else { Small::Idle });
 }

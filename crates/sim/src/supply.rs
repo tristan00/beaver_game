@@ -69,7 +69,7 @@ pub fn needs(sim: &SimState, s: Spot) -> Vec<Amount> {
         }
     } else if let Some(b) = sim.buildings.building(s.building).filter(|b| b.pos == s.cell && crate::maintenance::needs_mending(sim, b)) {
         let (rates, _) = crate::maintenance::mend_rates(b);
-        let left = (1.0 - b.condition).max(0.0);
+        let left = (1.0 - b.condition + crate::maintenance::MEND_MARGIN).min(1.0);
         for (g, a) in rates {
             add(&mut out, g, a * left);
         }
@@ -108,7 +108,7 @@ pub fn take(sim: &mut SimState, s: Spot, amounts: &[Amount]) -> bool {
                 x.1 = (x.1 - a).max(0.0);
             }
         }
-        v.retain(|x| x.1 > EPS);
+        v.retain(|x| x.1 > 1e-6);
         if v.is_empty() {
             sim.supplies.at.remove(&s);
         }

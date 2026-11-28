@@ -99,7 +99,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         vel = in.uv_b;
     }
     let p = in.world_position.xz;
-    let t = view_bindings::globals.time;
+    let t = water.look.w;
     let pix = length(fwidth(p));
     let detail = 1.0 - smoothstep(0.08, 0.35, pix);
     let s = surface(p, vel, t, detail) * (1.0 - frozen);
@@ -115,11 +115,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var col = mix(water.shallow.rgb, water.deep.rgb, deep);
     col *= 1.0 + 0.16 * s * (0.4 + 1.2 * smoothstep(0.03, 0.4, speed));
     let streak = smoothstep(0.1, 0.35, s) * smoothstep(0.04, 0.35, speed);
-    col = mix(col, water.shallow.rgb * 1.35, streak * 0.45);
-    var alpha = mix(water.look.y, water.look.z, 1.0 - exp(-depth / 0.25));
+    col = mix(col, water.shallow.rgb * 1.35, streak * 0.26);
+    var alpha = mix(water.look.y, water.look.z, 1.0 - exp(-depth / 0.55));
 
     let fresnel = pow(1.0 - max(dot(n, v), 0.0), 4.0);
-    col = mix(col, vec3(0.80, 0.89, 0.93), fresnel * 0.2);
+    col = mix(col, vec3(0.80, 0.89, 0.93), fresnel * 0.22);
     var glint = 0.0;
     if view_bindings::lights.n_directional_lights > 0u {
         let l = normalize(view_bindings::lights.directional_lights[0].direction_to_light);
@@ -127,15 +127,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         glint = pow(max(dot(n, h), 0.0), 60.0) * 0.35;
     }
 
+    let edge_n = (noise(p * 1.9 + vec2(3.1, 7.4)) * 0.65 + noise(p * 4.2 - vec2(5.2, 1.7)) * 0.35) * 0.045;
+    let edge_d = max(depth + edge_n * smoothstep(0.0, 0.08, depth), 0.0);
     let lace = noise(p * 2.3 + vec2(t * 0.15, -t * 0.11)) * 0.5 + 0.5;
-    let shore = (1.0 - smoothstep(0.0, 0.025, depth)) * smoothstep(0.3, 0.8, lace) * 0.35;
+    let shore = (1.0 - smoothstep(0.0, 0.045, edge_d)) * smoothstep(0.45, 0.85, lace) * (0.14 + 0.2 * smoothstep(0.05, 0.4, speed));
     let run = select(vec2(0.0), vel / max(speed, 1e-4), speed > 1e-3) * max(speed, 0.6);
     let churn = 0.5 + 0.3 * noise((p - run * t * 1.1) * 3.1) + 0.2 * noise((p - run * t * 1.9) * 6.3 + vec2(t * 0.4, -t * 0.3));
     let rapids = white * smoothstep(0.35, 0.7, churn + white * 0.3);
-    let foam = clamp(max(shore * 0.85, rapids), 0.0, 1.0);
+    let foam = clamp(max(shore, rapids), 0.0, 1.0);
     col = mix(col, water.foam.rgb, foam);
-    alpha *= smoothstep(0.0, 0.008, depth);
-    alpha = max(alpha, foam * 0.9);
+    alpha *= smoothstep(0.0, 0.065, edge_d);
+    alpha = max(alpha, foam * 0.85 * smoothstep(0.0, 0.025, edge_d));
     col += vec3(glint);
     alpha = min(1.0, alpha + glint);
 

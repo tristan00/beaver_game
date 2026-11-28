@@ -25,11 +25,23 @@ impl Species {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum SeedlingSort {
     Tree,
     Land,
     Water,
+}
+
+impl SeedlingSort {
+    pub const ALL: [SeedlingSort; 3] = [SeedlingSort::Tree, SeedlingSort::Land, SeedlingSort::Water];
+    pub fn index(self) -> usize { self as usize }
+    pub fn name(self) -> &'static str {
+        match self {
+            SeedlingSort::Tree => "Trees",
+            SeedlingSort::Land => "Land plants",
+            SeedlingSort::Water => "Water plants",
+        }
+    }
 }
 
 pub type Kind = Option<Species>;
@@ -52,13 +64,15 @@ impl<'de> serde::Deserialize<'de> for Inventory {
 
 impl Inventory {
     pub fn at(&self, owner: BuildingId, good: Good) -> f32 {
-        self.0.range((owner, good, None)..).take_while(|((o, g, _), _)| (*o, *g) == (owner, good)).map(|(_, a)| *a).sum()
+        let sum: f32 = self.0.range((owner, good, None)..).take_while(|((o, g, _), _)| (*o, *g) == (owner, good)).map(|(_, a)| *a).sum();
+        if sum > 0.0 { sum } else { 0.0 }
     }
     pub fn kinds(&self, owner: BuildingId, good: Good) -> Vec<(Kind, f32)> {
         self.0.range((owner, good, None)..).take_while(|((o, g, _), _)| (*o, *g) == (owner, good)).map(|((_, _, k), a)| (*k, *a)).collect()
     }
     pub fn total(&self, good: Good) -> f32 {
-        self.0.iter().filter(|((_, g, _), _)| *g == good).map(|(_, a)| a).sum()
+        let sum: f32 = self.0.iter().filter(|((_, g, _), _)| *g == good).map(|(_, a)| *a).sum();
+        if sum > 0.0 { sum } else { 0.0 }
     }
     pub(crate) fn put(&mut self, owner: BuildingId, good: Good, kind: Kind, amount: f32) {
         assert!(amount.is_finite() && amount >= 0.0);
@@ -81,18 +95,18 @@ impl Inventory {
         assert!(amount.is_finite() && amount >= 0.0);
         let have = self.0.entry((owner, good, kind)).or_default();
         let taken = amount.min(*have);
-        *have -= taken;
-        if *have == 0.0 { self.0.remove(&(owner, good, kind)); }
+        *have = (*have - taken).max(0.0);
+        if *have <= 1e-6 { self.0.remove(&(owner, good, kind)); }
         taken
     }
     pub(crate) fn consume(&mut self, good: Good, amount: f32) {
         let mut left = amount;
         for (_, have) in self.0.iter_mut().filter(|((_, g, _), _)| *g == good) {
             let take = left.min(*have);
-            *have -= take;
+            *have = (*have - take).max(0.0);
             left -= take;
             if left <= 0.0 { break; }
         }
-        self.0.retain(|_, a| *a > 0.0);
+        self.0.retain(|_, a| *a > 1e-6);
     }
 }

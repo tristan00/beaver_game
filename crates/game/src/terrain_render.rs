@@ -58,7 +58,6 @@ pub struct Palette {
     pub grass: Rgb,
     pub grass_light: Rgb,
     pub grass_deep: Rgb,
-    pub mud: Rgb,
     pub rock: Rgb,
     pub wetland: Rgb,
     pub snow: Rgb,
@@ -93,7 +92,6 @@ impl Palette {
             grass: c(&GRASS),
             grass_light: c(&GRASS_LIGHT),
             grass_deep: c(&GRASS_DEEP),
-            mud: pal::MUD,
             rock: pal::STONE,
             wetland: c(&WETLAND),
             snow: [0.80, 0.86, 0.89],
@@ -165,8 +163,13 @@ pub fn region_hash(s: &SimState, cx: usize, cy: usize, pad: i32, extra: u64, wit
             let d = at(&s.water.depth, x, y);
             let dq = if !with_veg {
                 (d * 500.0).round() as i32
-            } else if lens == WATER_LENS {
-                sim::water::shore_step(d) as i32 | (water_band(d) as i32) << 4
+            } else if lens == WATER_LENS || lens == RAFT_LENS {
+                let extra_q = if lens == RAFT_LENS {
+                    let cx = x.clamp(0, s.height.width() as i32 - 1) as usize;
+                    let cy = y.clamp(0, s.height.height() as i32 - 1) as usize;
+                    sim::raft_landing::water_class(s, (cx, cy)) as i32
+                } else { 0 };
+                sim::water::shore_step(d) as i32 | (water_band(d) as i32) << 4 | (extra_q << 8)
             } else {
                 sim::water::shore_step(d) as i32
             };
@@ -234,11 +237,11 @@ pub(crate) fn locks_hash(s: &SimState) -> u64 {
 
 fn ground_stamp(s: &SimState, cx: usize, cy: usize, lens: u8) -> u64 {
     let h = fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.shore, s.forestry.vegetation, s.water.riverbed, s.water.canal), locks_hash(s));
-    if lens == WATER_LENS { fold(h, stamp_near!(cx, cy, s.water.depth)) } else { h }
+    if lens == WATER_LENS || lens == RAFT_LENS { fold(h, stamp_near!(cx, cy, s.water.depth, s.water.ice)) } else { h }
 }
 
 fn ground_stamps(s: &SimState, lens: u8) -> [(u64, u64); 8] {
-    let depth = if lens == WATER_LENS { s.water.depth.stamp() } else { (0, 0) };
+    let depth = if lens == WATER_LENS || lens == RAFT_LENS { (s.water.depth.stamp().0 ^ s.water.ice.stamp().0, s.water.depth.stamp().1 ^ s.water.ice.stamp().1) } else { (0, 0) };
     [s.height.stamp(), s.water.dam_height.stamp(), s.water.shore.stamp(), s.forestry.vegetation.stamp(), s.water.riverbed.stamp(), s.water.canal.stamp(), depth, (locks_hash(s), 0)]
 }
 
@@ -279,12 +282,64 @@ fn river_cell(s: &SimState, x: i32, y: i32) -> f32 {
     (s.world.river.as_slice()[i] && !s.water.canal.as_slice()[i] && s.water.dam_height.as_slice()[i] <= 0.0) as i32 as f32
 }
 
+pub fn blur8(f: impl Fn(i32, i32) -> f32, x: i32, y: i32) -> f32 {
+    0.45 * f(x, y)
+        + 0.095 * (f(x - 1, y) + f(x + 1, y) + f(x, y - 1) + f(x, y + 1))
+        + 0.0425 * (f(x - 1, y - 1) + f(x + 1, y - 1) + f(x - 1, y + 1) + f(x + 1, y + 1))
+}
+
+pub fn blur_field(src: &Field, cx: usize, cy: usize) -> Field {
+    let p1 = Field::new(cx, cy, |x, y| blur8(|i, j| src.get(i, j), x, y));
+    Field::new(cx, cy, |x, y| blur8(|i, j| p1.get(i, j), x, y))
+}
+
+pub fn warp_amp_field(s: &SimState, cx: usize, cy: usize) -> Option<Field> {
+    let (x0, y0) = ((cx * CHUNK).saturating_sub(Field::PAD as usize), (cy * CHUNK).saturating_sub(Field::PAD as usize));
+    let (x1, y1) = (((cx + 1) * CHUNK + Field::PAD as usize + 1).min(s.height.width()), ((cy + 1) * CHUNK + Field::PAD as usize + 1).min(s.height.height()));
+    let mut any = false;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * s.height.width() + x;
+            if s.water.canal.as_slice()[i] || s.water.dam_height.as_slice()[i] > 0.0 {
+                any = true;
+                break;
+            }
+        }
+        if any { break; }
+    }
+    if !any {
+        return None;
+    }
+    let raw = Field::new(cx, cy, |x, y| {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (nx, ny) = ((x + dx).clamp(0, s.height.width() as i32 - 1) as usize, (y + dy).clamp(0, s.height.height() as i32 - 1) as usize);
+                let i = ny * s.height.width() + nx;
+                if s.water.canal.as_slice()[i] || s.water.dam_height.as_slice()[i] > 0.0 {
+                    return 0.0;
+                }
+            }
+        }
+        1.0
+    });
+    Some(Field::new(cx, cy, |x, y| blur8(|i, j| raw.get(i, j), x, y)))
+}
+
+pub fn river_warp(x: f32, y: f32, amp: f32) -> (f32, f32) {
+    if amp <= 0.0 {
+        return (x, y);
+    }
+    let wx = (patch_noise(x, y, 4.5, 21) * 0.36 + patch_noise(x, y, 2.1, 22) * 0.14) * amp;
+    let wy = (patch_noise(x, y, 4.5, 23) * 0.36 + patch_noise(x, y, 2.1, 24) * 0.14) * amp;
+    (x + wx, y + wy)
+}
+
 fn river_mask(s: &SimState, x: i32, y: i32) -> f32 {
-    0.4 * river_cell(s, x, y) + 0.15 * (river_cell(s, x - 1, y) + river_cell(s, x + 1, y) + river_cell(s, x, y - 1) + river_cell(s, x, y + 1))
+    blur8(|i, j| river_cell(s, i, j), x, y)
 }
 
 fn cut_of_mask(m: f32) -> f32 {
-    CHANNEL_CUT_M * smooth(0.25, 0.7, m)
+    CHANNEL_CUT_M * smooth(0.16, 0.45, m)
 }
 
 pub fn channel_cut(s: &SimState, x: i32, y: i32) -> f32 {
@@ -297,6 +352,16 @@ pub fn bilinear(f: impl Fn(i32, i32) -> f32, x: f32, y: f32) -> f32 {
     let top = f(ix, iy) + (f(ix + 1, iy) - f(ix, iy)) * u;
     let bot = f(ix, iy + 1) + (f(ix + 1, iy + 1) - f(ix, iy + 1)) * u;
     top + (bot - top) * v
+}
+
+fn tri_interp(a: f32, b: f32, c: f32, e: f32, u: f32, v: f32, ae: bool) -> f32 {
+    if ae {
+        if u >= v { a + u * (b - a) + v * (e - b) } else { a + v * (c - a) + u * (e - c) }
+    } else if u + v <= 1.0 {
+        a + u * (b - a) + v * (c - a)
+    } else {
+        e + (1.0 - u) * (c - e) + (1.0 - v) * (b - e)
+    }
 }
 
 pub fn ground_at(s: &SimState, x: i32, y: i32) -> f32 {
@@ -332,6 +397,10 @@ pub fn elevation_ramp(t: f32) -> Rgb {
 pub const ELEVATION_WATER: Rgb = [0.31, 0.56, 0.86];
 
 pub const DEPOSIT_LENS: u8 = 5;
+pub const RAFT_LENS: u8 = 6;
+pub const RAFT_OK_COL: Rgb = [0.16, 0.72, 0.80];
+pub const RAFT_SHALLOW_COL: Rgb = [0.90, 0.64, 0.20];
+pub const RAFT_FROZEN_COL: Rgb = [0.70, 0.84, 0.96];
 pub const SHORE_DEPTH: f32 = sim::buildings::WET_DEPTH;
 pub const BED_FILM: f32 = 0.003;
 
@@ -448,7 +517,8 @@ pub fn spawn_terrain(
     let slab = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-w, -2.5, -d], [w, -2.5, -d], [w, -2.5, d], [-w, -2.5, d]])
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, -1.0, 0.0]; 4])
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 4])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, vec![[0.0, 0.0]; 4])
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![lin([0.45, 0.38, 0.30], 1.0); 4])
         .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
     commands.spawn((Terrain, bevy::camera::visibility::NoFrustumCulling, Mesh3d(meshes.add(slab)), MeshMaterial3d(chunks.material.clone())));
@@ -526,7 +596,12 @@ fn update_terrain_chunks(
     let Some(campos) = cam.iter().next().map(|t| t.translation) else { return };
     let (cols, rows) = chunk_dims(&sim.0);
     if chunks.slots.len() != cols * rows {
-        return;
+        for slot in chunks.slots.drain(..) {
+            if let Some(e) = slot.entity { commands.entity(e).despawn(); }
+        }
+        chunks.slots = (0..cols * rows).map(|_| Slot::default()).collect();
+        *settled = None;
+        *cursor = 0;
     }
     let s = &sim.0;
     let lens = active.map_or(0, |l| l.0.code());
@@ -608,10 +683,30 @@ pub fn rock_weight(slope: f32) -> f32 {
 
 fn vertex_color(s: &SimState, p: &Palette, (minh, maxh): (f32, f32), x: i32, y: i32, lens: u8) -> Rgb {
     match lens {
-        0 => world_color(s, p, maxh, x, y),
+        0 => world_color(s, p, x, y),
         ELEVATION_LENS => elevation_color(s, minh, maxh, x, y),
         WATER_LENS => water_lens_color(s, maxh, x, y),
+        RAFT_LENS => raft_lens_color(s, maxh, x, y),
         _ => lens_color(s, maxh, x, y),
+    }
+}
+
+fn raft_lens_color(s: &SimState, maxh: f32, x: i32, y: i32) -> Rgb {
+    let ground = at(&s.height, x, y);
+    let (gx, gz) = smooth_gradient(s, x, y, 1);
+    let sunny = ((gx + gz) * -0.5).clamp(-0.5, 0.5);
+    let shade = |c: Rgb, k: f32| [(c[0] * k).min(1.0), (c[1] * k).min(1.0), (c[2] * k).min(1.0)];
+    let cx = x.clamp(0, s.height.width() as i32 - 1) as usize;
+    let cy = y.clamp(0, s.height.height() as i32 - 1) as usize;
+    match sim::raft_landing::water_class(s, (cx, cy)) {
+        sim::raft_landing::WaterClass::Raftable => shade(RAFT_OK_COL, 0.9 + 0.25 * sunny),
+        sim::raft_landing::WaterClass::Shallow => shade(RAFT_SHALLOW_COL, 0.9 + 0.25 * sunny),
+        sim::raft_landing::WaterClass::Frozen => shade(RAFT_FROZEN_COL, 0.9 + 0.25 * sunny),
+        sim::raft_landing::WaterClass::Dry => {
+            let t = (ground / maxh).clamp(0.0, 1.0);
+            let g = (0.50 + 0.28 * t) * (0.86 + 0.28 * sunny);
+            [g, g * 0.985, g * 0.955]
+        }
     }
 }
 
@@ -686,29 +781,13 @@ fn lens_color(s: &SimState, maxh: f32, x: i32, y: i32) -> Rgb {
     mix(land, [0.62, 0.69, 0.75], wet)
 }
 
-fn world_color(s: &SimState, p: &Palette, maxh: f32, x: i32, y: i32) -> Rgb {
-    let h = at(&s.height, x, y);
-    let t = h / maxh;
-    let depth = at(&s.water.depth, x, y);
+fn world_color(s: &SimState, p: &Palette, x: i32, y: i32) -> Rgb {
     let (gx, gz) = smooth_gradient(s, x, y, 1);
     let slope = (gx * gx + gz * gz).sqrt();
     let veg = at(&s.forestry.vegetation, x, y).clamp(0.0, 1.0);
-    let (mut wet2, mut wet1) = (0.0, 0.0);
-    for dy in -2..=2 {
-        for dx in -2..=2 {
-            if at(&s.water.depth, x + dx, y + dy) > WET_EPS {
-                wet2 += 1.0 / 25.0;
-                if dx.abs() <= 1 && dy.abs() <= 1 {
-                    wet1 += 1.0 / 9.0;
-                }
-            }
-        }
-    }
-    let submerged = smooth(0.003, 0.03, depth);
-
     let patch = patch_noise(x as f32, y as f32, 14.0, 1) * 0.55 + patch_noise(x as f32, y as f32, 6.0, 2) * 0.25;
     let sunny = ((gx + gz) * -0.5).clamp(-0.5, 0.5);
-    let g = (GRADE_MID + patch * GRADE_PATCH + sunny * GRADE_SUN - veg * 0.12 - wet2 * 0.1).clamp(0.0, 1.0);
+    let g = (GRADE_MID + patch * GRADE_PATCH + sunny * GRADE_SUN - veg * 0.12).clamp(0.0, 1.0);
     let mut c = if g < 0.5 { mix(p.grass_deep, p.grass, g * 2.0) } else { mix(p.grass, p.grass_light, g * 2.0 - 1.0) };
     let rock = rock_weight(slope);
     let rock_c = mix(STONE_SHADE_ALBEDO, p.rock, (0.55 + sunny * 0.9 + patch * 0.3).clamp(0.0, 1.0));
@@ -717,59 +796,129 @@ fn world_color(s: &SimState, p: &Palette, maxh: f32, x: i32, y: i32) -> Rgb {
     let litter = smooth(0.15, 0.6, patch_noise(x as f32, y as f32, 5.0, 3) * 0.5 + 0.5) * p.autumn * veg.max(0.4);
     c = mix(c, pal::AUTUMN_RUST, litter * 0.35 * (1.0 - rock));
     c = mix(c, rock_c, rock);
-    let wetland = smooth(0.12, 0.45, wet2) * 0.7 * (1.0 - smooth(0.4, 0.6, t));
-    c = mix(c, p.wetland, wetland * (1.0 - rock));
-    c = mix(c, p.mud, smooth(0.4, 1.0, wet1) * 0.4);
-    let channel = stream_bed(s, x, y);
-    c = mix(c, mix(STREAM_GRAVEL, STREAM_MUD, smooth(0.0, 0.3, depth)), channel);
-    let bed = mix(STREAM_GRAVEL, STREAM_MUD, smooth(0.0, 0.35, depth));
-    c = mix(c, bed, submerged);
-    let dried = dried_bed(s, x, y) * (1.0 - submerged);
-    if dried > 0.0 {
-        let mottle = smooth(-0.35, 0.45, patch_noise(x as f32, y as f32, 2.5, 4));
-        let silt = mix(rgb(0xA88A66), rgb(0xD8C6A2), mottle);
-        c = mix(c, silt, dried * 0.9);
-    }
     let drift = smooth(-0.35, 0.4, patch_noise(x as f32, y as f32, 12.0, 11) * 0.7
         + patch_noise(x as f32, y as f32, 4.0, 12) * 0.3);
-    let cover = p.winter * 0.72 * drift * (1.0 - rock * 0.7)
-        * (1.0 - wetland * 0.45) * (1.0 - sunny * 0.4)
-        * (1.0 - 0.6 * smooth(0.5, 1.2, slope));
-    c = mix(c, p.snow, cover * (1.0 - submerged));
+    let cover = p.winter * 0.72 * drift * (1.0 - rock * 0.7) * (1.0 - sunny * 0.4) * (1.0 - 0.6 * smooth(0.5, 1.2, slope));
+    c = mix(c, p.snow, cover);
     let lo = mix(p.grass_deep, STONE_SHADE_ALBEDO, rock);
-    let f = (1.0 - submerged) * (1.0 - channel) * (1.0 - dried);
-    let lift = |v: f32, floor: f32| v + (v.max(floor * 1.05) - v) * f;
-    [lift(c[0], lo[0]), lift(c[1], lo[1]), lift(c[2], lo[2])]
+    [c[0].max(lo[0] * 1.05), c[1].max(lo[1] * 1.05), c[2].max(lo[2] * 1.05)]
 }
 
-const STREAM_GRAVEL: Rgb = [0.55, 0.50, 0.42];
-const STREAM_MUD: Rgb = [0.36, 0.31, 0.25];
+const BED_PEBBLE: Rgb = rgb(0x7B705E);
+const BED_DARK: Rgb = rgb(0x4E463B);
+const SHORE_WET: Rgb = rgb(0x5C4B39);
 
-fn stream_bed(s: &SimState, x: i32, y: i32) -> f32 {
-    let mut bed = at(&s.water.riverbed, x, y).max(smooth(0.003, 0.03, at(&s.water.depth, x, y)));
-    let ground = at(&s.height, x, y);
-    for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-        let wet = at(&s.water.depth, x + dx, y + dy);
-        let level = at(&s.height, x + dx, y + dy) + wet;
-        if wet > 0.003 && ground < level + 0.35 {
-            bed = bed.max(at(&s.water.riverbed, x + dx, y + dy) * 0.65);
+struct ShoreField {
+    depth: Field,
+    wet: Field,
+    bed: Field,
+    near: Field,
+    level: Field,
+}
+
+impl ShoreField {
+    fn new(s: &SimState, cx: usize, cy: usize) -> Option<ShoreField> {
+        if !wet_ground(s, cx, cy) {
+            return None;
         }
+        let raw_wet = Field::new(cx, cy, |x, y| (at(&s.water.depth, x, y) > BED_FILM) as i32 as f32);
+        let wet = blur_field(&raw_wet, cx, cy);
+        let raw_depth = Field::new(cx, cy, |x, y| at(&s.water.depth, x, y));
+        let depth = blur_field(&raw_depth, cx, cy);
+        let raw_bed = Field::new(cx, cy, |x, y| {
+            at(&s.water.riverbed, x, y)
+                .max(river_cell(s, x, y) * 0.9)
+                .max(smooth(BED_FILM, 0.02, raw_depth.get(x, y)))
+        });
+        let bed = blur_field(&raw_bed, cx, cy);
+        let near = Field::new(cx, cy, |x, y| {
+            let mut m = 0.0f32;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let src = raw_wet.get(x + dx, y + dy).max(raw_bed.get(x + dx, y + dy));
+                    if src <= 0.05 { continue; }
+                    let d = ((dx * dx + dy * dy) as f32).sqrt();
+                    m = m.max(src * (1.0 - smooth(0.3, 2.4, d)));
+                }
+            }
+            m
+        });
+        let near = Field::new(cx, cy, |x, y| blur8(|i, j| near.get(i, j), x, y));
+        let level = Field::new(cx, cy, |x, y| {
+            let d = raw_depth.get(x, y);
+            if d > BED_FILM {
+                return at(&s.height, x, y) + d;
+            }
+            let (mut sum, mut w) = (0.0f32, 0.0f32);
+            for dy in -3..=3 {
+                for dx in -3..=3 {
+                    let nd = raw_depth.get(x + dx, y + dy);
+                    let nb = raw_bed.get(x + dx, y + dy);
+                    let src = if nd > BED_FILM {
+                        Some((at(&s.height, x + dx, y + dy) + nd, 1.0))
+                    } else if nb > 0.15 {
+                        Some((at(&s.height, x + dx, y + dy), nb * 0.5))
+                    } else {
+                        None
+                    };
+                    if let Some((lvl, sw)) = src {
+                        let k = sw * (1.0 - smooth(0.0, 3.6, ((dx * dx + dy * dy) as f32).sqrt()));
+                        sum += lvl * k;
+                        w += k;
+                    }
+                }
+            }
+            if w > 0.0 { sum / w } else { f32::NEG_INFINITY }
+        });
+        Some(ShoreField { depth, wet, bed, near, level })
     }
-    bed
-}
 
-fn dried_bed(s: &SimState, x: i32, y: i32) -> f32 {
-    if at(&s.water.depth, x, y) > WET_EPS {
-        return 0.0;
+    fn level_at(&self, x: f32, y: f32) -> f32 {
+        let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+        let (u, v) = (x - ix as f32, y - iy as f32);
+        let (mut sum, mut w) = (0.0f32, 0.0f32);
+        for dy in 0..=1 {
+            for dx in 0..=1 {
+                let l = self.level.get(ix + dx, iy + dy);
+                if l.is_finite() {
+                    let k = (if dx == 0 { 1.0 - u } else { u }) * (if dy == 0 { 1.0 - v } else { v });
+                    sum += l * k;
+                    w += k;
+                }
+            }
+        }
+        if w > 0.0 { sum / w } else { f32::NEG_INFINITY }
     }
-    at(&s.water.riverbed, x, y)
+
+    fn sample(&self, mut c: Rgb, p: &Palette, wx: f32, wy: f32, h: f32, mask: f32) -> (Rgb, [f32; 2], [f32; 2]) {
+        let near = self.near.bicubic(wx, wy).clamp(0.0, 1.0);
+        let bed_raw = (self.bed.bicubic(wx, wy).clamp(0.0, 1.0) * 1.15).min(1.0).max(smooth(0.24, 0.52, mask));
+        if near <= 0.01 && bed_raw <= 0.02 {
+            return (c, [0.0, 0.0], [0.0, 0.0]);
+        }
+        let depth = self.depth.bicubic(wx, wy).max(0.0);
+        let wet_raw = (self.wet.bicubic(wx, wy).clamp(0.0, 1.0) * 1.25).min(1.0);
+        let lvl = self.level_at(wx, wy);
+        let bank_h = if lvl.is_finite() { h - lvl } else { 1.0 };
+
+        let riparian = smooth(0.05, 0.50, near) * (1.0 - smooth(0.18, 0.85, bank_h));
+        c = mix(c, mix(p.wetland, p.grass_deep, 0.3), riparian * 0.52);
+
+        let low_bank = 1.0 - smooth(-0.02, 0.42, bank_h);
+        let shore_w = (near * low_bank).max(bed_raw * 0.85).clamp(0.0, 1.0);
+        let in_water = smooth(0.002, 0.025, depth).max((1.0 - smooth(-0.04, 0.05, bank_h)) * smooth(0.14, 0.45, wet_raw));
+        let bed_w = bed_raw.max(in_water).clamp(0.0, 1.0);
+        let wet_w = ((1.0 - smooth(-0.03, 0.22, bank_h)) * wet_raw.max(smooth(0.002, 0.02, depth))).clamp(0.0, 1.0);
+        let depth_w = (depth / 0.5).clamp(0.0, 1.0);
+        (c, [bed_w, shore_w], [wet_w, depth_w])
+    }
 }
 
 fn terrain_range(s: &SimState, lens: u8) -> (f32, f32) {
     (if lens == ELEVATION_LENS { min_height(s) } else { 0.0 }, max_height(s))
 }
 
-pub const RIVER_SUBDIVISIONS: usize = 2;
+pub const RIVER_SUBDIVISIONS: usize = 3;
 pub fn canal_subdivisions(s: &SimState, cx: usize, cy: usize) -> usize {
     let (x0, y0) = ((cx * CHUNK).saturating_sub(2), (cy * CHUNK).saturating_sub(2));
     let (x1, y1) = (((cx + 1) * CHUNK + 3).min(s.height.width()), ((cy + 1) * CHUNK + 3).min(s.height.height()));
@@ -780,7 +929,9 @@ pub fn canal_subdivisions(s: &SimState, cx: usize, cy: usize) -> usize {
     for y in y0..y1 {
         for x in x0..x1 {
             if *s.water.canal.get(x, y).unwrap() { return 4; }
-            if *s.world.river.get(x, y).unwrap() { fine = RIVER_SUBDIVISIONS; }
+            if *s.world.river.get(x, y).unwrap() || *s.water.depth.get(x, y).unwrap() > BED_FILM || *s.water.riverbed.get(x, y).unwrap() >= 0.2 {
+                fine = RIVER_SUBDIVISIONS;
+            }
         }
     }
     fine
@@ -793,13 +944,7 @@ pub fn terrain_sample(s: &SimState, x: f32, y: f32, step: usize) -> f32 {
     let (ix, iy) = (gx as i32 * step as i32, gy as i32 * step as i32);
     let h = |dx: i32, dy: i32| ground_at(s, ix + dx * step as i32, iy + dy * step as i32);
     let (a, b, c, e) = (h(0, 0), h(1, 0), h(0, 1), h(1, 1));
-    if split_ae(a, b, c, e) {
-        if u >= v { a + u * (b - a) + v * (e - b) } else { a + v * (c - a) + u * (e - c) }
-    } else if u + v <= 1.0 {
-        a + u * (b - a) + v * (c - a)
-    } else {
-        e + (1.0 - u) * (c - e) + (1.0 - v) * (b - e)
-    }
+    tri_interp(a, b, c, e, u, v, split_ae(a, b, c, e))
 }
 
 pub struct Field {
@@ -810,7 +955,7 @@ pub struct Field {
 }
 
 impl Field {
-    pub const PAD: i32 = 4;
+    pub const PAD: i32 = 6;
 
     pub fn new(cx: usize, cy: usize, f: impl Fn(i32, i32) -> f32) -> Field {
         let (x0, y0, n) = ((cx * CHUNK) as i32 - Self::PAD, (cy * CHUNK) as i32 - Self::PAD, CHUNK as i32 + 2 * Self::PAD + 1);
@@ -831,11 +976,32 @@ impl Field {
     pub fn bilinear(&self, x: f32, y: f32) -> f32 {
         bilinear(|i, j| self.get(i, j), x, y)
     }
+
+    pub fn bicubic(&self, x: f32, y: f32) -> f32 {
+        let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+        let (u, v) = (x - ix as f32, y - iy as f32);
+        let cr = |p0: f32, p1: f32, p2: f32, p3: f32, t: f32| {
+            let t2 = t * t;
+            0.5 * (2.0 * p1 + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t2 * t)
+        };
+        let row = |dy: i32| cr(self.get(ix - 1, iy + dy), self.get(ix, iy + dy), self.get(ix + 1, iy + dy), self.get(ix + 2, iy + dy), u);
+        cr(row(-1), row(0), row(1), row(2), v)
+    }
+
+    pub fn bicubic_valley(&self, x: f32, y: f32) -> f32 {
+        let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+        let (u, v) = (x - ix as f32, y - iy as f32);
+        let (a, b, c, e) = (self.get(ix, iy), self.get(ix + 1, iy), self.get(ix, iy + 1), self.get(ix + 1, iy + 1));
+        let dip = 16.0 * u * (1.0 - u) * v * (1.0 - v);
+        let valley = ((a + e).min(b + c) * 0.5 - (a + b + c + e) * 0.25).min(0.0);
+        self.bicubic(x, y) + valley * dip
+    }
 }
 
 pub struct GroundField {
     height: Field,
     mask: Field,
+    warp: Option<Field>,
     canal: bool,
     half_dims: (f32, f32),
     chambers: Vec<(Vec2, Vec2, f32, f32, f32)>,
@@ -853,13 +1019,20 @@ impl GroundField {
                 centre.x + reach >= wx0 && centre.x - reach <= wx1 && centre.y + reach >= wz0 && centre.y - reach <= wz1
             })
             .collect();
+        let raw_river = Field::new(cx, cy, |x, y| river_cell(s, x, y));
         GroundField {
             height: Field::new(cx, cy, |x, y| at(&s.height, x, y)),
-            mask: Field::new(cx, cy, |x, y| river_mask(s, x, y)),
+            mask: blur_field(&raw_river, cx, cy),
+            warp: warp_amp_field(s, cx, cy),
             canal,
             half_dims,
             chambers,
         }
+    }
+
+    pub fn warped(&self, x: f32, y: f32) -> (f32, f32) {
+        let amp = self.warp.as_ref().map_or(1.0, |w| w.bilinear(x, y));
+        river_warp(x, y, amp)
     }
 
     pub fn at(&self, x: i32, y: i32) -> f32 {
@@ -867,7 +1040,8 @@ impl GroundField {
     }
 
     pub fn fine(&self, s: &SimState, x: f32, y: f32) -> f32 {
-        let base = self.height.bilinear(x, y) - cut_of_mask(self.mask.bilinear(x, y));
+        let (wx, wy) = self.warped(x, y);
+        let base = self.height.bicubic_valley(x, y) - cut_of_mask(self.mask.bicubic(wx, wy).clamp(0.0, 1.0));
         let mut h = if self.canal { canal_blend(s, x, y, base) } else { base };
         if !self.chambers.is_empty() {
             let p = Vec2::new((x + GRID_OFFSET - self.half_dims.0) * CELL_SIZE, (y + GRID_OFFSET - self.half_dims.1) * CELL_SIZE);
@@ -882,6 +1056,13 @@ impl GroundField {
             }
         }
         h
+    }
+
+    fn fine_gradient(&self, s: &SimState, x: f32, y: f32) -> (f32, f32) {
+        let e = 0.33;
+        let gx = (self.fine(s, x + e, y) - self.fine(s, x - e, y)) / (2.0 * e * CELL_SIZE);
+        let gz = (self.fine(s, x, y + e) - self.fine(s, x, y - e)) / (2.0 * e * CELL_SIZE);
+        (gx, gz)
     }
 
     fn gradient(&self, x: i32, y: i32, st: i32) -> (f32, f32) {
@@ -943,20 +1124,29 @@ pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: u
             }
         }
     }
-    let (mut pos, mut nor, mut col, mut uv) = (vec![], vec![], vec![], vec![]);
+    let (mut pos, mut nor, mut col, mut uv, mut uv1) = (vec![], vec![], vec![], vec![], vec![]);
     let field = GroundField::new(s, cx, cy, subdivisions == 4);
+    let shore = if lens == 0 { ShoreField::new(s, cx, cy) } else { None };
     let mut vert = |x: f32, y: f32, drop: f32, shade: f32| {
         let (wx, wz) = ((x + GRID_OFFSET - w as f32 / 2.0) * CELL_SIZE, (y + GRID_OFFSET - d as f32 / 2.0) * CELL_SIZE);
         let h = if subdivisions > 1 { field.fine(s, x, y) } else { field.at(x as i32, y as i32) };
         pos.push([wx, h - drop, wz]);
-        let (gx, gz) = field.gradient(x.round() as i32, y.round() as i32, st);
+        let (gx, gz) = if subdivisions > 1 { field.fine_gradient(s, x, y) } else { field.gradient(x.round() as i32, y.round() as i32, st) };
         nor.push(Vec3::new(-gx, 1.0, -gz).normalize().to_array());
         let (fx, fy) = ((x - x0 as f32) / step as f32, (y - y0 as f32) / step as f32);
         let (i, j) = ((fx.floor() as usize).min(base_side - 1), (fy.floor() as usize).min(base_side - 1));
         let get = |di: usize, dj: usize| colours[(j + dj).min(base_side - 1) * base_side + (i + di).min(base_side - 1)];
-        let c = mix(mix(get(0, 0), get(1, 0), fx.fract()), mix(get(0, 1), get(1, 1), fx.fract()), fy.fract());
+        let base_c = mix(mix(get(0, 0), get(1, 0), fx.fract()), mix(get(0, 1), get(1, 1), fx.fract()), fy.fract());
+        let (c, u0, u1) = match &shore {
+            Some(sh) if drop == 0.0 => {
+                let (swx, swy) = field.warped(x, y);
+                sh.sample(base_c, p, swx, swy, h, field.mask.bicubic(swx, swy).clamp(0.0, 1.0))
+            }
+            _ => (base_c, [0.0, 0.0], [0.0, 0.0]),
+        };
         col.push(lin([c[0] * shade, c[1] * shade, c[2] * shade], 1.0));
-        uv.push([x as f32 / w as f32, y as f32 / d as f32]);
+        uv.push(u0);
+        uv1.push(u1);
     };
     let side = n + 1;
     for j in 0..=n {
@@ -1002,14 +1192,15 @@ pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: u
             }
         }
     }
-    if step == 1 {
-        let mut d = Detail { pos: &mut pos, nor: &mut nor, col: &mut col, uv: &mut uv, idx: &mut idx, uvs: [1.0 / w as f32, 1.0 / d as f32] };
-        scatter_detail(s, p, maxh, x0, y0, &mut d);
+    if step == 1 && lens == 0 {
+        let mut d = Detail { pos: &mut pos, nor: &mut nor, col: &mut col, uv: &mut uv, uv1: &mut uv1, idx: &mut idx };
+        scatter_detail(s, p, maxh, x0, y0, &field, &mut d);
     }
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv1)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
         .with_inserted_indices(Indices::U32(idx))
 }
@@ -1019,8 +1210,8 @@ struct Detail<'a> {
     nor: &'a mut Vec<[f32; 3]>,
     col: &'a mut Vec<[f32; 4]>,
     uv: &'a mut Vec<[f32; 2]>,
+    uv1: &'a mut Vec<[f32; 2]>,
     idx: &'a mut Vec<u32>,
-    uvs: [f32; 2],
 }
 
 fn blob(d: &mut Detail, centre: Vec3, r: Vec3, yaw: f32, lean: f32, dark: Rgb, light: Rgb) {
@@ -1039,7 +1230,8 @@ fn blob(d: &mut Detail, centre: Vec3, r: Vec3, yaw: f32, lean: f32, dark: Rgb, l
             d.pos.push(p.to_array());
             d.nor.push(n);
             d.col.push(lin(mix(light, dark, v), 1.0));
-            d.uv.push([p.x * d.uvs[0], p.z * d.uvs[1]]);
+            d.uv.push([0.0, 0.0]);
+            d.uv1.push([0.0, 0.0]);
         }
     }
     for j in 0..RINGS as u32 {
@@ -1053,7 +1245,7 @@ fn blob(d: &mut Detail, centre: Vec3, r: Vec3, yaw: f32, lean: f32, dark: Rgb, l
 
 const DETAIL_DENSITY: f32 = 0.15;
 
-fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, d: &mut Detail) {
+fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field: &GroundField, d: &mut Detail) {
     let (w, h) = (s.height.width() as i32, s.height.height() as i32);
     for y in y0..y0 + CHUNK as i32 {
         for x in x0..x0 + CHUNK as i32 {
@@ -1061,30 +1253,35 @@ fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, d: &mu
                 continue;
             }
             let r = (noise(x * 7 + 3, y * 5 - 11) * 0.5 + 0.5, noise(x * 13 - 5, y * 3 + 17) * 0.5 + 0.5, noise(x - 29, y * 11 + 2) * 0.5 + 0.5);
-            if r.0 > DETAIL_DENSITY {
-                continue;
-            }
             let (fx, fz) = (r.1 * 0.8 + 0.1, r.2 * 0.8 + 0.1);
-            let mut ok = true;
+            let depth = at(&s.water.depth, x, y);
+            let mut near_water = false;
+            let mut dry_upland = true;
             for dy in -1..=2 {
                 for dx in -1..=2 {
-                    ok &= at(&s.water.depth, x + dx, y + dy) <= 0.003;
-                    ok &= at(&s.water.riverbed, x + dx, y + dy) < 0.2;
+                    let wet = at(&s.water.depth, x + dx, y + dy) > BED_FILM || at(&s.water.riverbed, x + dx, y + dy) >= 0.2;
+                    dry_upland &= !wet;
+                    if dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1 && wet {
+                        near_water = true;
+                    }
                 }
             }
-            let t = at(&s.height, x, y) / maxh;
-            ok &= dried_bed(s, x, y) < 0.35;
-            if !ok || slope_at(s, x, y) > 0.45 || t > 0.62 {
+            let (wx, wz) = world_pos(s, x, y);
+            let ground = field.fine(s, x as f32 + fx, y as f32 + fz);
+            let c = Vec3::new(wx + fx * CELL_SIZE, ground, wz + fz * CELL_SIZE);
+            let yaw = r.2 * std::f32::consts::TAU;
+            if near_water && depth < 0.35 && slope_at(s, x, y) < 0.7 && r.0 < 0.18 {
+                let s0 = 0.08 + r.1 * 0.09;
+                let s1 = 0.06 + r.2 * 0.07;
+                let dark = if depth > BED_FILM { BED_DARK } else { SHORE_WET };
+                let light = if depth > BED_FILM { BED_PEBBLE } else { pal::STONE };
+                blob(d, c + Vec3::Y * 0.03, Vec3::new(s0, 0.045, s1), yaw, 0.0, dark, light);
                 continue;
             }
-            let hh = |xx: i32, yy: i32| at(&s.height, xx, yy);
-            let top = hh(x, y) + (hh(x + 1, y) - hh(x, y)) * fx;
-            let bot = hh(x, y + 1) + (hh(x + 1, y + 1) - hh(x, y + 1)) * fx;
-            let ground = top + (bot - top) * fz;
-            let (wx, wz) = world_pos(s, x, y);
-            let c = Vec3::new(wx + fx * CELL_SIZE, ground, wz + fz * CELL_SIZE);
+            if r.0 > DETAIL_DENSITY || !dry_upland || slope_at(s, x, y) > 0.45 || at(&s.height, x, y) / maxh > 0.62 {
+                continue;
+            }
             let kind = r.0 / DETAIL_DENSITY;
-            let yaw = r.2 * std::f32::consts::TAU;
             if kind < 0.5 || (kind < 0.8 && r.2 > p.bloom) {
                 let height = 1.0 - p.winter * 0.6;
                 for k in 0..2 {

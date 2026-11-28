@@ -86,7 +86,7 @@ pub struct Forestry {
     unreachable: BTreeMap<Cell, f64>,
     day: Option<i64>,
     rng: Pcg32,
-    pub planted: BTreeMap<ResourceId, (BeaverId, f64)>,
+    pub planted: BTreeMap<ResourceId, (BeaverId, f64, f32)>,
 }
 
 crate::grid::clone_fields!(Forestry {
@@ -192,7 +192,8 @@ pub fn days_to_next_stage(sim: &SimState, r: &Resource) -> Option<(TreeStage, f3
         TreeStage::Mature => (TreeStage::Old, OLD_AGE),
         TreeStage::Old | TreeStage::Snag => return None,
     };
-    let rate = ground_growth(sim, r.cell) * sp.spec().growth;
+    let boost = 1.0 + sim.forestry.planted.get(&r.id).map_or(0.0, |p| p.2);
+    let rate = ground_growth(sim, r.cell) * sp.spec().growth * boost;
     Some((next, (at - r.age_days).max(0.0) / rate.max(1e-3)))
 }
 
@@ -243,7 +244,8 @@ fn chance(rng: &mut Pcg32, p: f32) -> bool {
 
 fn can_hold_tree(sim: &SimState, cell: Cell) -> bool {
     let (x, y) = cell;
-    sim.world.forest.get(x, y).is_some_and(|t| t.is_some())
+    (sim.world.forest.get(x, y).is_some_and(|t| t.is_some())
+        || (x % 2 == 0 && y % 2 == 0 && sim.nav.surface_at(cell) == Some(crate::nav::Surface::Land)))
         && !sim.world.river.get(x, y).copied().unwrap_or(false)
         && !sim.world.lake.get(x, y).copied().unwrap_or(false)
 }
@@ -303,7 +305,8 @@ fn daily(sim: &mut SimState, day: i64) {
             }
             if !winter {
                 let ground = if x < n && y < n { f.growth[y * n + x] } else { 1.0 };
-                r.age_days += ground * sp.spec().growth;
+                let boost = 1.0 + f.planted.get(&r.id).map_or(0.0, |p| p.2);
+                r.age_days += ground * sp.spec().growth * boost;
             }
             let stage = TreeStage::of_age(r.age_days);
             if stage == TreeStage::Old && chance(&mut f.rng, OLD_DEATH_CHANCE) {
@@ -313,8 +316,9 @@ fn daily(sim: &mut SimState, day: i64) {
                 return;
             }
             if !winter && matches!(stage, TreeStage::Mature | TreeStage::Old) && chance(&mut f.rng, SPREAD_CHANCE) {
-                let k = (f.rng.next_u32() % 8) as usize;
-                let (dx, dy) = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)][k];
+                let mut k = (f.rng.next_u32() % 24) as i64;
+                if k >= 12 { k += 1; }
+                let (dx, dy) = (k % 5 - 2, k / 5 - 2);
                 let (nx, ny) = (x as i64 + dx, y as i64 + dy);
                 if nx >= 0 && ny >= 0 && (nx as usize) < n && (ny as usize) < n {
                     seeds.push(((nx as usize, ny as usize), sp));
@@ -504,10 +508,11 @@ fn plantable_ground(sim: &SimState, c: Cell) -> bool {
         && sim.forestry.unreachable.get(&c).is_none_or(|until| sim.time_days >= *until)
 }
 
-pub fn plantable(sim: &SimState, c: Cell, species: Option<Species>) -> bool {
+pub fn plantable(sim: &SimState, who: BeaverId, c: Cell, species: Option<Species>) -> bool {
     let near_building = sim.buildings.buildings.iter().any(|b| b.cells().any(|k| k.0.abs_diff(c.0) <= 2 && k.1.abs_diff(c.1) <= 2));
     if near_building || sim.resources.at(c).next().is_some() || sim.resources.boulder_at(c)
-        || !crate::agents::within_shore(sim, crate::jobs::Job::with_duty(crate::content::Duty::Forest), c)
+        || !crate::agents::in_lodge_range(sim, who, c)
+        || !crate::agents::within_shore(sim, who, crate::jobs::Job::with_duty(crate::content::Duty::Forest), c)
     {
         return false;
     }
@@ -550,7 +555,8 @@ pub fn plant_cell(sim: &SimState, area: Area, from: Cell, who: BeaverId, species
     for y in area.min.1..=area.max.1.min(n.saturating_sub(1)) {
         for x in area.min.0..=area.max.0.min(n.saturating_sub(1)) {
             let c = (x, y);
-            if claimed.contains(&c) || !area.reaches(c) || !crate::agents::within_shore(sim, crate::jobs::Job::with_duty(crate::content::Duty::Forest), c) {
+            if claimed.contains(&c) || !area.contains(c) || !crate::agents::in_lodge_range(sim, who, c)
+                || !crate::agents::within_shore(sim, who, crate::jobs::Job::with_duty(crate::content::Duty::Forest), c) {
                 continue;
             }
             let growth = if plant.is_some() { 0 } else { -((ground_growth(sim, c) * 3.0).round() as i32) };
@@ -569,6 +575,30 @@ pub fn plant_cell(sim: &SimState, area: Area, from: Cell, who: BeaverId, species
         }
     }
     best.map(|b| b.1)
+}
+
+pub fn valid_plant_cells(sim: &SimState, area: Area, sort: crate::inventory::SeedlingSort) -> usize {
+    let (occupied, near) = planting_blocked(sim);
+    let n = sim.world.size;
+    let plants: Vec<Plant> = match sort {
+        crate::inventory::SeedlingSort::Tree => Vec::new(),
+        crate::inventory::SeedlingSort::Land => Plant::all().filter(|p| !p.aquatic()).collect(),
+        crate::inventory::SeedlingSort::Water => Plant::all().filter(|p| p.aquatic()).collect(),
+    };
+    let crowding = (!plants.is_empty()).then(|| crate::wetland::Crowding::of(sim));
+    let mut count = 0usize;
+    for y in area.min.1..=area.max.1.min(n.saturating_sub(1)) {
+        for x in area.min.0..=area.max.0.min(n.saturating_sub(1)) {
+            let c = (x, y);
+            let ok = match sort {
+                crate::inventory::SeedlingSort::Tree => plantable_with(sim, c, &occupied, &near),
+                _ => !occupied.contains(&c) && !near.contains(&c)
+                    && plants.iter().any(|&p| plant_ground(sim, p, c) && !crowding.as_ref().unwrap().crowded(p, c)),
+            };
+            if ok { count += 1; }
+        }
+    }
+    count
 }
 
 pub(crate) fn mark_unreachable(sim: &mut SimState, c: Cell) {

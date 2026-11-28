@@ -41,6 +41,10 @@ pub struct Dam {
 impl Dam {
     pub fn cap(&self) -> f32 { (self.rows as f32 * HEIGHT_PER_ROW).min(crate::dam_preview::MAX_DAM_HEIGHT) }
     pub fn line(&self) -> impl Iterator<Item = &DamCell> { in_order(self.cells.iter().filter(|c| c.row == 0)) }
+    #[cfg(test)]
+    pub(crate) fn for_test(cell: Cell, pond: Pond) -> Self {
+        Self { cells: vec![DamCell { cell, target: 1.0, row: 0 }], rows: 1, downstream: (0, -1), gates: Vec::new(), upkeep: true, pond: Some(pond), pond_day: 0.0, history: VecDeque::new() }
+    }
 }
 
 pub fn material() -> Good { BuildingKind::dam().spec().cost.first().map(|c| c.0).expect("dam material") }
@@ -386,7 +390,9 @@ fn measure(sim: &SimState, d: &Dam) -> Option<Pond> {
         None => p.flooded.iter().filter_map(|&c| { let dp = depth(sim, c); (dp > crate::buildings::WET_DEPTH).then_some((c, dp)) }).collect(),
     };
     let bottom = wet.iter().map(|w| ground(sim, w.0)).chain(p.flooded.iter().map(|&c| ground(sim, c))).fold(f32::INFINITY, f32::min);
+    if !bottom.is_finite() { return None; }
     let level = match &live { Some((l, _)) => *l, None if wet.is_empty() => bottom, None => wet.iter().map(|&(c, dp)| ground(sim, c) + dp).sum::<f32>() / wet.len() as f32 };
+    if !level.is_finite() { return None; }
     let full_level = if p.level.is_finite() && p.level >= level - 0.05 { p.level } else { level.max(p.level.min(crest(sim, d))) };
     let full = level >= full_level - 0.02;
 
@@ -407,11 +413,12 @@ fn measure(sim: &SimState, d: &Dam) -> Option<Pond> {
     let spill = if let Some(c) = outlet { Spill::Gate(c) }
         else if let Some(c) = over { Spill::Over(c) }
         else { match p.spill_at { Some(c) if agrees && !cells.contains(&c) => Spill::Around(c), Some(c) if agrees => Spill::Over(c), _ => Spill::None } };
+    let flooded: Vec<Cell> = wet.iter().map(|w| w.0).collect();
     Some(Pond {
-        level, full_level, bottom: if bottom.is_finite() { bottom } else { level },
+        level, full_level, bottom,
         area: wet.len(), volume: wet.iter().map(|w| w.1).sum(), max_depth: wet.iter().map(|w| w.1).fold(0.0, f32::max),
         inflow: p.inflow, outflow: (if full { p.inflow.max(p.pond_loss) } else { p.pond_loss }).max(0.0),
-        days_to_full: if full { 0.0 } else { p.fill_days }, spill, flooded: p.flooded,
+        days_to_full: if full { 0.0 } else { p.fill_days }, spill, flooded,
     })
 }
 

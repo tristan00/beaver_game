@@ -1,7 +1,7 @@
 use crate::flow::height_at_world;
 use super::sim_view::*;
 use super::structures::{DamStage, DAM_STEP};
-use super::{models, BeaverSprite, Models, PlantLook, SimBeaver, Sway, TreeLod};
+use super::{models, BeaverSprite, FelledHidden, FelledLook, Models, PlantLook, SimBeaver, Sway, TreeLod};
 use crate::picking::Target;
 use crate::sim_driver::SimClock;
 use crate::state::Sim;
@@ -84,28 +84,6 @@ impl Motion {
         while self.samples.len() > 512 { self.samples.pop_front(); }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_step(&mut self, sim: &sim::SimState, id: u64, game: bool, ground: &impl Fn(Vec2) -> f32, step_start: f64, end: f64, cells: &[(sim::water::Cell, sim::nav::Gait)], mut prev: Vec2) -> Vec2 {
-        if cells.is_empty() { return prev; }
-        let mut pts = Vec::with_capacity(cells.len());
-        let mut total_w = 0.0f64;
-        for &(cell, gait) in cells {
-            let next = cell_mid(sim, cell) + spread_in(sim, cell, id, game).xz();
-            let dist = prev.distance(next) / crate::terrain_render::CELL_SIZE;
-            total_w += if dist > 1e-4 { (dist * gait_cost(gait)) as f64 } else { 1.0 };
-            pts.push((cell, next, total_w));
-            prev = next;
-        }
-        let span = (end - step_start).max(1e-7);
-        for (i, &(cell, next, cum_w)) in pts.iter().enumerate() {
-            let frac = if total_w > 0.0 { cum_w / total_w } else { (i + 1) as f64 / pts.len() as f64 };
-            let t = if i + 1 == pts.len() { end } else { step_start + span * frac };
-            let y = stand_y(sim, cell);
-            self.record(t, next, y, (!on_water(sim, cell)).then(|| y - ground(next)));
-        }
-        prev
-    }
-
     fn observe(&mut self, sim: &sim::SimState, ag: &sim::agents::Agent, game: bool) {
         let p = agent_world_pos(sim, ag, 0.0) + spread_in(sim, ag.cell, ag.id.0, game);
         let ground = |xz: Vec2| height_at_world(&sim.height, xz.x, xz.y);
@@ -115,28 +93,15 @@ impl Motion {
             self.instance = sim.instance;
         }
         if self.observed_time.is_some_and(|t| t >= sim.time_days) { return; }
-        if let (Some(previous), Some(last)) = (self.observed_time, self.samples.back().copied()) {
-            let mut point = last.xz;
-            if sim.time_days - previous > sim::STEP_DAYS as f64 + 1e-8 {
-                let mut prev_t = previous;
-                let mut batch: Vec<(sim::water::Cell, sim::nav::Gait)> = Vec::new();
-                let mut batch_end: Option<f64> = None;
-                for &(end, cell, gait) in ag.history.iter().filter(|h| h.0 > previous + 1e-9) {
-                    if let Some(cur_end) = batch_end.filter(|&ce| (end - ce).abs() > 1e-9) {
-                        point = self.record_step(sim, ag.id.0, game, &ground, prev_t.max(cur_end - sim::STEP_DAYS as f64), cur_end, &batch, point);
-                        prev_t = cur_end;
-                        batch.clear();
-                        batch_end = Some(end);
-                    } else if batch_end.is_none() {
-                        batch_end = Some(end);
-                    }
-                    batch.push((cell, gait));
+        if let Some(previous) = self.observed_time {
+            let stopped = ag.path.as_ref().is_none_or(|path| path.steps.is_empty());
+            for &(t, cell, _) in ag.history.iter().filter(|h| h.0 > previous + 1e-9 && h.0 < sim.time_days - 1e-9) {
+                let xz = cell_mid(sim, cell) + spread_in(sim, cell, ag.id.0, game).xz();
+                if !stopped && (xz.distance(p.xz()) < 1e-3 || self.samples.back().is_some_and(|b| t - b.t < 1e-3 && b.xz.distance(xz) < 1e-3)) {
+                    continue;
                 }
-                if let Some(cur_end) = batch_end {
-                    self.record_step(sim, ag.id.0, game, &ground, prev_t.max(cur_end - sim::STEP_DAYS as f64), cur_end, &batch, point);
-                }
-            } else if !ag.trail.is_empty() {
-                self.record_step(sim, ag.id.0, game, &ground, previous, sim.time_days, &ag.trail, point);
+                let y = stand_y(sim, cell);
+                self.record(t, xz, y, (!on_water(sim, cell)).then(|| y - ground(xz)));
             }
         }
         self.record(sim.time_days, p.xz(), p.y, (!on_water(sim, ag.cell)).then(|| p.y - ground(p.xz())));
@@ -248,15 +213,18 @@ pub fn look_of(sim: &sim::SimState, id: sim::colony::BeaverId) -> super::Look {
 pub(super) fn sync_sim_beavers(
     mut commands: Commands, sim: Res<Sim>, clock: Option<Res<SimClock>>,
     render: Res<super::RenderClock>, slaps: Res<super::TailSlapTimes>, time: Res<Time>,
+    felling: Query<&Target, With<FelledHidden>>,
     mut q: Query<(Entity, &mut Transform, &mut BeaverSprite, &mut Visibility, &mut Motion, &mut LodgeDive, &mut super::raft_landing::LockGlide, Option<&Newborn>), With<SimBeaver>>,
-    mut seen: Local<HashSet<u64>>, mut epoch: Local<Option<u64>>, mut drawn: ResMut<super::BeaverDrawn>,
+    mut seen: Local<HashSet<u64>>, mut epoch: Local<Option<u64>>, mut sep: Local<HashMap<u64, Vec2>>, mut drawn: ResMut<super::BeaverDrawn>,
 ) {
     use super::scene::Pose;
     let _p = ::sim::prof::scope("game/sync sim beavers");
     seen.clear();
     drawn.0.clear();
+    let falling: HashSet<ResourceId> = felling.iter().filter_map(|t| match *t { Target::Resource(id) => Some(id), _ => None }).collect();
     let (s, t) = (&sim.0, render.0);
     let fresh = *epoch != Some(s.instance);
+    if fresh { sep.clear(); }
     *epoch = Some(s.instance);
     let now = clock.as_ref().map_or(s.time_days, |c| c.render_days(s.time_days));
     let idle: Vec<_> = s.agents.by_id.values()
@@ -271,6 +239,7 @@ pub(super) fn sync_sim_beavers(
     let (smooth_cells, dive_s) = (SMOOTH_CELLS * speed.smoothing(), DIVE_S * speed.smoothing());
     let chambers = super::raft_landing::chambers(s);
     let face = |at: Vec3, to: (f32, f32)| { let w = cell_xz(s, to); (w.x - at.x).atan2(w.y - at.z) };
+    let mut visible: Vec<(Entity, u64, Vec2, f32, bool, bool)> = Vec::new();
     for (e, mut tr, mut sprite, mut vis, mut motion, mut dive, mut glide, newborn) in &mut q {
         let id = sim::colony::BeaverId(sprite.id);
         let Some((ag, age)) = (!fresh).then(|| find_agent(s, id)).flatten() else { commands.entity(e).despawn(); continue; };
@@ -290,10 +259,23 @@ pub(super) fn sync_sim_beavers(
         }
         tr.translation = super::raft_landing::glide(&mut glide, &chambers, tr.translation, time.delta_secs(), speed.smoothing());
         sprite.pose = pose_of(s, ag, heading.is_some() || is_moving(ag));
+        if sprite.pose == Pose::Buck && matches!(ag.task, sim::agents::Task::Collect { target, .. } if falling.contains(&target)) {
+            sprite.pose = Pose::Watch;
+        }
         sprite.load = load_of(ag);
         sprite.wet = is_wet(s, ag);
+        sprite.kit = super::kit_factor(age);
         let want_yaw = heading.map(|d| d.x.atan2(d.y)).or_else(|| facing_of(s, ag)).unwrap_or(sprite.yaw);
         sprite.yaw = super::raft_landing::turn(&mut glide, want_yaw, time.delta_secs(), speed.smoothing());
+        sprite.slope = if sprite.wet {
+            Vec2::ZERO
+        } else {
+            let (fwd, right) = (Vec2::new(sprite.yaw.sin(), sprite.yaw.cos()) * 0.4, Vec2::new(sprite.yaw.cos(), -sprite.yaw.sin()) * 0.35);
+            let at = tr.translation.xz();
+            let dh_f = height_at_world(&s.height, at.x + fwd.x, at.y + fwd.y) - height_at_world(&s.height, at.x - fwd.x, at.y - fwd.y);
+            let dh_r = height_at_world(&s.height, at.x + right.x, at.y + right.y) - height_at_world(&s.height, at.x - right.x, at.y - right.y);
+            Vec2::new((-dh_f / 0.8).atan().clamp(-0.42, 0.42), (dh_r / 0.7).atan().clamp(-0.32, 0.32))
+        };
         if let Some(w) = s.predators.wolves.iter().find(|w| matches!(w.state, sim::predators::WolfState::Attack { prey: sim::predators::Prey::Beaver(target), .. } if target == id)) {
             sprite.pose = Pose::Caught;
             sprite.yaw = face(tr.translation, w.pos);
@@ -327,8 +309,70 @@ pub(super) fn sync_sim_beavers(
             if k >= 1.0 { commands.entity(e).remove::<Newborn>(); }
         }
         tr.scale = Vec3::splat(size);
-        if !ag.inside { drawn.0.insert(sprite.id, tr.translation); }
+        if !ag.inside {
+            let narrow = matches!(s.nav.surface_at(ag.cell), Some(sim::nav::Surface::Canal | sim::nav::Surface::Lock));
+            visible.push((e, sprite.id, tr.translation.xz(), (size * 0.42).max(0.22), sprite.wet, narrow));
+            drawn.0.insert(sprite.id, tr.translation);
+        }
         vis.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    if visible.len() > 1 {
+        let mut pos: Vec<Vec2> = visible.iter().map(|v| v.2).collect();
+        let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(visible.len());
+        for _ in 0..2 {
+            buckets.clear();
+            for (i, p) in pos.iter().enumerate() {
+                if !visible[i].5 {
+                    buckets.entry((p.x.floor() as i32, p.y.floor() as i32)).or_default().push(i);
+                }
+            }
+            let mut push = vec![Vec2::ZERO; visible.len()];
+            for i in 0..visible.len() {
+                if visible[i].5 { continue; }
+                let (bx, by) = (pos[i].x.floor() as i32, pos[i].y.floor() as i32);
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let Some(list) = buckets.get(&(bx + dx, by + dy)) else { continue };
+                        for &j in list {
+                            if j <= i { continue; }
+                            let min_d = visible[i].3 + visible[j].3;
+                            let diff = pos[i] - pos[j];
+                            let d2 = diff.length_squared();
+                            if d2 >= min_d * min_d { continue; }
+                            let (dir, d) = if d2 > 1e-6 {
+                                let d = d2.sqrt();
+                                (diff / d, d)
+                            } else {
+                                let a = ((visible[i].1.wrapping_mul(31) ^ visible[j].1) as f32 * 2.399_963).rem_euclid(std::f32::consts::TAU);
+                                (Vec2::new(a.cos(), a.sin()), 0.0)
+                            };
+                            let shift = dir * ((min_d - d) * 0.5);
+                            push[i] += shift;
+                            push[j] -= shift;
+                        }
+                    }
+                }
+            }
+            for i in 0..visible.len() {
+                let off = (pos[i] + push[i] - visible[i].2).clamp_length_max(0.48);
+                pos[i] = visible[i].2 + off;
+            }
+        }
+        let blend = if time.delta_secs() > 0.0 && clock.is_some() { (time.delta_secs() * 14.0).min(1.0) } else { 1.0 };
+        sep.retain(|id, _| seen.contains(id));
+        for (i, &(e, id, base, _, wet, narrow)) in visible.iter().enumerate() {
+            let want = if narrow { Vec2::ZERO } else { pos[i] - base };
+            let cur = sep.entry(id).or_insert(want);
+            *cur = cur.lerp(want, blend);
+            if cur.length_squared() < 1e-6 { continue; }
+            if let Ok((_, mut tr, _, _, _, mut dive, _, _)) = q.get_mut(e) {
+                let xz = base + *cur;
+                let y = if wet { tr.translation.y } else { tr.translation.y + height_at_world(&s.height, xz.x, xz.y) - height_at_world(&s.height, base.x, base.y) };
+                tr.translation = Vec3::new(xz.x, y, xz.y);
+                dive.at = tr.translation;
+                drawn.0.insert(id, tr.translation);
+            }
+        }
     }
     let agents = s.agents.by_id.values().map(|a| (a, s.colony.beaver(a.id).map_or(sim::colony::ADULT_DAYS, |b| b.age_days)))
         .chain(s.agents.remains.leaving.iter().map(|(a, age)| (a, *age)));
@@ -341,7 +385,7 @@ pub(super) fn sync_sim_beavers(
         let features = s.colony.looks_of(ag.id);
         let mut e = commands.spawn((
             SimBeaver, motion, super::raft_landing::LockGlide::default(),
-            BeaverSprite { id: ag.id.0, pose: pose_of(s, ag, is_moving(ag)), load: load_of(ag), yaw, wet: is_wet(s, ag), look: look_of(s, ag.id), features },
+            BeaverSprite { id: ag.id.0, pose: pose_of(s, ag, is_moving(ag)), load: load_of(ag), yaw, slope: Vec2::ZERO, wet: is_wet(s, ag), kit: super::kit_factor(age), look: look_of(s, ag.id), features },
             LodgeDive { inside: ag.inside, since: -100.0, at },
             Transform::from_translation(at).with_rotation(Quat::from_rotation_y(yaw)).with_scale(Vec3::splat(BEAVER_SIZE * super::age_scale_days(age) * super::looks_size(&features))),
             if ag.inside { Visibility::Hidden } else { Visibility::Inherited },
@@ -377,7 +421,7 @@ pub(super) fn sync_bodies(mut commands: Commands, sim: Res<Sim>, render: Res<sup
         let features = s.colony.looks_of(body.id);
         commands.spawn((
             BodySprite(body.id.0),
-            BeaverSprite { id: body.id.0, pose: super::scene::Pose::Dead, load: None, yaw, wet: false, look, features },
+            BeaverSprite { id: body.id.0, pose: super::scene::Pose::Dead, load: None, yaw, slope: Vec2::ZERO, wet: false, kit: super::kit_factor(body.age_days), look, features },
             Transform::from_xyz(xz.x, y, xz.y).with_rotation(Quat::from_rotation_y(yaw)).with_scale(Vec3::splat(BEAVER_SIZE * super::age_scale_days(body.age_days) * super::looks_size(&features))),
             Visibility::Inherited,
         ));
@@ -398,12 +442,24 @@ fn rides_water(r: &sim::resources::Resource) -> bool {
     r.kind.is_food_plant() || (r.kind.row().model == "pebbles" && r.wet)
 }
 
+pub(super) fn tree_yaw(c: (usize, usize)) -> f32 { hash01(c.0, c.1, 9) * std::f32::consts::TAU }
+
+fn tree_species(r: &sim::resources::Resource) -> sim::trees::Tree {
+    r.species.unwrap_or_else(|| sim::trees::Tree::all().next().expect("tree species"))
+}
+
+fn tree_scale(r: &sim::resources::Resource) -> Vec3 {
+    let hash_scale = 0.8 + 0.4 * hash01(r.cell.0, r.cell.1, 5);
+    if r.snag { return Vec3::splat(TREE_SCALE * hash_scale); }
+    let st = sim::forestry::TreeStage::of_age(r.age_days);
+    let sc = if r.kind.is_tree() { growing_scale(st, r.growth()) } else { stage_scale(st) };
+    sc * TREE_SCALE * hash_scale
+}
+
 fn spawn_topple(commands: &mut Commands, models: &Models, sim: &sim::SimState, r: &sim::resources::Resource, season: models::Season, now: f32) {
-    let c = r.cell;
-    let scale = stage_scale(sim::forestry::TreeStage::Mature) * TREE_SCALE * (0.8 + 0.4 * hash01(c.0, c.1, 5));
-    let tr = res_transform(sim, r, scale);
-    let variant = ((hash01(c.0, c.1, 17) * 4.0) as usize).min(3);
-    commands.spawn((Mesh3d(models.tree(r.species.expect("a tree has a species"), season, 0)), MeshMaterial3d(models.tree_tints[variant].clone()), tr, super::Topple { start: now, base: tr }));
+    let tr = res_transform(sim, r, tree_scale(r));
+    let mesh = if r.snag { models.snag.clone() } else { models.tree(tree_species(r), season, 0) };
+    commands.spawn((Mesh3d(mesh), MeshMaterial3d(material_for(models, r)), tr, super::Topple { start: now, base: tr }));
 }
 
 pub fn res_sig(r: &sim::resources::Resource, depth: f32) -> ResSig {
@@ -449,7 +505,8 @@ pub struct ResourceSync {
 #[derive(Default)]
 pub struct BuildingSync {
     time: f64,
-    bld: SyncedMap<BuildingId, (Entity, (BuildingKind, (usize, usize), u8, bool, bool))>,
+    season: u8,
+    bld: SyncedMap<BuildingId, (Entity, (BuildingKind, (usize, usize), u8, u8, bool, bool))>,
     anchors: HashMap<BuildingId, f32>,
     wear: HashMap<BuildingId, (u8, f32, f32)>,
 }
@@ -465,19 +522,21 @@ pub fn growing_scale(st: sim::forestry::TreeStage, growth: f32) -> Vec3 {
     stage_scale(st).lerp(stage_scale(next), growth)
 }
 
-enum Extra { None, Tree(TreeLod), Plant(PlantLook) }
+enum Extra { None, Tree(TreeLod), Felled(FelledLook), Plant(PlantLook) }
 
-fn res_visual(models: &Models, r: &sim::resources::Resource, season: models::Season) -> (Handle<Mesh>, Vec3, Extra) {
+fn res_visual(models: &mut Models, meshes: &mut Assets<Mesh>, r: &sim::resources::Resource, season: models::Season) -> (Handle<Mesh>, Vec3, Extra) {
     let (sig, c) = (res_sig(r, 0.0), r.cell);
-    let hash_scale = 0.8 + 0.4 * hash01(c.0, c.1, 5);
     match sig {
-        ResSig::Tree(_) if r.snag => (models.snag.clone(), Vec3::splat(TREE_SCALE * hash_scale), Extra::None),
+        ResSig::Tree(_) if r.snag => (models.snag.clone(), tree_scale(r), Extra::None),
         ResSig::Tree(_) => {
-            let sp = r.species.expect("a tree has a species");
-            let st = r.stage().unwrap_or(sim::forestry::TreeStage::Mature);
-            (models.tree(sp, season, 0), growing_scale(st, r.growth()) * TREE_SCALE * hash_scale, Extra::Tree(TreeLod { species: sp, lod: 0, season, cutaway: false }))
+            let sp = tree_species(r);
+            (models.tree(sp, season, 0), tree_scale(r), Extra::Tree(TreeLod { species: sp, lod: 0, season, cutaway: false }))
         }
-        ResSig::Felled(logs, branches) => (models.felled[logs as usize * 2 + branches as usize].clone(), Vec3::splat(WORLD_SCALE), Extra::None),
+        ResSig::Felled(logs, branches) => {
+            let sp = tree_species(r);
+            let mesh = models.felled(meshes, sp, season, logs, branches, r.snag);
+            (mesh, tree_scale(r), Extra::Felled(FelledLook { species: sp, season, logs, branches, snag: r.snag }))
+        }
         ResSig::Plant(_, q, seedling) | ResSig::Floating(_, q, _, seedling) => {
             let plant = r.plant.unwrap_or_else(|| sim::plants::Plant::all().find(|p| p.aquatic() == r.kind.aquatic()).expect("a plant of each habitat"));
             let size = if seedling { stage_scale(sim::forestry::TreeStage::Seedling).x } else { 0.55 + 0.45 * q as f32 / 4.0 };
@@ -499,18 +558,19 @@ fn res_transform(sim: &sim::SimState, r: &sim::resources::Resource, scale: Vec3)
     let ground = height_at_world(&sim.height, p.x, p.y);
     let depth = sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0).max(0.0);
     let y = match r.kind {
-        k if k.is_tree() => ground - 0.05,
+        k if k.is_tree() || k.is_felled() => ground - 0.05,
         k if k.is_food_plant() && k.aquatic() => ground + depth,
         k if k.row().model == "pebbles" && r.wet => ground.max(ground + depth + 0.04 - super::deposits::GRAVEL_BAR_H),
         _ => ground,
     };
-    Transform::from_xyz(p.x, y, p.y).with_rotation(Quat::from_rotation_y(hash01(c.0, c.1, 9) * std::f32::consts::TAU)).with_scale(scale)
+    Transform::from_xyz(p.x, y, p.y).with_rotation(Quat::from_rotation_y(tree_yaw(c))).with_scale(scale)
 }
 
 fn material_for(models: &Models, r: &sim::resources::Resource) -> Handle<StandardMaterial> {
-    if r.stage() == Some(sim::forestry::TreeStage::Old) { models.old_tree.clone() }
-    else if r.kind.is_tree() { models.tree_tints[((hash01(r.cell.0, r.cell.1, 17) * 4.0) as usize).min(3)].clone() }
-    else if r.kind.row().model == "mud" { models.wet.clone() }
+    if (r.kind.is_tree() || r.kind.is_felled()) && !r.snag {
+        if sim::forestry::TreeStage::of_age(r.age_days) == sim::forestry::TreeStage::Old { models.old_tree.clone() }
+        else { models.tree_tints[((hash01(r.cell.0, r.cell.1, 17) * 4.0) as usize).min(3)].clone() }
+    } else if r.kind.row().model == "mud" { models.wet.clone() }
     else { models.white.clone() }
 }
 
@@ -521,14 +581,25 @@ fn hidden(sim: &sim::SimState, r: &sim::resources::Resource) -> bool {
             || sim.water.riverbed.get(r.cell.0, r.cell.1).is_some_and(|&b| (b * sim::water::RIVERBED_STEPS).round() > 3.0))
 }
 
-fn show_resource(commands: &mut Commands, res: &mut HashMap<ResourceId, (Entity, ResSig)>, models: &Models, sim: &sim::SimState, r: &sim::resources::Resource, season: models::Season, now: f32) {
+#[allow(clippy::too_many_arguments)]
+fn show_resource(
+    commands: &mut Commands, res: &mut HashMap<ResourceId, (Entity, ResSig)>, models: &mut Models, meshes: &mut Assets<Mesh>,
+    sim: &sim::SimState, r: &sim::resources::Resource, season: models::Season, now: f32, felled_hidden: &Query<&FelledHidden>,
+) {
     let sig = res_sig(r, sim.water.depth.get(r.cell.0, r.cell.1).copied().unwrap_or(0.0));
     let old = res.get(&r.id).copied();
     if old.is_some_and(|(_, s)| s == sig) { return; }
-    if let Some((_, ResSig::Tree(_))) = old {
-        if matches!(sig, ResSig::Felled(..)) && !r.snag { spawn_topple(commands, models, sim, r, season, now); }
+    let just_felled = matches!(old, Some((_, ResSig::Tree(_)))) && matches!(sig, ResSig::Felled(..));
+    if just_felled {
+        spawn_topple(commands, models, sim, r, season, now);
     }
-    let (mesh, scale, extra) = res_visual(models, r, season);
+    let (full_mesh, scale, extra) = res_visual(models, meshes, r, season);
+    let hide_until = if just_felled {
+        Some(now + super::TOPPLE_S)
+    } else if matches!(sig, ResSig::Felled(..)) {
+        old.and_then(|(e, _)| felled_hidden.get(e).ok().map(|h| h.until))
+    } else { None };
+    let mesh = if hide_until.is_some() { models.felled(meshes, tree_species(r), season, 0, false, r.snag) } else { full_mesh.clone() };
     let tr = res_transform(sim, r, scale);
     let base = (Mesh3d(mesh), MeshMaterial3d(material_for(models, r)), tr);
     let e = match old {
@@ -536,9 +607,14 @@ fn show_resource(commands: &mut Commands, res: &mut HashMap<ResourceId, (Entity,
             let mut ec = commands.entity(e);
             ec.insert(base).remove::<bevy::camera::primitives::Aabb>();
             match extra {
-                Extra::Tree(l) => ec.insert((l, Sway(tr.rotation))).remove::<PlantLook>(),
-                Extra::Plant(p) => ec.insert(p).remove::<(TreeLod, Sway)>(),
-                Extra::None => ec.remove::<(TreeLod, Sway, PlantLook)>(),
+                Extra::Tree(l) => ec.insert((l, Sway(tr.rotation))).remove::<(PlantLook, FelledLook, FelledHidden)>(),
+                Extra::Felled(f) => {
+                    ec.insert(f).remove::<(TreeLod, Sway, PlantLook)>();
+                    if let Some(until) = hide_until { ec.insert(FelledHidden { until, mesh: full_mesh }); } else { ec.remove::<FelledHidden>(); }
+                    &mut ec
+                }
+                Extra::Plant(p) => ec.insert(p).remove::<(TreeLod, Sway, FelledLook, FelledHidden)>(),
+                Extra::None => ec.remove::<(TreeLod, Sway, PlantLook, FelledLook, FelledHidden)>(),
             };
             e
         }
@@ -546,6 +622,7 @@ fn show_resource(commands: &mut Commands, res: &mut HashMap<ResourceId, (Entity,
             let mut ec = commands.spawn(base);
             match extra {
                 Extra::Tree(l) => { ec.insert((l, Sway(tr.rotation))); }
+                Extra::Felled(f) => { ec.insert(f); }
                 Extra::Plant(p) => { ec.insert(p); }
                 Extra::None => {}
             }
@@ -566,12 +643,14 @@ fn plant_water(sim: &sim::SimState) -> Vec<(u64, u64)> {
     }).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sync_sim_resources(
-    mut commands: Commands, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, models: Option<Res<Models>>,
+    mut commands: Commands, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, models: Option<ResMut<Models>>,
+    mut meshes: ResMut<Assets<Mesh>>, felled_hidden: Query<&FelledHidden>,
     mut st: Local<ResourceSync>, clock: Res<super::RenderClock>,
 ) {
     let _p = ::sim::prof::scope("game/sync sim resources");
-    let Some(models) = models else { return };
+    let Some(mut models) = models else { return };
     let (sim, season) = (&sim.0, models::Season::at(season.phase));
     if st.res.reset_if(sim.instance, &mut commands, |c, (e, _)| c.entity(e).despawn()) {
         for e in st.rocks.drain(..).flatten() { commands.entity(e).despawn(); }
@@ -590,7 +669,7 @@ pub(super) fn sync_sim_resources(
             let mut live = HashSet::with_capacity(sim.resources.items().len());
             for r in sim.resources.items() {
                 if rides_water(r) { st.plants.known.insert(r.id); st.plants.at.push((r.id, tile_of(r), r.kind.aquatic())); }
-                if shown(r) { live.insert(r.id); show_resource(&mut commands, &mut st.res.map, &models, sim, r, season, clock.0); }
+                if shown(r) { live.insert(r.id); show_resource(&mut commands, &mut st.res.map, &mut models, &mut meshes, sim, r, season, clock.0, &felled_hidden); }
             }
             st.res.retain_live(&live, &mut commands, |c, (e, _)| c.entity(e).despawn());
             st.plants.tiles = plant_water(sim);
@@ -613,7 +692,7 @@ pub(super) fn sync_sim_resources(
                     _ => lost |= st.plants.known.remove(&id),
                 }
                 match r.filter(|r| shown(r)) {
-                    Some(r) => show_resource(&mut commands, &mut st.res.map, &models, sim, r, season, clock.0),
+                    Some(r) => show_resource(&mut commands, &mut st.res.map, &mut models, &mut meshes, sim, r, season, clock.0, &felled_hidden),
                     None => if let Some((e, _)) = st.res.map.remove(&id) { commands.entity(e).despawn(); },
                 }
             }
@@ -622,7 +701,7 @@ pub(super) fn sync_sim_resources(
                 let _p = ::sim::prof::scope("game/sync sim resources/fog cleared");
                 for r in sim.resources.items() {
                     if !st.res.map.contains_key(&r.id) && shown(r) {
-                        show_resource(&mut commands, &mut st.res.map, &models, sim, r, season, clock.0);
+                        show_resource(&mut commands, &mut st.res.map, &mut models, &mut meshes, sim, r, season, clock.0, &felled_hidden);
                     }
                 }
             }
@@ -656,6 +735,34 @@ pub fn build_progress(sim: &sim::SimState, b: &sim::buildings::Building) -> f32 
     if b.status == Status::Complete { 1.0 } else { sim.work.progress(b.id).unwrap_or(0.0).clamp(0.0, 0.999) }
 }
 
+fn building_yaw(sim: &sim::SimState, b: &sim::buildings::Building) -> f32 {
+    let m = b.kind.row().model.as_str();
+    if matches!(m, "raft_landing" | "haul_island" | "cache_island") {
+        let (w, h) = b.kind.spec().footprint;
+        let (x0, y0) = (b.pos.0 as i32, b.pos.1 as i32);
+        let depth = |x: i32, y: i32| {
+            if x < 0 || y < 0 { 0.0 } else { sim.water.depth.get(x as usize, y as usize).copied().unwrap_or(0.0).max(0.0) }
+        };
+        let sides = [
+            ((0..w as i32).map(|dx| depth(x0 + dx, y0 + h as i32)).sum::<f32>(), 0.0f32),
+            ((0..w as i32).map(|dx| depth(x0 + dx, y0 - 1)).sum::<f32>(), std::f32::consts::PI),
+            ((0..h as i32).map(|dy| depth(x0 + w as i32, y0 + dy)).sum::<f32>(), std::f32::consts::FRAC_PI_2),
+            ((0..h as i32).map(|dy| depth(x0 - 1, y0 + dy)).sum::<f32>(), -std::f32::consts::FRAC_PI_2),
+        ];
+        let best = sides.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map_or(0.0, |s| s.1);
+        return if m == "cache_island" { best + std::f32::consts::PI } else { best };
+    }
+    hash01(b.pos.0, b.pos.1, 41) * std::f32::consts::TAU
+}
+
+fn stock_fill(sim: &sim::SimState, b: &sim::buildings::Building) -> u8 {
+    let cap = b.kind.spec().capacity;
+    if !b.is_complete() || cap <= 0.0 { return 0; }
+    let stock: f32 = sim::buildings::Good::all().map(|g| sim.buildings.stores.stock_of(b.id, g)).sum();
+    let ratio = stock / cap;
+    if ratio < 0.12 { 0 } else if ratio < 0.6 { 1 } else { 2 }
+}
+
 fn building_transform(sim: &sim::SimState, b: &sim::buildings::Building, anchor: Option<f32>) -> Transform {
     let c = cell_xz(sim, b.centre());
     let grounds: Vec<f32> = b.cells().map(|c| { let p = cell_mid(sim, c); height_at_world(&sim.height, p.x, p.y) }).collect();
@@ -663,11 +770,12 @@ fn building_transform(sim: &sim::SimState, b: &sim::buildings::Building, anchor:
         let mean = grounds.iter().sum::<f32>() / grounds.len().max(1) as f32;
         let surface = b.cells().filter_map(|(x, y)| Some(sim.height.get(x, y)? + sim.water.depth.get(x, y).copied().filter(|d| *d > 0.02)?)).fold(f32::MIN, f32::max);
         let dry = if surface == f32::MIN { grounds.iter().copied().fold(f32::MIN, f32::max) - 0.05 } else { f32::MIN };
-        mean.max(surface + 0.08).max(dry).max(anchor.unwrap_or(f32::MIN))
+        let want = mean.max(surface + 0.08).max(dry);
+        anchor.map_or(want, |a| if (want - a).abs() > 0.08 { want } else { a.max(want) })
     } else {
         grounds.iter().copied().fold(f32::MAX, f32::min)
     };
-    Transform::from_xyz(c.x, y, c.y).with_scale(Vec3::splat(BUILDING_SIZE))
+    Transform::from_xyz(c.x, y, c.y).with_rotation(Quat::from_rotation_y(building_yaw(sim, b))).with_scale(Vec3::splat(BUILDING_SIZE))
 }
 
 fn wear_band(condition: f32) -> u8 {
@@ -676,27 +784,30 @@ fn wear_band(condition: f32) -> u8 {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_sim_buildings(
-    mut commands: Commands, sim: Res<Sim>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
+    mut commands: Commands, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>, mut puff_mesh: ResMut<super::effects::PuffMesh>,
-    clock: Res<super::RenderClock>, mut st: Local<BuildingSync>,
+    children: Query<&Children>, clock: Res<super::RenderClock>, mut st: Local<BuildingSync>,
 ) {
     let _p = ::sim::prof::scope("game/sync sim buildings");
     let Some(mut models) = models else { return };
     let (changed, epoch, sim) = (sim.is_changed(), sim.0.instance, &sim.0);
+    let sband = models::season_band(season.phase);
     if st.bld.reset_if(epoch, &mut commands, |c, (e, _)| c.entity(e).despawn()) {
         st.anchors.clear();
         st.wear.clear();
         st.time = f64::NEG_INFINITY;
     }
-    if sim.time_days == st.time && !changed && !st.bld.map.is_empty() { return; }
+    if sim.time_days == st.time && !changed && st.season == sband && !st.bld.map.is_empty() { return; }
     st.time = sim.time_days;
+    st.season = sband;
     let white = models.white.clone();
     let mut live = HashSet::new();
     let mut puffs = Vec::new();
     for b in sim.buildings.buildings.iter().filter(|b| !b.kind.is_waterworks()) {
         live.insert(b.id);
         let stage = if sim.buildings.stranded(b, &sim.water.depth) { models::DRY_STAGE } else { models::stage_of(build_progress(sim, b)) };
-        let sig = (b.kind, b.pos, stage, b.reinforced, b.pebbled);
+        let look_bits = sband | (stock_fill(sim, b) << 2);
+        let sig = (b.kind, b.pos, stage, look_bits, b.reinforced, b.pebbled);
         let band = if b.is_complete() { wear_band(b.condition) } else { 0 };
         let (was_band, was_cond, mut puffed) = st.wear.get(&b.id).copied().unwrap_or((band, b.condition, -100.0));
         let c = cell_xz(sim, b.centre());
@@ -712,9 +823,13 @@ pub(super) fn sync_sim_buildings(
             let mut tr = building_transform(sim, b, anchor);
             tr.scale.y *= sag;
             if band != was_band {
-                commands.entity(e).insert((MeshMaterial3d(wear_mat(&models, band)), super::effects::Grow { base: tr.scale, from: Vec3::new(1.0, (1.0 - 0.04 * was_band as f32) / sag, 1.0), since: clock.0, secs: 1.5 }));
+                let mat = wear_mat(&models, band);
+                commands.entity(e).insert((MeshMaterial3d(mat.clone()), super::effects::Grow { base: tr.scale, from: Vec3::new(1.0, (1.0 - 0.04 * was_band as f32) / sag, 1.0), since: clock.0, secs: 1.5 }));
+                if let Ok(ch) = children.get(e) {
+                    for child in ch.iter() { commands.entity(child).insert(MeshMaterial3d(mat.clone())); }
+                }
             }
-            if tr.translation.y > anchor.unwrap_or(f32::MIN) + 0.01 {
+            if anchor.is_none_or(|a| (tr.translation.y - a).abs() > 0.01) {
                 commands.entity(e).insert(tr);
                 st.anchors.insert(b.id, tr.translation.y);
             }
@@ -724,12 +839,20 @@ pub(super) fn sync_sim_buildings(
         let mut tr = building_transform(sim, b, st.anchors.get(&b.id).copied());
         st.anchors.insert(b.id, tr.translation.y);
         tr.scale.y *= sag;
-        let mesh = models.structs.entry((b.kind, stage)).or_insert_with(|| meshes.add(models::struct_mesh(b.kind, stage))).clone();
-        let e = commands.spawn((Target::Building(b.id), Mesh3d(mesh), MeshMaterial3d(wear_mat(&models, band)), tr, Visibility::Inherited)).id();
+        let mesh = models.structs.entry((b.kind, stage, look_bits, false)).or_insert_with(|| meshes.add(models::struct_mesh(b.kind, stage, look_bits, false))).clone();
+        let mat = wear_mat(&models, band);
+        let e = commands.spawn((
+            Target::Building(b.id),
+            super::BuildingLod { kind: b.kind, stage, look_bits, far: false },
+            Mesh3d(mesh),
+            MeshMaterial3d(mat.clone()),
+            tr,
+            Visibility::Inherited,
+        )).id();
         for (pebbled, on) in [(false, b.reinforced), (true, b.pebbled)] {
             if !on { continue; }
             let handle = models.reinforcements.entry((b.kind, pebbled)).or_insert_with(|| meshes.add(if pebbled { models::pebble_facing_mesh(b.kind) } else { models::reinforcement_mesh(b.kind) })).clone();
-            commands.spawn((Target::Building(b.id), Mesh3d(handle), MeshMaterial3d(white.clone()), Transform::IDENTITY, ChildOf(e)));
+            commands.spawn((Target::Building(b.id), Mesh3d(handle), MeshMaterial3d(mat.clone()), Transform::IDENTITY, ChildOf(e)));
         }
         if replaced || (!b.is_complete() && stage == 0) {
             commands.entity(e).insert(super::effects::Grow { base: tr.scale, from: Vec3::new(1.02, 0.8, 1.02), since: clock.0, secs: 0.6 });
@@ -749,7 +872,7 @@ pub struct Piece { pub cx: i32, pub cz: i32, pub yaw: i32, pub len: u32 }
 impl Piece {
     fn new(centre: Vec2, along: Vec2) -> Piece {
         let yaw = (-along.y).atan2(along.x);
-        Piece { cx: (centre.x * 100.0).round() as i32, cz: (centre.y * 100.0).round() as i32, yaw: (yaw * 100.0).round() as i32, len: ((along.length().max(0.2) + 0.25) * 10.0).round() as u32 }
+        Piece { cx: (centre.x * 100.0).round() as i32, cz: (centre.y * 100.0).round() as i32, yaw: (yaw * 100.0).round() as i32, len: ((along.length().max(0.2) + 0.25) * 4.0).round() as u32 }
     }
     pub fn centre(&self) -> (f32, f32) { (self.cx as f32 / 100.0, self.cz as f32 / 100.0) }
     pub fn yaw(&self) -> f32 { self.yaw as f32 / 100.0 }
@@ -842,20 +965,49 @@ fn dam_walls(sim: &sim::SimState) -> HashMap<(usize, usize), (DamCellVis, bool)>
     for (c, p) in wall_pieces(&loose) { pieces.insert(c, (p, None)); }
     cells.iter().filter_map(|(&c, &(d, stage))| {
         let (piece, down) = *pieces.get(&c)?;
-        let steps = (d / DAM_STEP).round().clamp(1.0, 16.0) as u8;
+        let steps = (d / DAM_STEP - 1e-3).ceil().clamp(1.0, 16.0) as u8;
         Some((c, (DamCellVis { steps, stage, piece, flip: faces_downstream(sim, c, &piece, down), faced: down.is_some() && faced_cells.contains(&c) }, down.is_none())))
     }).collect()
+}
+
+fn packing_cells(sim: &sim::SimState) -> HashMap<(usize, usize), (f32, f32, f32)> {
+    let mut out: HashMap<(usize, usize), (f32, f32, f32)> = HashMap::new();
+    let need = sim::dams::pack_labour().max(1e-3);
+    let step_sticks = sim::dams::sticks_per_step();
+    for ag in sim.agents.by_id.values() {
+        let sim::agents::Task::Work { site, cell: Some(c), kind: sim::agents::WorkKind::Dam, progress } = ag.task else { continue };
+        if ag.cell.0.abs_diff(c.0).max(ag.cell.1.abs_diff(c.1)) > 1 { continue; }
+        let frac = ((progress / need - 0.12) / 0.88).clamp(0.0, 1.0);
+        if frac <= 0.0 { continue; }
+        let Some(dc) = sim::dams::dam(sim, site).and_then(|d| d.cells.iter().find(|x| x.cell == c)) else { continue };
+        let now = sim::dams::built(sim, c);
+        if now >= dc.target - 1e-3 { continue; }
+        let share = (ag.load.map_or(step_sticks, |l| l.amount) / step_sticks).clamp(0.0, 1.0);
+        let next = (now + sim::dams::STEP_HEIGHT * share).min(dc.target);
+        if next <= now + 1e-3 { continue; }
+        out.entry(c).and_modify(|e| { if frac > e.2 { *e = (now, next, frac); } }).or_insert((now, next, frac));
+    }
+    out
 }
 
 fn dams_key(sim: &sim::SimState) -> ((u64, u64), (u64, u64), u64) {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut add = |v: u64| h = (h ^ v).wrapping_mul(0x100_0000_01b3);
     for b in &sim.buildings.buildings {
-        let Some(d) = b.dam.as_deref() else { continue };
-        for v in [b.id.0, d.rows as u64, b.pebbled as u64, d.downstream.0 as u64 ^ (d.downstream.1 as u64) << 32] { add(v); }
-        for c in &d.cells {
-            add(c.cell.0 as u64 ^ (c.cell.1 as u64) << 24 ^ (c.row as u64) << 48);
-            add(c.target.to_bits() as u64);
+        if let Some(d) = b.dam.as_deref() {
+            for v in [b.id.0, d.rows as u64, b.pebbled as u64, d.downstream.0 as u64 ^ (d.downstream.1 as u64) << 32] { add(v); }
+            for c in &d.cells {
+                add(c.cell.0 as u64 ^ (c.cell.1 as u64) << 24 ^ (c.row as u64) << 48);
+                add(c.target.to_bits() as u64);
+            }
+            for g in &d.gates {
+                add(g.cell.0 as u64 ^ (g.cell.1 as u64) << 24 ^ (g.built as u64) << 48 ^ (g.lock as u64) << 50);
+            }
+        }
+        if let Some(ba) = b.basin.as_deref() {
+            if b.pebbled {
+                add(b.id.0 ^ (ba.cells.len() as u64) << 32 ^ 0x55AA);
+            }
         }
     }
     (sim.water.dam_height.stamp(), sim.water.dam_integrity.stamp(), h)
@@ -865,8 +1017,11 @@ fn dams_key(sim: &sim::SimState) -> ((u64, u64), (u64, u64), u64) {
 pub struct DamSync {
     time: f64,
     cells: SyncedMap<(usize, usize), (Entity, DamCellVis)>,
+    gates: SyncedMap<(usize, usize), (Entity, (i32, i32))>,
+    basin_rims: SyncedMap<((usize, usize), u8), Entity>,
     walls: HashMap<(usize, usize), (DamCellVis, bool)>,
     key: Option<(((u64, u64), (u64, u64), u64), usize)>,
+    was_packing: bool,
 }
 
 fn piece_transform(sim: &sim::SimState, piece: &Piece, flip: bool, lift: impl Fn(f32) -> f32) -> Transform {
@@ -875,19 +1030,30 @@ fn piece_transform(sim: &sim::SimState, piece: &Piece, flip: bool, lift: impl Fn
         .with_rotation(Quat::from_rotation_y(piece.yaw() + if flip { std::f32::consts::PI } else { 0.0 }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sync_sim_dams(
     mut commands: Commands, sim: Res<Sim>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
-    clock: Res<super::RenderClock>, mut st: Local<DamSync>,
+    mut materials: ResMut<Assets<StandardMaterial>>, mut puff_mesh: ResMut<super::effects::PuffMesh>,
+    mut transforms: Query<&mut Transform>, mut st: Local<DamSync>,
 ) {
     let _p = ::sim::prof::scope("game/sync sim dams");
     let Some(mut models) = models else { return };
     let (changed, epoch, sim) = (sim.is_changed(), sim.0.instance, &sim.0);
-    if st.cells.reset_if(epoch, &mut commands, |c, (e, _)| c.entity(e).despawn()) { st.time = f64::NEG_INFINITY; st.key = None; st.walls.clear(); }
+    if st.cells.reset_if(epoch, &mut commands, |c, (e, _)| c.entity(e).despawn()) {
+        st.gates.reset_if(epoch, &mut commands, |c, (e, _)| c.entity(e).despawn());
+        st.basin_rims.reset_if(epoch, &mut commands, |c, e| c.entity(e).despawn());
+        st.time = f64::NEG_INFINITY;
+        st.key = None;
+        st.walls.clear();
+        st.was_packing = false;
+    }
     if sim.time_days == st.time && !changed { return; }
     st.time = sim.time_days;
     let st = &mut *st;
+    let packing = packing_cells(sim);
     let key = (dams_key(sim), sim::locks::built(sim).count());
-    if st.key != Some(key) {
+    let key_changed = st.key != Some(key);
+    if key_changed {
         st.walls = dam_walls(sim);
         st.key = Some(key);
     } else {
@@ -897,45 +1063,112 @@ pub(super) fn sync_sim_dams(
             turned |= flip != vis.flip;
             vis.flip = flip;
         }
-        if !turned && st.cells.map.len() == st.walls.len() { return; }
+        if !turned && packing.is_empty() && !st.was_packing && st.cells.map.len() == st.walls.len() { return; }
     }
-    let want: HashMap<(usize, usize), DamCellVis> = st.walls.iter().map(|(c, (vis, _))| (*c, *vis)).collect();
-    let mut was_steps = HashMap::new();
+    let mut want: HashMap<(usize, usize), DamCellVis> = st.walls.iter().map(|(c, (vis, _))| (*c, *vis)).collect();
+    for (&c, &(_, next, _)) in &packing {
+        if let Some(vis) = want.get_mut(&c) {
+            vis.steps = (next / DAM_STEP - 1e-3).ceil().clamp(1.0, 16.0) as u8;
+            if vis.stage == DamStage::Staked { vis.stage = DamStage::Rising; }
+        }
+    }
+    let scale_y = |c: (usize, usize)| match packing.get(&c) {
+        Some(&(now, next, frac)) => {
+            let from = if now <= 1e-3 { 0.18 } else { (now / next).clamp(0.2, 1.0) };
+            from + (1.0 - from) * frac * frac * (3.0 - 2.0 * frac)
+        }
+        None => 1.0,
+    };
+    let mut was_vis = HashMap::new();
     let gone: Vec<_> = st.cells.map.iter().filter(|(c, (_, v))| want.get(*c) != Some(v)).map(|(c, _)| *c).collect();
     for c in gone {
-        if let Some((e, v)) = st.cells.map.remove(&c) { commands.entity(e).despawn(); was_steps.insert(c, v.steps); }
+        if let Some((e, v)) = st.cells.map.remove(&c) { commands.entity(e).despawn(); was_vis.insert(c, (v.steps, v.stage)); }
+    }
+    if !packing.is_empty() || st.was_packing {
+        for (&c, &(e, _)) in &st.cells.map {
+            if let Ok(mut tr) = transforms.get_mut(e) { tr.scale.y = scale_y(c); }
+        }
     }
     let white = models.white.clone();
     for (&c, &vis) in &want {
         if st.cells.map.contains_key(&c) { continue; }
         let variant = (hash01(c.0, c.1, 21) * 3.0) as u32 % 3;
-        let mesh = models.dams.entry((vis.steps, vis.piece.len, variant, vis.stage, vis.faced)).or_insert_with(|| meshes.add(if vis.faced {
-            super::structures::faced_dam_cell_mesh(vis.steps, vis.piece.len as f32 / 10.0, variant, vis.stage)
-        } else {
-            super::structures::dam_cell_mesh(vis.steps, vis.piece.len as f32 / 10.0, variant, vis.stage)
-        })).clone();
-        let tr = piece_transform(sim, &vis.piece, vis.flip, |g| g);
-        let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(white.clone()), tr)).id();
-        if let Some(&old) = was_steps.get(&c).filter(|&&o| o != vis.steps && vis.steps > 0) {
-            commands.entity(e).insert(super::effects::Grow { base: tr.scale, from: Vec3::new(1.0, (old as f32 / vis.steps as f32).clamp(0.05, 4.0), 1.0), since: clock.0, secs: 1.0 });
+        let mesh = models.dams.entry((vis.steps, vis.piece.len, variant, vis.stage, vis.faced, false)).or_insert_with(|| {
+            meshes.add(super::structures::dam_cell_mesh(vis.steps, vis.piece.len as f32 / 4.0, variant, vis.stage, vis.faced, false))
+        }).clone();
+        let mut tr = piece_transform(sim, &vis.piece, vis.flip, |g| g);
+        tr.scale.y = scale_y(c);
+        let e = commands.spawn((
+            super::DamLod { steps: vis.steps, len: vis.piece.len, variant, stage: vis.stage, faced: vis.faced, far: false },
+            Mesh3d(mesh),
+            MeshMaterial3d(white.clone()),
+            tr,
+        )).id();
+        if !packing.contains_key(&c)
+            && was_vis.get(&c).is_some_and(|&(os, ost)| vis.stage != DamStage::Staked && (ost == DamStage::Staked || vis.steps > os || (ost == DamStage::Rising && vis.stage == DamStage::Done)))
+        {
+            super::effects::puff(&mut commands, &mut meshes, &mut materials, &mut puff_mesh, tr.translation + Vec3::Y * (vis.steps as f32 * DAM_STEP * 0.5), 0.9);
         }
         if let Some(b) = sim.buildings.buildings.iter().rev().find(|b| b.kind.is_dam() && b.cells().any(|cell| cell == c)) {
             commands.entity(e).insert(Target::Building(b.id));
         }
         st.cells.map.insert(c, (e, vis));
     }
+    if key_changed {
+        let mut live_gates = HashSet::new();
+        for b in &sim.buildings.buildings {
+            let Some(d) = b.dam.as_deref() else { continue };
+            let yaw = (d.downstream.0 as f32).atan2(d.downstream.1 as f32);
+            let yq = (yaw * 100.0).round() as i32;
+            for g in d.gates.iter().filter(|g| g.built && !sim::locks::is_lock(sim, g.cell)) {
+                let h = (g.top - g.floor).max(0.45);
+                let hq = (h * 20.0).round() as i32;
+                live_gates.insert(g.cell);
+                if st.gates.map.get(&g.cell).is_some_and(|(_, s)| *s == (yq, hq)) { continue; }
+                if let Some((old, _)) = st.gates.map.remove(&g.cell) { commands.entity(old).despawn(); }
+                let p = cell_mid(sim, g.cell);
+                let tr = Transform::from_xyz(p.x, g.floor, p.y).with_rotation(Quat::from_rotation_y(yaw)).with_scale(Vec3::new(1.0, h, 1.0));
+                let e = commands.spawn((Target::Building(b.id), Mesh3d(models.gate_frame.clone()), MeshMaterial3d(white.clone()), tr)).id();
+                st.gates.map.insert(g.cell, (e, (yq, hq)));
+            }
+        }
+        st.gates.retain_live(&live_gates, &mut commands, |c, (e, _)| c.entity(e).despawn());
+        let mut live_rims = HashSet::new();
+        for b in sim.buildings.buildings.iter().filter(|b| b.pebbled && b.basin.is_some()) {
+            let ba = b.basin.as_deref().unwrap();
+            let set: HashSet<(usize, usize)> = ba.cells.iter().map(|c| c.cell).collect();
+            for &c in &set {
+                let dirs: [(i32, i32, u8, f32); 4] = [(0, -1, 0, 0.0), (0, 1, 1, std::f32::consts::PI), (-1, 0, 2, std::f32::consts::FRAC_PI_2), (1, 0, 3, -std::f32::consts::FRAC_PI_2)];
+                for (dx, dy, dir_i, yaw) in dirs {
+                    let nb = ((c.0 as i32 + dx).max(0) as usize, (c.1 as i32 + dy).max(0) as usize);
+                    if set.contains(&nb) { continue; }
+                    let rk = (c, dir_i);
+                    live_rims.insert(rk);
+                    if st.basin_rims.map.contains_key(&rk) { continue; }
+                    let p = cell_mid(sim, c) + Vec2::new(dx as f32, dy as f32) * 0.48;
+                    let y = height_at_world(&sim.height, p.x, p.y);
+                    let tr = Transform::from_xyz(p.x, y, p.y).with_rotation(Quat::from_rotation_y(yaw));
+                    let e = commands.spawn((Mesh3d(models.basin_rim.clone()), MeshMaterial3d(white.clone()), tr)).id();
+                    st.basin_rims.map.insert(rk, e);
+                }
+            }
+        }
+        st.basin_rims.retain_live(&live_rims, &mut commands, |c, e| c.entity(e).despawn());
+    }
+    st.was_packing = !packing.is_empty();
 }
 
 #[derive(Default)]
 pub struct GhostSync {
     mats: Option<(Handle<StandardMaterial>, Handle<StandardMaterial>)>,
     cells: HashMap<(usize, usize), (Entity, (u8, Piece, bool, bool))>,
+    building: Option<(Entity, (BuildingKind, (usize, usize), bool))>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_dam_ghosts(
-    mut commands: Commands, sim: Res<Sim>, hud: Option<Res<crate::hud::HudState>>, models: Option<ResMut<Models>>,
-    mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut st: Local<GhostSync>,
+    mut commands: Commands, sim: Res<Sim>, hud: Option<Res<crate::hud::HudState>>, hover: Option<Res<crate::hud::Hover>>,
+    models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut st: Local<GhostSync>,
 ) {
     let _p = ::sim::prof::scope("game/sync dam ghosts");
     let Some(mut models) = models else { return };
@@ -953,18 +1186,37 @@ pub(super) fn sync_dam_ghosts(
     }
     let stale: Vec<_> = st.cells.iter().filter(|(c, (_, k))| want.get(*c) != Some(k)).map(|(c, _)| *c).collect();
     for c in stale { if let Some((e, _)) = st.cells.remove(&c) { commands.entity(e).despawn(); } }
-    if want.is_empty() { return; }
+    let want_bld = hud.as_ref().and_then(|h| match h.tool { crate::hud::Tool::Building(kind) => hover.as_ref().and_then(|hv| hv.cell()).map(|c| (kind, c)), _ => None })
+        .map(|(kind, cell)| {
+            let p = crate::build_logic::site_preview(sim, kind, cell);
+            (kind, p.pos, !p.is_valid())
+        });
+    if st.building.as_ref().map(|(_, k)| *k) != want_bld {
+        if let Some((e, _)) = st.building.take() { commands.entity(e).despawn(); }
+    }
+    if want.is_empty() && want_bld.is_none() { return; }
     let (ok, no) = st.mats.get_or_insert_with(|| {
         let mut m = |c| materials.add(StandardMaterial { base_color: c, alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, ..default() });
         (m(Color::srgba(1.0, 1.0, 1.0, 0.7)), m(Color::srgba(1.0, 0.42, 0.36, 0.7)))
     }).clone();
     for (&c, &(steps, piece, flip, bad)) in &want {
         if st.cells.contains_key(&c) { continue; }
-        let mesh = models.dams.entry((steps, piece.len, 1, DamStage::Done, false)).or_insert_with(|| meshes.add(super::structures::dam_cell_mesh(steps, piece.len as f32 / 10.0, 1, DamStage::Done))).clone();
+        let mesh = models.dams.entry((steps, piece.len, 1, DamStage::Done, false, false)).or_insert_with(|| {
+            meshes.add(super::structures::dam_cell_mesh(steps, piece.len as f32 / 4.0, 1, DamStage::Done, false, false))
+        }).clone();
         let surface = sim.height.get(c.0, c.1).copied().unwrap_or(0.0) + sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
         let tr = piece_transform(sim, &piece, flip, |g| g.max(surface + 0.15 - steps as f32 * DAM_STEP));
         let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(if bad { no.clone() } else { ok.clone() }), tr)).id();
         st.cells.insert(c, (e, (steps, piece, flip, bad)));
+    }
+    if let Some((kind, pos, bad)) = want_bld {
+        if st.building.is_none() {
+            let tmp = sim::buildings::Building::new(BuildingId(0), kind, pos, Status::Complete);
+            let tr = building_transform(sim, &tmp, None);
+            let mesh = models.structs.entry((kind, models::STAGES, 0, false)).or_insert_with(|| meshes.add(models::struct_mesh(kind, models::STAGES, 0, false))).clone();
+            let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(if bad { no } else { ok }), tr, bevy::light::NotShadowCaster)).id();
+            st.building = Some((e, (kind, pos, bad)));
+        }
     }
 }
 

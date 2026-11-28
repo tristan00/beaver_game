@@ -1,17 +1,20 @@
 include!(concat!(env!("OUT_DIR"), "/society_constants.rs"));
-use crate::colony::Colony;
+use std::collections::BTreeSet;
+use crate::buildings::BuildingId;
+use crate::colony::{Beaver, Colony};
 use crate::tuning::colony::{JOIN_ADULT_SHARE, JOIN_MAX_PENDING, JOIN_REQUESTS_PER_YEAR};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct RequestId(pub u64);
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct JoinRequest {
     pub id: RequestId,
     pub name: String,
     pub adult: bool,
     pub at: crate::water::Cell,
     pub arrived_day: f64,
+    pub candidate: Beaver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -40,22 +43,30 @@ impl Society {
         &self.requests
     }
 
-    pub fn answer(&mut self, id: RequestId, a: Answer, colony: &mut Colony, buildings: &[crate::buildings::Building]) -> Result<(), SocietyError> {
+    pub fn get(&self, id: RequestId) -> Option<&JoinRequest> {
+        self.requests.iter().find(|r| r.id == id)
+    }
+
+    pub fn answer(&mut self, id: RequestId, a: Answer, colony: &mut Colony, buildings: &[crate::buildings::Building], preferred: Option<&[BuildingId]>) -> Result<(), SocietyError> {
         let i = self.requests.iter().position(|r| r.id == id).ok_or(SocietyError::NoSuchRequest)?;
         if a == Answer::Accept {
-            colony.admit_wanderer(self.requests[i].adult, buildings).map_err(|e| SocietyError::Colony(e.to_string()))?;
+            let cand = self.requests[i].candidate.clone();
+            colony.admit_candidate(cand, buildings, preferred).map_err(|e| SocietyError::Colony(e.to_string()))?;
         }
         self.requests.remove(i);
         Ok(())
     }
 
-    pub fn raise(&mut self, buildings: &[crate::buildings::Building], adult: bool, sim_time: f64) -> Result<RequestId, SocietyError> {
+    pub fn raise(&mut self, seed: u64, flora: &str, colony: &mut Colony, buildings: &[crate::buildings::Building], adult: bool, sim_time: f64) -> Result<RequestId, SocietyError> {
         let at = buildings.iter().find(|b| b.is_home_ready()).map(|b| b.pos);
         let at = at.ok_or_else(|| SocietyError::Colony("colony has no lodge".into()))?;
         let id = RequestId(self.next_id);
         self.next_id += 1;
-        let name = format!("Wanderer {}", id.0);
-        self.requests.push(JoinRequest { id, name, adult, at, arrived_day: sim_time });
+        let mut taken: BTreeSet<String> = colony.beavers.iter().map(|b| b.name.clone()).collect();
+        taken.extend(self.requests.iter().map(|r| r.name.clone()));
+        let name = crate::names::candidate_name(seed, flora, id.0 ^ 0x5EED, &taken);
+        let candidate = colony.roll_candidate(adult, name.clone());
+        self.requests.push(JoinRequest { id, name, adult, at, arrived_day: sim_time, candidate });
         Ok(id)
     }
 
@@ -83,11 +94,11 @@ impl Society {
         (JOIN_EXPIRES_DAYS - (sim_time - r.arrived_day)).max(0.0)
     }
 
-    pub fn step(&mut self, dt_days: f32, sim_time: f64, colony: &mut Colony, buildings: &crate::buildings::Buildings) {
+    pub fn step(&mut self, seed: u64, flora: &str, dt_days: f32, sim_time: f64, colony: &mut Colony, buildings: &crate::buildings::Buildings) {
         let (due, waiting): (Vec<JoinRequest>, Vec<JoinRequest>) = std::mem::take(&mut self.requests).into_iter().partition(|r| sim_time - r.arrived_day >= JOIN_EXPIRES_DAYS);
         self.requests = waiting;
         for r in due {
-            if let Err(e) = colony.admit_wanderer(r.adult, &buildings.buildings) {
+            if let Err(e) = colony.admit_candidate(r.candidate, &buildings.buildings, None) {
                 crate::trace::event(format!("JOIN_LAPSED {} name={:?} why={e}", crate::trace::sim_stamp(), r.name));
             }
         }
@@ -102,7 +113,7 @@ impl Society {
         let year = (sim_time / crate::calendar::YEAR_DAYS).floor() as i64;
         if self.unit() < JOIN_REQUESTS_PER_YEAR / crate::calendar::YEAR_DAYS as f32 * dt_days {
             let adult = self.unit() < JOIN_ADULT_SHARE;
-            if self.raise(&buildings.buildings, adult, sim_time).is_ok() {
+            if self.raise(seed, flora, colony, &buildings.buildings, adult, sim_time).is_ok() {
                 let before = self.asked.filter(|a| a.0 == year).map_or(0, |a| a.1);
                 self.asked = Some((year, before + 1));
             }

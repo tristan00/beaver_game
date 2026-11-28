@@ -66,8 +66,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (mut s, site) = sim::starts::new_game_on_map(&a.map).unwrap_or_else(|e| panic!("map {}: {e:?}", a.map));
-    s.apply(sim::Command::Settle { cell: site.camp }).expect("settle at the designed start");
+    let (mut s, camp) = sim::starts::new_game_on_map(&a.map).unwrap_or_else(|e| panic!("map {}: {e:?}", a.map));
+    s.apply(sim::Command::Settle { cell: camp }).expect("settle at start");
     let start_wet = runner::wet_cells(&s.water.depth);
 
     let (log, policy_err): (Log, Stdio) = match &a.log {
@@ -94,7 +94,7 @@ fn main() {
         let mut to_policy = child.stdin.take().expect("policy stdin");
         std::thread::spawn(move || loop {
             mail.wanted.store(true, Ordering::Release);
-            let state = {
+            let mut state = {
                 let mut slot = mail.slot.lock().unwrap();
                 loop {
                     if mail.over.load(Ordering::Acquire) {
@@ -106,6 +106,7 @@ fn main() {
                     slot = mail.filled.wait(slot).unwrap();
                 }
             };
+            state.redact_unexplored();
             let bytes = sim::save::encode(&state, &map).expect("encode state");
             let _ = spare_tx.send(state);
             if runner::write_frame(&mut to_policy, &bytes).is_err() {

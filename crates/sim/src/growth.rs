@@ -1,62 +1,81 @@
 include!(concat!(env!("OUT_DIR"), "/growth_constants.rs"));
 
 use crate::colony::Beaver;
-use crate::content::{Job, SkillTrait};
+use crate::content::Job;
+use crate::traits::beaver_mods;
 
-pub fn level(b: &Beaver, t: SkillTrait) -> f32 {
-    Job::with_trait(t).map_or(0.0, |j| b.skills[j])
+pub fn learn_x(b: &Beaver) -> f32 {
+    (1.0 + beaver_mods(b, b.pond_aura).learn).max(0.5)
 }
 
 pub fn learn(b: &mut Beaver, units: f32) {
-    b.experience = (b.experience + units * EXPERIENCE_GAIN * (1.0 - b.experience)).min(1.0);
+    let lx = learn_x(b);
+    b.experience = (b.experience + units * EXPERIENCE_GAIN * lx * (1.0 - b.experience)).min(1.0);
 }
 
 pub fn move_x(b: &Beaver) -> f32 {
-    1.0 + EXPERIENCE_MOVE * b.experience
+    ((1.0 + EXPERIENCE_MOVE * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).move_land)).max(0.5)
+}
+
+pub fn swim_x(b: &Beaver) -> f32 {
+    ((1.0 + EXPERIENCE_MOVE * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).move_swim)).max(0.5)
+}
+
+pub fn work_x(b: &Beaver) -> f32 {
+    let m = beaver_mods(b, b.pond_aura);
+    let crowd = 1.0 - crate::ponds::CROWD_WORK_PENALTY * b.pond_crowd.min(1.0);
+    ((1.0 + m.work) * crowd).max(0.5)
 }
 
 pub fn load_x(b: &Beaver) -> f32 {
-    1.0 + EXPERIENCE_LOAD * b.experience
+    ((1.0 + EXPERIENCE_LOAD * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).load)).max(0.5)
+}
+
+pub fn load_ease(b: &Beaver) -> f32 {
+    beaver_mods(b, b.pond_aura).load_ease.clamp(0.0, 0.85)
+}
+
+pub fn steady_ease(b: &Beaver) -> f32 {
+    beaver_mods(b, b.pond_aura).steady.clamp(0.0, 0.85)
 }
 
 pub fn tire_x(b: &Beaver) -> f32 {
-    1.0 - EXPERIENCE_TIRE * b.experience
+    let m = beaver_mods(b, b.pond_aura);
+    ((1.0 - EXPERIENCE_TIRE * b.experience) * (1.0 - m.rest)).clamp(0.4, 1.5)
+}
+
+pub fn rest_recovery_x(b: &Beaver) -> f32 {
+    let m = beaver_mods(b, b.pond_aura);
+    let crowd = 1.0 - crate::ponds::CROWD_REST_PENALTY * b.pond_crowd.min(1.0);
+    ((1.0 + m.rest) * crowd).max(0.4)
 }
 
 pub fn hunger_x(b: &Beaver) -> f32 {
-    1.0 - EXPERIENCE_HUNGER * b.experience
+    ((1.0 - EXPERIENCE_HUNGER * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).hunger)).clamp(0.5, 1.5)
 }
 
 pub fn cold_x(b: &Beaver) -> f32 {
-    1.0 - EXPERIENCE_COLD * b.experience
+    ((1.0 - EXPERIENCE_COLD * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).cold)).clamp(0.35, 1.5)
 }
 
-pub fn load_pace(b: &Beaver, pace: f32) -> f32 {
-    pace + (1.0 - pace.min(1.0)) * HEAVY_LOAD_EASE * level(b, SkillTrait::HeavyLoads)
+pub fn mood_delta(b: &Beaver) -> f32 {
+    beaver_mods(b, b.pond_aura).mood - crate::ponds::CROWD_MOOD_PENALTY * b.pond_crowd.min(1.5)
 }
 
 pub fn sight_x(b: &Beaver) -> f32 {
-    1.0 + SIGHT_GAIN * level(b, SkillTrait::Sight)
+    (1.0 + beaver_mods(b, b.pond_aura).sight).max(0.6)
 }
 
 pub fn rest_x(b: &Beaver, rest_x: f32) -> f32 {
-    1.0 - (1.0 - rest_x) * (1.0 - STEADY_EASE * level(b, SkillTrait::Steady))
+    1.0 - (1.0 - rest_x) * (1.0 - steady_ease(b))
 }
 
 pub fn heal_x(b: &Beaver) -> f32 {
-    1.0 + HEALING_GAIN * level(b, SkillTrait::Healing)
+    (1.0 + beaver_mods(b, b.pond_aura).heal).max(0.5)
 }
 
 pub fn effect_now(b: &Beaver, job: Job) -> String {
-    let s = b.skills[job];
-    let pct = |x: f32| format!("{:+.0}%", x * 100.0);
-    match job.row().skill_trait {
-        SkillTrait::Speed => format!("×{:.2} pace", crate::agents::skill_pace(s)),
-        SkillTrait::HeavyLoads => format!("{} load slowdown", pct(-HEAVY_LOAD_EASE * s)),
-        SkillTrait::Sight => format!("{} wolf sight", pct(SIGHT_GAIN * s)),
-        SkillTrait::Steady => format!("{} tiredness on work", pct(-STEADY_EASE * s)),
-        SkillTrait::Healing => format!("{} healing", pct(HEALING_GAIN * s)),
-    }
+    format!("×{:.2} pace", crate::agents::skill_pace(b.skills[job]))
 }
 
 pub fn experience_lines(b: &Beaver) -> [(&'static str, String); 5] {
@@ -78,18 +97,21 @@ pub struct Bonus {
     pub from: &'static str,
 }
 
-pub fn bonuses(b: &Beaver) -> [Bonus; 9] {
-    let trait_from = |t: SkillTrait| Job::with_trait(t).map_or("", |j| j.row().skill.as_str());
+pub fn bonuses(b: &Beaver) -> [Bonus; 12] {
     let bonus = |stat, change, less_is_better, from| Bonus { stat, change, less_is_better, from };
+    let m = beaver_mods(b, b.pond_aura);
     [
-        bonus("Walking and swimming", move_x(b) - 1.0, false, "Experience"),
-        bonus("Load carried", load_x(b) - 1.0, false, "Experience"),
-        bonus("Slowdown under a load", -HEAVY_LOAD_EASE * level(b, SkillTrait::HeavyLoads), true, trait_from(SkillTrait::HeavyLoads)),
-        bonus("Tiredness", tire_x(b) - 1.0, true, "Experience"),
-        bonus("Tiredness's drag on work", -STEADY_EASE * level(b, SkillTrait::Steady), true, trait_from(SkillTrait::Steady)),
-        bonus("Hunger", hunger_x(b) - 1.0, true, "Experience"),
-        bonus("Harm from cold", cold_x(b) - 1.0, true, "Experience"),
-        bonus("Wolf sight", sight_x(b) - 1.0, false, trait_from(SkillTrait::Sight)),
-        bonus("Healing", heal_x(b) - 1.0, false, trait_from(SkillTrait::Healing)),
+        bonus("Work effort", work_x(b) - 1.0, false, "Traits & pond"),
+        bonus("Walking", move_x(b) - 1.0, false, "Experience & traits"),
+        bonus("Swimming", swim_x(b) - 1.0, false, "Experience & traits"),
+        bonus("Load carried", load_x(b) - 1.0, false, "Experience & traits"),
+        bonus("Slowdown under a load", -load_ease(b), true, "Epithets & pond"),
+        bonus("Tiredness", tire_x(b) - 1.0, true, "Experience & traits"),
+        bonus("Tiredness's drag on work", -steady_ease(b), true, "Epithets & pond"),
+        bonus("Hunger", hunger_x(b) - 1.0, true, "Experience & traits"),
+        bonus("Harm from cold", cold_x(b) - 1.0, true, "Experience & traits"),
+        bonus("Wolf sight", sight_x(b) - 1.0, false, "Traits & pond"),
+        bonus("Healing", heal_x(b) - 1.0, false, "Traits & pond"),
+        bonus("Planted growth", m.plant_growth, false, "Epithets & pond"),
     ]
 }

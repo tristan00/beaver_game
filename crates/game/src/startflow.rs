@@ -2,7 +2,7 @@ use crate::camera::OrbitCamera;
 use crate::cli::Cli;
 use crate::flow::{cell_world, family_centre, Flow, Selection};
 use crate::sim_driver::SimClock;
-use crate::state::{PlannedDam, Sim};
+use crate::state::{Sim, StartCamp};
 use bevy::prelude::*;
 use sim::{Command, SimState};
 
@@ -72,9 +72,9 @@ const SCOUT_PITCH: f32 = 1.0;
 
 fn install_valley(
     mut s: SimState,
-    dam: Option<sim::starts::DamSite>,
+    camp: Option<sim::water::Cell>,
     sim: &mut Sim,
-    planned: &mut PlannedDam,
+    start: &mut StartCamp,
     flow: &mut Flow,
     setup: impl FnOnce(&mut SimState, &mut Flow) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -82,37 +82,35 @@ fn install_valley(
     let mut next_flow = Flow::default();
     setup(&mut s, &mut next_flow)?;
     sim.0 = s;
-    planned.0 = dam;
+    start.0 = camp;
     *flow = next_flow;
     Ok(())
 }
 
 pub fn install_game(
     s: SimState,
-    dam: Option<sim::starts::DamSite>,
+    camp: Option<sim::water::Cell>,
     sim: &mut Sim,
-    planned: &mut PlannedDam,
+    start: &mut StartCamp,
     flow: &mut Flow,
     clock: &mut SimClock,
     orbit: &mut OrbitCamera,
     sel: &mut Selection,
 ) -> Result<(), String> {
-    let camp = dam.as_ref().map(|d| d.camp);
-    install_valley(s, dam, sim, planned, flow, |s, f| begin_play(s, f, clock, orbit, sel, camp))
+    install_valley(s, camp, sim, start, flow, |s, f| begin_play(s, f, clock, orbit, sel, camp))
 }
 
 pub fn install_preview(
     s: SimState,
-    dam: Option<sim::starts::DamSite>,
+    camp: Option<sim::water::Cell>,
     sim: &mut Sim,
-    planned: &mut PlannedDam,
+    start: &mut StartCamp,
     flow: &mut Flow,
     clock: &mut SimClock,
     orbit: &mut OrbitCamera,
     sel: &mut Selection,
 ) {
-    let camp = dam.as_ref().map(|d| d.camp);
-    let _ = install_valley(s, dam, sim, planned, flow, |s, f| {
+    let _ = install_valley(s, camp, sim, start, flow, |s, f| {
         if s.sandbox {
             begin_sandbox(s, f, clock, orbit, sel);
         } else {
@@ -150,7 +148,7 @@ pub fn save_recording(time: Res<Time>, mut last: Local<(usize, f32)>, sim: Res<S
 
 fn begin_new_game(
     cli: Res<Cli>,
-    planned: Res<PlannedDam>,
+    start: Res<StartCamp>,
     mut sim: ResMut<Sim>,
     mut flow: ResMut<Flow>,
     mut clock: ResMut<SimClock>,
@@ -164,7 +162,11 @@ fn begin_new_game(
         return;
     }
     if sim.0.colony.is_founded() {
+        let framed = *orbit;
         begin(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel);
+        if cli.cam_set || cli.screenshot.is_some() {
+            *orbit = framed;
+        }
         clock.paused = cli.screenshot.is_some();
         return;
     }
@@ -172,32 +174,26 @@ fn begin_new_game(
     let benchmark = settle && std::env::var_os("BC_PERF").is_some();
     let scripted = cli.colony_script.is_some() || benchmark || cli.screenshot.is_some() && settle;
     if !scripted {
-        let camp = planned.0.as_ref().map(|d| d.camp);
-        begin_scouting(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel, camp);
+        begin_scouting(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel, start.0);
         return;
     }
-    if let Some(dam) = planned.0.as_ref().filter(|_| !sim.0.colony.is_founded()) {
-        if let Err(e) = sim.0.apply(Command::Settle { cell: dam.camp }) {
-            eprintln!("error: cannot settle the designed camp {:?}: {e}", dam.camp);
+    if let Some(camp) = start.0.filter(|_| !sim.0.colony.is_founded()) {
+        if let Err(e) = sim.0.apply(Command::Settle { cell: camp }) {
+            eprintln!("error: cannot settle at {camp:?}: {e}");
             std::process::exit(1);
         }
     }
     let framed = orbit.clone();
     begin(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel);
     if cli.colony_script.is_some() {
-        if let Some(dam) = &planned.0 {
-            orbit.target = cell_world(&sim.0.height, (dam.camp.0 as f32, dam.camp.1 as f32));
+        if let Some(camp) = start.0 {
+            orbit.target = cell_world(&sim.0.height, (camp.0 as f32, camp.1 as f32));
             orbit.distance = 42.0;
             orbit.pitch = 0.95;
         }
     }
-    if matches!(cli.cam.as_str(), "lodge" | "pond") {
+    if cli.cam_set || matches!(cli.cam.as_str(), "lodge" | "pond" | "iso-close" | "iso-wide") {
         *orbit = framed;
-    }
-    if matches!(cli.cam.as_str(), "iso-close" | "iso-wide") {
-        if let Some(p) = crate::camera::preset(&cli.cam) {
-            *orbit = p;
-        }
     }
     if std::env::var_os("BC_CLOSE").is_some() {
         if let Some(c) = family_centre(&sim.0) {

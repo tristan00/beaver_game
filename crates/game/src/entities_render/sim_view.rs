@@ -87,6 +87,9 @@ pub fn moving_gait(ag: &Agent) -> Gait {
 }
 
 pub fn pose_of(sim: &SimState, ag: &Agent, moving: bool) -> Pose {
+    if is_pushing_raft(ag) {
+        return Pose::Push;
+    }
     if moving {
         return match moving_gait(ag) {
             Gait::Swim => Pose::Swim,
@@ -96,15 +99,11 @@ pub fn pose_of(sim: &SimState, ag: &Agent, moving: bool) -> Pose {
             Gait::Walk => Pose::Walk,
         };
     }
-    if matches!(ag.task, Task::Work { kind: sim::agents::WorkKind::Dam, .. }) {
-        return Pose::Work;
-    }
-    if matches!(sim.nav.surface_at(ag.cell), Some(Surface::Water | Surface::Canal | Surface::Lock)) {
-        return Pose::Swim;
-    }
     use sim::agents::WorkKind;
+    let in_water = matches!(sim.nav.surface_at(ag.cell), Some(Surface::Water | Surface::Canal | Surface::Lock));
     match &ag.task {
         Task::Collect { target, .. } => match sim.resources.get(*target).map(|r| r.kind) {
+            Some(k) if k.is_felled() => Pose::Buck,
             Some(k) if k.row().pose == "Gnaw" => Pose::Gnaw,
             Some(k) if k.row().pose == "Dig" => Pose::Dig,
             Some(k) if k.row().pose == "Forage" => Pose::Forage,
@@ -114,9 +113,9 @@ pub fn pose_of(sim: &SimState, ag: &Agent, moving: bool) -> Pose {
         Task::Work { kind: WorkKind::Mend, .. } => Pose::Mend,
         Task::Work { kind: WorkKind::Dig, .. } | Task::Plant { .. } => Pose::Dig,
         Task::Seed { .. } => Pose::Forage,
-        Task::Move { .. } => Pose::Handle,
         Task::Watch { .. } => Pose::Watch,
-        Task::Raft { leg: 2 | 4, .. } => Pose::Handle,
+        _ if in_water => Pose::Swim,
+        Task::Move { .. } | Task::Raft { leg: 2 | 4, .. } => Pose::Handle,
         Task::Raft { .. } => Pose::Swim,
         Task::Rest => Pose::Rest,
         Task::Idle => Pose::Idle,
@@ -159,8 +158,19 @@ pub fn facing_of(sim: &SimState, ag: &Agent) -> Option<f32> {
         return toward((n.0 as f32 + 0.5, n.1 as f32 + 0.5));
     }
     match &ag.task {
-        Task::Collect { target, .. } => sim.resources.get(*target).and_then(|r| toward((r.cell.0 as f32 + 0.5, r.cell.1 as f32 + 0.5))),
-        Task::Work { site, kind: sim::agents::WorkKind::Build | sim::agents::WorkKind::Mend, .. } => sim.buildings.building(*site).and_then(|b| {
+        Task::Collect { target, .. } | Task::Seed { target, .. } => {
+            sim.resources.get(*target).and_then(|r| {
+                let (mut x, mut z) = (r.cell.0 as f32 + 0.5, r.cell.1 as f32 + 0.5);
+                if r.kind.is_felled() && r.has_yield() {
+                    let yaw = super::sim_sync::tree_yaw(r.cell);
+                    x += yaw.cos() * 0.45;
+                    z -= yaw.sin() * 0.45;
+                }
+                toward((x, z))
+            })
+        }
+        Task::Work { cell: Some(c), .. } | Task::Plant { cell: c, .. } => toward((c.0 as f32 + 0.5, c.1 as f32 + 0.5)),
+        Task::Work { site, .. } => sim.buildings.building(*site).and_then(|b| {
             let (w, h) = b.kind.spec().footprint;
             toward((b.pos.0 as f32 + w as f32 / 2.0, b.pos.1 as f32 + h as f32 / 2.0))
         }),

@@ -24,7 +24,7 @@ macro_rules! icons {
 
 icons! {
     Food, Logs, Sticks, Mud,
-    Dam, Lodge, Canal, Lock,
+    Dam, Lodge, Canal, Pond, Lock,
     StickPile, FellingCamp,
     RoleForager, RoleFeller, RoleMudDigger, RoleBuilder, RoleHauler,
     ViewWorld, ViewWater, ViewForest,
@@ -1037,6 +1037,11 @@ fn draw(icon: Icon, c: &mut Canvas) {
             c.add(seg(14.0, 32.0, 50.0, 32.0, 6.0));
             c.add(tri_rounded(&[(4.0, 32.0), (18.0, 20.0), (18.0, 44.0)]));
             c.add(tri_rounded(&[(60.0, 32.0), (46.0, 20.0), (46.0, 44.0)]));
+        }
+        Pond => {
+            c.add(ellipse(32.0, 34.0, 25.0, 16.0).outline(5.5));
+            c.add(wave(14.0, 50.0, 31.0, 2.5, 1.5, 4.0));
+            c.add(wave(18.0, 46.0, 40.0, 2.0, 1.0, 3.5));
         }
     }
 }

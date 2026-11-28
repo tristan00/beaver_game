@@ -294,14 +294,10 @@ fn broadleaf(mb: &mut Mb, t: Tree, sh: &Shape, phase: f32, dark: [f32; 3], light
     }
 }
 
-fn pine(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
-    let (bark, foot) = (hex(sh.bark), hex(sh.foot));
+fn pine_crown(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
+    let bark = hex(sh.bark);
     let top = mix(light, hex(0xE6EEF0), snow * 0.45);
     let detail = lod == 0;
-    if detail {
-        root_flare(mb, Vec3::ZERO, sh.trunk_r, foot);
-    }
-    mb.cyl(v(0.0, -0.1, 0.0), v(0.0, 5.5, 0.0), sh.trunk_r, 0.05, foot, bark, if detail { 7 } else { 5 });
     let res = if detail { (9, 5) } else { (6, 3) };
     let mut r = Rng(sh.seed);
     let whorls: &[f32] = if lod == 0 { &[2.3, 2.95, 3.6, 4.2, 4.75] } else { &[2.5, 3.5, 4.4] };
@@ -333,11 +329,19 @@ fn pine(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod
     mb.ellipsoid_g(v(0.0, 5.35, 0.0), v(0.5, 0.45, 0.5), mix(dark, hex(INK), 0.1), top, res.0, res.1);
 }
 
-fn spruce(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
+fn pine(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
     let (bark, foot) = (hex(sh.bark), hex(sh.foot));
+    let detail = lod == 0;
+    if detail {
+        root_flare(mb, Vec3::ZERO, sh.trunk_r, foot);
+    }
+    mb.cyl(v(0.0, -0.1, 0.0), v(0.0, 5.5, 0.0), sh.trunk_r, 0.05, foot, bark, if detail { 7 } else { 5 });
+    pine_crown(mb, sh, dark, light, snow, lod);
+}
+
+fn spruce_crown(mb: &mut Mb, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
     let top = mix(mix(dark, light, 0.6), hex(0xEAF0F2), snow * 0.5);
     let under = mix(dark, hex(INK), 0.2);
-    mb.cyl(v(0.0, -0.1, 0.0), v(0.0, 1.2, 0.0), sh.trunk_r, sh.trunk_r * 0.85, foot, bark, 6);
     let tiers = match lod { 0 => 8, 1 => 5, _ => 3 };
     let seg = match lod { 0 => 14, 1 => 9, _ => 7 };
     let (base, height) = (0.55f32, 6.0f32);
@@ -358,6 +362,12 @@ fn spruce(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, l
         });
     }
     mb.cyl(v(0.0, height - 0.3, 0.0), v(0.0, height + 0.5, 0.0), 0.06, 0.01, under, top, 4);
+}
+
+fn spruce(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
+    let (bark, foot) = (hex(sh.bark), hex(sh.foot));
+    mb.cyl(v(0.0, -0.1, 0.0), v(0.0, 1.2, 0.0), sh.trunk_r, sh.trunk_r * 0.85, foot, bark, 6);
+    spruce_crown(mb, dark, light, snow, lod);
 }
 
 pub fn tree_mesh(t: Tree, season: Season, lod: u8) -> Mesh {
@@ -421,5 +431,107 @@ pub fn snag_mesh() -> Mesh {
     mb.cyl(v(0.2, 1.5, 0.0), v(-0.65, 2.2, 0.3), 0.07, 0.03, g0, g1, 5);
     mb.cyl(v(0.1, 2.9, 0.0), v(-0.4, 3.5, -0.2), 0.05, 0.02, g0, g1, 4);
     mb.ellipsoid_g(v(0.0, 0.1, 0.0), v(0.36, 0.25, 0.36), hex(0x4f6b2c), hex(0x7da83f), 8, 4);
+    mb.build()
+}
+
+fn add_stump(mb: &mut Mb, r: f32, foot: [f32; 3], bark: [f32; 3], snag: bool) {
+    let (cut, heart) = if snag { (hex(0xa89f8e), hex(0xc2b9a8)) } else { (hex(0xe4c690), hex(0xf6e2b8)) };
+    root_flare(mb, Vec3::ZERO, r, mix(foot, bark, 0.35));
+    mb.lathe(Mat4::IDENTITY, &[(r * 1.12, 0.02), (r * 0.96, 0.14), (r * 0.72, 0.27), (r * 0.62, 0.34)], 9, foot, bark, true);
+    mb.lathe(Mat4::IDENTITY, &[(r * 0.62, 0.34), (r * 0.32, 0.39), (0.0, 0.41)], 9, cut, heart, false);
+    let mut rng = Rng((r * 1000.0) as u32 + 41);
+    for k in 0..5 {
+        let a = k as f32 * TAU / 5.0 + rng.range(-0.3, 0.3);
+        let d = r * rng.range(1.3, 2.2);
+        mb.ellipsoid_r(v(a.cos() * d, 0.05, a.sin() * d), v(0.08, 0.02, 0.035), Quat::from_rotation_y(a + 0.7), mix(cut, heart, rng.next()));
+    }
+}
+
+fn tip_to_ground(mb: &mut Mb, from: usize, pivot_y: f32, x_shift: f32, scale: Vec3, lift: f32) {
+    let m = Mat4::from_translation(v(x_shift, lift, 0.0))
+        * Mat4::from_scale(scale)
+        * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_2 * 0.95)
+        * Mat4::from_translation(v(0.0, -pivot_y, 0.0));
+    mb.place(from, m);
+    mb.displace(from, |p| v(p.x, p.y.max(0.06), p.z));
+}
+
+pub fn felled_tree_mesh(t: Tree, season: Season, logs: u8, branches: bool, snag: bool) -> Mesh {
+    let mut mb = Mb::new();
+    let sh = shape(t);
+    let style = TreeStyle::of(t);
+    let (bark, foot, cut, r0) = if snag {
+        (hex(0x888072), hex(0x6e675d), hex(0xa89f8e), 0.22)
+    } else {
+        (hex(sh.bark), hex(sh.foot), hex(0xe8cc98), sh.trunk_r)
+    };
+    add_stump(&mut mb, r0, foot, bark, snag);
+    if logs == 0 && !branches {
+        return mb.build();
+    }
+    let trunk_len = match style {
+        TreeStyle::Spire => 1.7,
+        TreeStyle::Tufted => 2.5,
+        _ => (sh.fork.y + 0.65).clamp(1.75, 2.75),
+    };
+    let n = logs.min(3) as usize;
+    let seg_len = trunk_len / 3.0;
+    let mut end_x = 0.44f32;
+    for i in 0..n {
+        let (u0, u1) = (i as f32 / 3.0, (i + 1) as f32 / 3.0);
+        let x0 = 0.44 + i as f32 * (seg_len + 0.05);
+        let x1 = x0 + seg_len - 0.03;
+        let rad = r0 * (0.98 - 0.34 * (u0 + u1) * 0.5);
+        let a = v(x0, rad + 0.04, 0.04 * (i as f32 * 1.9).sin());
+        let b = v(x1, rad * 0.94 + 0.04, 0.04 * ((i + 1) as f32 * 1.9).sin());
+        mb.log(a, b, rad, mix(foot, bark, (0.35 + u0 * 0.65).clamp(0.0, 1.0)), cut, 8);
+        if !snag && style == TreeStyle::Twin {
+            birch_dashes(&mut mb, a, b, rad, rad, 5, i as u32 * 17 + 5);
+        }
+        end_x = x1;
+    }
+    if n < 3 && n > 0 {
+        let mut rng = Rng(sh.seed + n as u32 * 53);
+        for k in 0..3 {
+            mb.ellipsoid_r(v(end_x + 0.14 + k as f32 * 0.16, 0.05, rng.range(-0.32, 0.32)), v(0.09, 0.025, 0.04), Quat::from_rotation_y(rng.range(0.0, TAU)), cut);
+        }
+    }
+    if branches {
+        let crown_x = if n > 0 { end_x + 0.04 } else { 0.52 };
+        let from = mb.len();
+        if snag {
+            let (g0, g1) = (hex(0x6e675d), hex(0x9a9283));
+            mb.cyl(v(0.0, 0.0, 0.0), v(0.12, 1.6, 0.05), 0.14, 0.04, g0, g1, 6);
+            mb.cyl(v(0.05, 0.5, 0.0), v(0.65, 1.25, 0.22), 0.06, 0.02, g0, g1, 4);
+            mb.cyl(v(0.08, 0.85, 0.0), v(-0.55, 1.45, -0.2), 0.05, 0.02, g0, g1, 4);
+            tip_to_ground(&mut mb, from, 0.0, crown_x, v(1.0, 0.55, 1.0), 0.24);
+        } else {
+            let (dark, light) = foliage(t, season);
+            let phase = season.phase();
+            let snow = crate::seasonal::snow(phase);
+            let scale = if n == 0 { v(0.72, 0.30, 0.85) } else { v(1.0, 0.52, 1.0) };
+            match style {
+                TreeStyle::Tufted => {
+                    mb.cyl(v(0.0, 2.2, 0.0), v(0.0, 5.4, 0.0), sh.trunk_r * 0.55, 0.05, bark, bark, 5);
+                    pine_crown(&mut mb, &sh, dark, light, snow, 1);
+                    tip_to_ground(&mut mb, from, 2.2, crown_x, scale, 0.42 * scale.y / 0.52);
+                }
+                TreeStyle::Spire => {
+                    spruce_crown(&mut mb, dark, light, snow, 1);
+                    tip_to_ground(&mut mb, from, 0.65, crown_x, scale, 0.48 * scale.y / 0.52);
+                }
+                _ => {
+                    let (leaves, dead) = leaf_cover(t, phase);
+                    let (dark, light) = if dead > 0.0 { (mix(dark, hex(0x8E6E4A), dead), mix(light, hex(0xB89A70), dead)) } else { (dark, light) };
+                    let tips = crown(&mut mb, &sh, &[sh.fork], leaves, mix(bark, foot, 0.3), dark, light, false);
+                    if style == TreeStyle::Weeping {
+                        willow_strands(&mut mb, &sh, &tips, leaves, dark, light, false);
+                    }
+                    let lift = (sh.radius.x * scale.y * 0.58 + 0.14).min(0.85);
+                    tip_to_ground(&mut mb, from, sh.fork.y, crown_x, scale, lift);
+                }
+            }
+        }
+    }
     mb.build()
 }

@@ -27,7 +27,9 @@ pub fn lasts(kind: K, refit: Refit) -> f32 {
 
 fn cells(b: &Building) -> f32 {
     let (w, h) = b.kind.spec().footprint;
-    b.dam.as_ref().map_or((w * h) as f32, |d| d.cells.len().max(1) as f32)
+    if let Some(d) = b.dam.as_ref() { d.cells.len().max(1) as f32 }
+    else if let Some(k) = b.basin.as_ref() { k.cells.len().max(1) as f32 }
+    else { (w * h) as f32 }
 }
 
 pub fn cost(b: &Building, kind: Refit) -> (Vec<Amount>, f32) {
@@ -47,7 +49,15 @@ pub fn mend_rates(b: &Building) -> (Vec<Amount>, f32) {
     let mut materials: Vec<Amount> = spec.cost.iter().map(|&(g, a)| (g, a * REPAIR_MATERIAL_SHARE)).filter(|v| v.1 > 0.0).collect();
     if materials.is_empty() { materials.extend(crate::content::content().repair_fallback.iter().copied()); }
     if b.reinforced {
-        materials.extend(spec.reinforced_repair.iter().map(|&(g, a)| (g, (w * h) as f32 * a)));
+        let area = (w * h) as f32;
+        for &(g, a) in &spec.reinforced_repair {
+            let add = area * a;
+            match materials.iter_mut().find(|m| m.0 == g) {
+                Some(m) => m.1 += add,
+                None if add > 0.0 => materials.push((g, add)),
+                None => {}
+            }
+        }
     }
     (materials, (spec.work * REPAIR_LABOUR_SHARE).max(REPAIR_MIN_LABOUR))
 }
@@ -59,28 +69,30 @@ pub fn needs_mending(s: &SimState, b: &Building) -> bool {
             || s.maintenance.mending.contains(&b.id))
 }
 
-const MEND_BATCH: f32 = 0.05;
+pub(crate) const MEND_MARGIN: f32 = 0.02;
+
+fn covered(s: &SimState, spot: crate::supply::Spot, materials: &[Amount]) -> f32 {
+    materials.iter().map(|&(g, a)| crate::supply::delivered(s, spot, g) / a.max(1e-6)).fold(f32::INFINITY, f32::min)
+}
 
 pub fn mend_ready(s: &SimState, id: BuildingId) -> bool {
     let Some(b) = s.buildings.building(id).filter(|b| needs_mending(s, b)) else { return false };
     let spot = crate::supply::Spot { building: id, cell: b.pos };
     let (materials, _) = mend_rates(b);
-    let step = (1.0 - b.condition).clamp(0.0, MEND_BATCH);
-    materials.iter().all(|&(g, a)| crate::supply::delivered(s, spot, g) + 1e-4 >= a * step)
+    covered(s, spot, &materials) >= 1e-3
 }
 
 pub fn mend(s: &mut SimState, id: BuildingId, labour: f32) -> bool {
     let Some(b) = s.buildings.building(id) else { return false };
     let spot = crate::supply::Spot { building: id, cell: b.pos };
     let (materials, per_unit) = mend_rates(b);
-    let covered = materials.iter().map(|&(g, a)| crate::supply::delivered(s, spot, g) / a.max(1e-6)).fold(f32::INFINITY, f32::min);
-    let gain = (labour / per_unit).min(1.0 - b.condition).min(covered).max(0.0);
+    let gain = (labour / per_unit).min(1.0 - b.condition).min(covered(s, spot, &materials)).max(0.0);
     if gain <= 1e-6 { return false; }
     let used: Vec<Amount> = materials.iter().map(|&(g, a)| (g, a * gain)).collect();
     if !crate::supply::take(s, spot, &used) { return false; }
     let Some(b) = s.buildings.buildings.iter_mut().find(|b|b.id==id) else { return false };
     b.condition += gain;
-    if b.condition >= 1.0 - 1e-4 {
+    if b.condition >= 1.0 - 1e-3 {
         b.condition = 1.0;
         s.maintenance.repairs_completed += 1;
         s.maintenance.mending.remove(&id);
@@ -160,7 +172,7 @@ pub fn wear(s: &SimState, b: &Building) -> Option<Wear> {
     if !b.is_complete() || b.kind.is_waterworks() {
         return None;
     }
-    let cold=crate::weather::cold(s.water.sky.at(s.time_days).temp_c);
+    let cold=crate::weather::cold(s.weather_now().temp_c);
     Some(Wear {
         base: b.kind.spec().wear,
         cold: 1.0+COLD_WEAR_SCALE*cold,
@@ -171,14 +183,16 @@ pub fn wear(s: &SimState, b: &Building) -> Option<Wear> {
 }
 
 pub fn step(s: &mut SimState, dt: f32) {
-    let rates: Vec<Option<f32>> = s.buildings.buildings.iter().map(|b| wear(s, b).map(|w| w.per_day())).collect();
-    for (b, rate) in s.buildings.buildings.iter_mut().zip(rates) {
-        if let Some(rate) = rate {
-            b.condition=(b.condition-rate*dt).max(0.0);
-        }
+    let cold = 1.0 + COLD_WEAR_SCALE * crate::weather::cold(s.weather_now().temp_c);
+    let depth = &s.water.depth;
+    let mut wrecked = Vec::new();
+    for b in &mut s.buildings.buildings {
+        if !b.is_complete() || b.kind.is_waterworks() { continue; }
+        let flooded = if crate::buildings::flooded(b, depth) { FLOODED_WEAR_SCALE } else { 1.0 };
+        let pebbled = if b.pebbled { lasts(b.kind, Refit::Facing) } else { 1.0 };
+        let rate = b.kind.spec().wear * cold * flooded / (b.durability() * pebbled);
+        b.condition = (b.condition - rate * dt).max(0.0);
+        if b.condition <= 0.0 { wrecked.push(b.id); }
     }
-    let wrecked: Vec<BuildingId> = s.buildings.buildings.iter()
-        .filter(|b| b.is_complete() && !b.kind.is_waterworks() && b.condition <= 0.0)
-        .map(|b| b.id).collect();
     for id in wrecked { s.wreck(id); }
 }

@@ -38,8 +38,7 @@ enum Fix {
 
 fn status(s: &sim::SimState, id: BuildingId, k: &Canal, deepen_ok: bool) -> (&'static str, Color, &'static str, Fix) {
     let waiting = sim::canals::has_work_for(s, id, false);
-    let crew = sim::agents::builders_on(s, id);
-    if waiting && crew == 0 {
+    if waiting && !works::has_builders(s, id) {
         return ("No diggers", WARN, "Work is waiting and nobody is on it", Fix::Assign);
     }
     if waiting {
@@ -61,7 +60,7 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, 
     if route.is_empty() {
         return;
     }
-    let level = k.status.as_ref().map(|st| st.source_level);
+    let level = k.status.as_ref().map(|st| st.source_level).filter(|l| l.is_finite());
     let n = route.len() as f32;
     let step = ((VIEW_W - POND_W - 4.0) / n).clamp(3.0, 16.0);
     let bar_w = (step - if step > 6.0 { 2.0 } else { 1.0 }).max(2.0);

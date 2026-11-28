@@ -33,7 +33,9 @@ pub(super) fn commit_line(sim: &mut sim::SimState, hud: &mut HudState) -> Option
 
 pub(super) fn undo_last(sim: &mut sim::SimState, hud: &mut HudState, sel: &mut Selection) {
     while let Some(id) = hud.undo.pop() {
-        let Some(kind) = sim.buildings.building(id).map(|b| b.kind) else { continue };
+        let Some(b) = sim.buildings.building(id) else { continue };
+        if b.is_complete() && !b.kind.is_waterworks() { continue; }
+        let kind = b.kind;
         let stock: Vec<(sim::buildings::Good, f32)> = sim::buildings::Good::all().map(|g| (g, sim.buildings.stores.amount(g))).collect();
         match sim.apply(sim::Command::CancelSite { building: id }).map(|_| stock.iter().map(|(g, a)| (*g, sim.buildings.stores.amount(*g) - a)).collect::<Vec<_>>()) {
             Ok(back) => {
@@ -78,13 +80,23 @@ pub(super) fn button_actions(
         sim::trace::event(format!("HUD_ACTION {a:?}"));
         let s = &mut sim.0;
         match a {
-            HudAction::Cmd(c) => cmd(s, &mut hud, c),
+            HudAction::Cmd(c) => {
+                let clear_pair = matches!(c, sim::Command::PairBeavers { .. });
+                let clear_migrate = matches!(c, sim::Command::MigrateFamily { .. });
+                let close_cand = matches!(c, sim::Command::AnswerJoin { .. });
+                if cmd(s, &mut hud, c) {
+                    if clear_pair { hud.pair_pick = None; }
+                    if clear_migrate { hud.migrate_pick = None; }
+                    if close_cand && matches!(hud.detail(), Some(Detail::Candidate(_))) { hud.page_back(); }
+                }
+            }
             HudAction::Fix(fix, at) => match fix {
                 Fix::Place(kind) => hud.set_tool(Tool::of(kind)),
-                Fix::OpenJobs => hud.set_overlay(Some(Overlay::Colony(ColonyTab::Jobs))),
-                Fix::OpenDam { dam } => {
-                    if hud.page().is_some() { hud.set_overlay(None); }
-                    hud.select_building(s, &mut sel, &mut flow, dam);
+                Fix::OpenJobs => hud.set_overlay(Some(Overlay::Colony(ColonyTab::Work))),
+                Fix::InspectCandidate(id) => hud.set_overlay(Some(Overlay::Ledger(LedgerView::candidate(id)))),
+                Fix::OpenBuilding { building } => {
+                    if hud.ledger().is_some() { hud.set_overlay(None); }
+                    hud.select_building(s, &mut sel, &mut flow, building);
                     if let Some(c) = at {
                         flow.focus = Some(cell_world(&s.height, (c.0 as f32 + 0.5, c.1 as f32 + 0.5)));
                     }
@@ -102,7 +114,7 @@ pub(super) fn button_actions(
             },
             HudAction::CycleIdle => {
                 if shift {
-                    hud.set_overlay(Some(Overlay::Colony(ColonyTab::Jobs)));
+                    hud.set_overlay(Some(Overlay::Colony(ColonyTab::Work)));
                 } else {
                     next_idle(s, &mut hud, &mut sel, &mut flow);
                 }
@@ -120,7 +132,11 @@ pub(super) fn button_actions(
                 let t = Tool::of(kind);
                 let next = if hud.tool == t { Tool::None } else { t };
                 hud.set_tool(next);
+                if next != Tool::None { hud.build_cat = kind.category(); }
                 hud.select(&mut sel, Selection::None);
+            }
+            HudAction::BuildCategory(cat) => {
+                hud.build_cat = if hud.build_cat == Some(cat) { None } else { Some(cat) };
             }
             HudAction::CancelTool => hud.set_tool(Tool::None),
             HudAction::GrowDam(dam, growth) => {
@@ -178,6 +194,7 @@ pub(super) fn button_actions(
                 }
             }
             HudAction::SetLens(l) => {
+                if hud.overlay.is_some() { hud.set_overlay(None); }
                 *lens = l;
                 hud.set_changed();
             }
@@ -190,11 +207,11 @@ pub(super) fn button_actions(
             HudAction::Kin(f) => hud.kin = f,
             HudAction::Span(sp) => hud.span = sp,
             HudAction::Sort(col) => {
-                hud.sort = if hud.sort.0 == col { (col, !hud.sort.1) } else { (col, !matches!(col, BeaverCol::Name | BeaverCol::Family | BeaverCol::Job | BeaverCol::Doing)) };
+                hud.sort = if hud.sort.0 == col { (col, !hud.sort.1) } else { (col, !matches!(col, BeaverCol::Pond | BeaverCol::Name | BeaverCol::Family | BeaverCol::Job | BeaverCol::Doing)) };
             }
             HudAction::Journal(open) => hud.journal_open = open,
             HudAction::GoTo(at) => {
-                if hud.page().is_some() { hud.set_overlay(None); }
+                if hud.ledger().is_some() { hud.set_overlay(None); }
                 match at {
                     NoticeAt::Beaver(id) => hud.select_beaver(s, &mut sel, &mut flow, id),
                     NoticeAt::Building(id) => hud.select_building(s, &mut sel, &mut flow, id),
@@ -204,7 +221,64 @@ pub(super) fn button_actions(
                             flow.focus = Some(cell_world(&s.height, to));
                         }
                     }
+                    NoticeAt::Pond(pid) => {
+                        hud.selected_pond = pid;
+                        if let Some(info) = sim::ponds::list(s).into_iter().find(|p| p.id == pid) {
+                            flow.focus = Some(cell_world(&s.height, (info.center.0 as f32 + 0.5, info.center.1 as f32 + 0.5)));
+                        }
+                    }
                 }
+            }
+            HudAction::SelectPond(pid) => hud.selected_pond = pid,
+            HudAction::PickPair(id) => {
+                hud.pair_pick = if hud.pair_pick == id { None } else { id };
+                if hud.pair_pick.is_some() && hud.colony() != Some(ColonyTab::Pairing) {
+                    hud.set_overlay(Some(Overlay::Colony(ColonyTab::Pairing)));
+                }
+            }
+            HudAction::PickMigrate(fid) => {
+                hud.migrate_pick = if hud.migrate_pick == fid { None } else { fid };
+            }
+            HudAction::ExileBeaver(beaver) => {
+                if hud.exile_armed.is_some_and(|(b, t)| b == beaver && now - t <= super::REMOVE_ARM_SECS) {
+                    hud.exile_armed = None;
+                    if cmd(s, &mut hud, sim::Command::ExileBeaver { beaver }) {
+                        hud.pinned.retain(|p| *p != Selection::Beaver(beaver));
+                        if *sel == Selection::Beaver(beaver) { hud.clear_selection(&mut sel); }
+                        if hud.detail() == Some(Detail::Beaver(beaver)) { hud.page_back(); }
+                    }
+                } else {
+                    hud.exile_armed = Some((beaver, now));
+                }
+            }
+            HudAction::BeaverFilter(f) => hud.beaver_filter = f,
+            HudAction::LedgerPond(p) => hud.ledger_pond = p,
+            HudAction::ToggleEmptyLodges => hud.only_empty_lodges = !hud.only_empty_lodges,
+            HudAction::WorksTab(wt) => hud.works_tab = wt,
+            HudAction::ManagePond(pid) => {
+                hud.selected_pond = pid;
+                hud.set_overlay(Some(Overlay::Colony(ColonyTab::Ponds)));
+            }
+            HudAction::DrawPlantArea(id, sort) => {
+                let next = if hud.tool == Tool::PlantArea(id, sort) { Tool::None } else { Tool::PlantArea(id, sort) };
+                hud.set_tool(next);
+                if next != Tool::None {
+                    hud.swallow_click();
+                    hud.select(&mut sel, Selection::Site(id));
+                }
+            }
+            HudAction::OpenWorks(id) => {
+                hud.works_tab = match s.buildings.building(id) {
+                    Some(b) if b.kind.is_dam() || b.kind.is_basin() => WorksTab::Dams,
+                    Some(b) if b.kind.is_canal() => WorksTab::Canals,
+                    Some(b) if b.kind.docks_rafts() => WorksTab::Rafts,
+                    _ => WorksTab::Buildings,
+                };
+                hud.set_overlay(Some(Overlay::Ledger(LedgerView::works(id))));
+            }
+            HudAction::OpenRafts => {
+                hud.works_tab = WorksTab::Rafts;
+                hud.set_overlay(Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Works))));
             }
             HudAction::Follow(id) => hud.follow = if hud.follow == Some(id) { None } else { Some(id) },
             HudAction::Badge(key) => hud.open_badge = if hud.open_badge.as_ref() == Some(&key) { None } else { Some(key) },
@@ -244,8 +318,12 @@ fn picks_on(s: &sim::SimState, id: sim::buildings::BuildingId, picks: &[Cell]) -
     picks.iter().copied().filter(|c| on(c)).collect()
 }
 
-fn cmd(s: &mut sim::SimState, hud: &mut HudState, c: sim::Command) {
-    if let Err(e) = s.apply(c) {
-        hud.refuse(sim_error(&e.to_string()));
+fn cmd(s: &mut sim::SimState, hud: &mut HudState, c: sim::Command) -> bool {
+    match s.apply(c) {
+        Ok(()) => true,
+        Err(e) => {
+            hud.refuse(sim_error(&e.to_string()));
+            false
+        }
     }
 }

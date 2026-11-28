@@ -55,10 +55,127 @@ fn undo_display_transform(d: vec3<f32>) -> vec3<f32> {
     return x;
 }
 
+fn hash2(p: vec2<f32>) -> vec2<f32> {
+    let u = bitcast<vec2<u32>>(vec2<i32>(p));
+    var a = u.x * 1664525u + u.y * 1013904223u + 374761393u;
+    a = (a ^ (a >> 15u)) * 2246822519u;
+    a = a ^ (a >> 13u);
+    var b = u.x * 2246822519u + u.y * 3266489917u + 668265263u;
+    b = (b ^ (b >> 15u)) * 3266489917u;
+    b = b ^ (b >> 13u);
+    return vec2<f32>(f32(a & 0xffffu), f32(b & 0xffffu)) / 65535.0;
+}
+
+fn gnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let g00 = hash2(i) * 2.0 - 1.0;
+    let g10 = hash2(i + vec2(1.0, 0.0)) * 2.0 - 1.0;
+    let g01 = hash2(i + vec2(0.0, 1.0)) * 2.0 - 1.0;
+    let g11 = hash2(i + vec2(1.0, 1.0)) * 2.0 - 1.0;
+    let a = dot(g00, f);
+    let b = dot(g10, f - vec2(1.0, 0.0));
+    let c = dot(g01, f - vec2(0.0, 1.0));
+    let d = dot(g11, f - vec2(1.0, 1.0));
+    return clamp(mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 0.75 + 0.5, 0.0, 1.0);
+}
+
+fn pebbles(p: vec2<f32>) -> vec3<f32> {
+    let n = floor(p);
+    let f = p - n;
+    var d1 = 8.0;
+    var d2 = 8.0;
+    var id = 0.0;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let g = vec2(f32(i), f32(j));
+            let o = hash2(n + g);
+            let r = g + 0.15 + 0.7 * o - f;
+            let d = dot(r, r);
+            if d < d1 {
+                d2 = d1;
+                d1 = d;
+                id = o.x;
+            } else if d < d2 {
+                d2 = d;
+            }
+        }
+    }
+    return vec3(sqrt(d1), sqrt(d2) - sqrt(d1), id);
+}
+
+fn river_surface(base: vec3<f32>, p: vec2<f32>, normal_y: f32, uv0: vec2<f32>, uv1: vec2<f32>) -> vec3<f32> {
+    let pix = length(fwidth(p));
+    let bed = uv0.x;
+    let shore = uv0.y;
+    let wet = uv1.x;
+    let depth = uv1.y;
+    if bed + shore + wet <= 0.002 {
+        return base;
+    }
+    let fine_fade = 1.0 - smoothstep(0.05, 0.25, pix);
+    let rot = mat2x2<f32>(0.8, -0.6, 0.6, 0.8);
+    let pr = rot * p;
+    let n1 = gnoise(pr * 0.85);
+    let n2 = gnoise(p * 2.1 + vec2(4.1, 7.3));
+    let n3 = gnoise(pr * 5.5 + vec2(11.2, 3.7));
+    let warp = (n1 - 0.5) * 0.34 + (n2 - 0.5) * 0.14;
+
+    let rock = smoothstep(0.78, 0.52, normal_y);
+    let pw = p + vec2(n1 - 0.5, n2 - 0.5) * 0.22;
+    let cob = pebbles(pw * 2.5);
+    let cob_small = pebbles(pw * 4.8 + vec2(5.7, 2.1));
+    let stone_mask = smoothstep(0.02, 0.14, cob.y) * smoothstep(0.48, 0.16, cob.x);
+    let small_mask = smoothstep(0.02, 0.14, cob_small.y) * smoothstep(0.46, 0.15, cob_small.x);
+    let pebble_h = max(stone_mask, small_mask * 0.65) * fine_fade;
+    let pebble_id = mix(cob.z, cob_small.z, step(stone_mask, small_mask * 0.65));
+
+    let shore_k = smoothstep(0.22, 0.52, shore + warp * 0.9) * (1.0 - rock * 0.85);
+    let wet_rim = smoothstep(0.18, 0.62, wet + warp * 0.45);
+    let bed_k = smoothstep(0.42, 0.70, bed + warp * 0.65) * (1.0 - rock * 0.75);
+
+    let sand_col = mix(vec3(0.61, 0.52, 0.39), vec3(0.76, 0.68, 0.54), n1 * 0.6 + n2 * 0.4);
+    let shore_peb = mix(vec3(0.62, 0.56, 0.48), vec3(0.76, 0.70, 0.60), pebble_id);
+    var shore_srgb = mix(sand_col, shore_peb, pebble_h * 0.36);
+    shore_srgb *= 0.94 + 0.12 * n3 * fine_fade;
+    let wet_bank_srgb = mix(vec3(0.41, 0.33, 0.24), vec3(0.53, 0.44, 0.33), n2 * 0.6 + pebble_id * 0.4);
+    shore_srgb = mix(shore_srgb, wet_bank_srgb, wet_rim * 0.68);
+
+    let wet_grout = mix(vec3(0.24, 0.21, 0.16), vec3(0.34, 0.29, 0.23), n2);
+    let wet_stone = mix(vec3(0.39, 0.35, 0.29), vec3(0.58, 0.52, 0.43), pebble_id);
+    var wet_bed = mix(wet_grout, wet_stone, 0.32 + 0.58 * pebble_h);
+    wet_bed = mix(wet_bed, vec3(0.20, 0.19, 0.15), depth * 0.52);
+
+    let dry_grout = mix(vec3(0.62, 0.53, 0.41), vec3(0.75, 0.67, 0.53), n1);
+    let dry_stone = mix(vec3(0.70, 0.64, 0.55), vec3(0.84, 0.78, 0.68), pebble_id);
+    let dry_bed = mix(dry_grout, dry_stone, 0.3 + 0.5 * pebble_h);
+
+    let bed_wet_k = smoothstep(0.10, 0.45, wet + depth * 0.8);
+    let bed_srgb = mix(dry_bed, wet_bed, bed_wet_k) * (0.93 + 0.14 * n3 * fine_fade);
+
+    var c = mix(base, srgb_to_linear(shore_srgb), shore_k * 0.92);
+    c = mix(c, srgb_to_linear(bed_srgb), bed_k);
+    c = mix(c, c * 0.72, rock * wet_rim * 0.85);
+    return c;
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr_input = pbr_input_from_standard_material(in, is_front);
     pbr_input.material.base_color = alpha_discard(pbr_input.material.flags, pbr_input.material.alpha_cutoff, pbr_input.material.base_color);
+    var uv0 = vec2(0.0);
+    var uv1 = vec2(0.0);
+    @if(VERTEX_UVS_A) {
+        uv0 = in.uv;
+    }
+    @if(VERTEX_UVS_B) {
+        uv1 = in.uv_b;
+    }
+    pbr_input.material.base_color = vec4(
+        river_surface(pbr_input.material.base_color.rgb, in.world_position.xz, in.world_normal.y, uv0, uv1),
+        pbr_input.material.base_color.a
+    );
 
     let vis = smoothstep(plum_shadow.edge.x, plum_shadow.edge.y, sun_visibility(&pbr_input));
     pbr_input.flags = pbr_input.flags & ~MESH_FLAGS_SHADOW_RECEIVER_BIT;

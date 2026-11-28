@@ -78,6 +78,13 @@ pub fn pond_name(sim: &SimState, dam: BuildingId) -> Option<&str> {
     sim.names.ponds.iter().find(|p| p.dam == Some(dam)).map(|p| p.name.as_str())
 }
 
+pub fn candidate_name(seed: u64, map: &str, salt: u64, taken: &BTreeSet<String>) -> String {
+    let mut d = Draw::new(seed, salt ^ 0xC4AD);
+    let mut themes: Vec<&str> = THEMES.into_iter().collect();
+    d.shuffle(&mut themes);
+    draw_name(&mut d, &themes, map, taken)
+}
+
 pub fn step(sim: &mut SimState) {
     if sim.colony.beavers.iter().any(|b| b.name.is_empty()) {
         name_beavers(sim);
@@ -309,7 +316,16 @@ fn name_ponds(sim: &mut SimState) {
     }
     let held: Vec<(BuildingId, Vec<Cell>)> = sim.buildings.buildings.iter()
         .filter(|b| !sim.names.ponds.iter().any(|p| p.dam == Some(b.id)))
-        .filter_map(|b| Some((b.id, b.dam.as_deref()?.pond.as_ref()?.flooded.clone())))
+        .filter_map(|b| {
+            if let Some(p) = b.dam.as_deref().and_then(|d| d.pond.as_ref()) {
+                Some((b.id, p.flooded.clone()))
+            } else if let Some(k) = b.basin.as_deref() {
+                let flooded = crate::basins::flooded_cells(sim, k);
+                (flooded.len() >= 4).then_some((b.id, flooded))
+            } else {
+                None
+            }
+        })
         .filter(|(_, c)| !c.is_empty())
         .collect();
     for (dam, cells) in held {

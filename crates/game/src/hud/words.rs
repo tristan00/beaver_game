@@ -121,6 +121,7 @@ pub fn signed(r: f32) -> String {
 }
 
 pub fn num(v: f32) -> String {
+    let v = if v.abs() < 0.05 { 0.0 } else { v };
     let a = v.abs();
     if a >= 100.0 || (a - a.round()).abs() < 0.05 {
         format!("{:.0}", v)

@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use sim::starts::DamSite;
+use sim::water::Cell;
 use sim::SimState;
 
 const MENU_MAPS: [(&str, Difficulty); 4] = [
@@ -54,10 +54,10 @@ impl MapChoice {
         }
     }
 
-    pub fn build(&self) -> Result<(SimState, DamSite), String> {
+    pub fn build(&self) -> Result<(SimState, Cell), String> {
         match self {
             MapChoice::Real(id) => sim::starts::new_game_on_map(id).map_err(|e| format!("map {id}: {e}")),
-            MapChoice::Generated(seed) => sim::starts::new_game_with_dam(*seed).map_err(|e| format!("seed {seed}: {e}")),
+            MapChoice::Generated(seed) => sim::starts::new_game(*seed).map_err(|e| format!("seed {seed}: {e}")),
         }
     }
 
@@ -83,7 +83,7 @@ pub struct CurrentMap(pub MapChoice);
 pub struct Sim(pub SimState);
 
 #[derive(Resource, Default)]
-pub struct PlannedDam(pub Option<DamSite>);
+pub struct StartCamp(pub Option<Cell>);
 
 pub struct StatePlugin;
 
@@ -94,7 +94,7 @@ impl Plugin for StatePlugin {
         if let Some(path) = &cli.colony_script {
             let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("script {}: {e}", path.display()));
             let root = path.parent().unwrap_or(std::path::Path::new("."));
-            let (out, sim, dam) = sim::script::run_to_state(&text, &|p| std::fs::read_to_string(root.join(p)).map_err(|e| e.to_string()))
+            let (out, sim, camp) = sim::script::run_to_state(&text, &|p| std::fs::read_to_string(root.join(p)).map_err(|e| e.to_string()))
                 .unwrap_or_else(|e| panic!("script {}: {e}", path.display()));
             for line in &out.lines { println!("script: {line}"); }
             assert!(out.all_ok(), "colony script checks failed: {:?}", out.checks);
@@ -102,7 +102,7 @@ impl Plugin for StatePlugin {
                 crate::report_capture::write_audit(dir, &sim, &out).expect("write scripted colony audit");
             }
             let choice = text.lines().find_map(|l| l.trim().strip_prefix("map ")).map_or(MapChoice::Generated(sim.seed), |s| MapChoice::Real(s.trim().into()));
-            app.insert_resource(Sim(sim)).insert_resource(PlannedDam(dam)).insert_resource(CurrentMap(choice));
+            app.insert_resource(Sim(sim)).insert_resource(StartCamp(camp)).insert_resource(CurrentMap(choice));
             return;
         }
         if let Some(path) = &cli.load {
@@ -111,7 +111,7 @@ impl Plugin for StatePlugin {
                 std::process::exit(1);
             });
             let choice = crate::savegame::map_from(&header.map);
-            app.insert_resource(Sim(sim)).insert_resource(PlannedDam(None)).insert_resource(CurrentMap(choice));
+            app.insert_resource(Sim(sim)).insert_resource(StartCamp(None)).insert_resource(CurrentMap(choice));
             return;
         }
         let choice = match cli.map.as_deref() {
@@ -121,7 +121,7 @@ impl Plugin for StatePlugin {
         };
         let script = cli.sandbox_script.clone().map(|p| run_sandbox_script(&p));
         let choice = script.as_ref().map_or(choice, |(_, map)| MapChoice::Real(map.clone()));
-        let (sim, dam) = if let Some((s, _)) = script {
+        let (sim, camp) = if let Some((s, _)) = script {
             (s, None)
         } else if cli.sandbox {
             (choice.sandbox().unwrap_or_else(|e| {
@@ -129,12 +129,12 @@ impl Plugin for StatePlugin {
                 std::process::exit(1);
             }), None)
         } else {
-            choice.build().map(|(s, d)| (s, Some(d))).unwrap_or_else(|e| {
+            choice.build().map(|(s, c)| (s, Some(c))).unwrap_or_else(|e| {
                 eprintln!("error: cannot build the new game: {e}");
                 std::process::exit(1);
             })
         };
-        app.insert_resource(Sim(sim)).insert_resource(PlannedDam(dam)).insert_resource(CurrentMap(choice));
+        app.insert_resource(Sim(sim)).insert_resource(StartCamp(camp)).insert_resource(CurrentMap(choice));
     }
 }
 

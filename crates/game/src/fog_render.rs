@@ -74,29 +74,44 @@ fn update_fog(
 }
 
 fn fog_mesh(s: &sim::SimState) -> Mesh {
-    let fog = &s.fog;
-    let h = &s.height;
+    let (fog, h) = (&s.fog, &s.height);
     let n = fog.size;
     let (ox, oz) = (h.width() as f32 * CELL_SIZE / 2.0, h.height() as f32 * CELL_SIZE / 2.0);
+    let mut top_h = vec![0.0f32; n * n];
+    let mut uns_h = vec![0.0f32; n * n];
+    let (hs, ds) = (h.as_slice(), s.water.depth.as_slice());
+    for y in 0..n {
+        let row = y * n;
+        for x in 0..n {
+            let (mut top, mut u) = (f32::MIN, 0.0f32);
+            for dx in -3i32..=3 {
+                let cx = (x as i32 + dx).clamp(0, n as i32 - 1) as usize;
+                let i = row + cx;
+                top = top.max(hs[i] + ds[i].max(0.0));
+                u += 1.0 - (fog.seen[i] / EXPLORED).min(1.0);
+            }
+            top_h[row + x] = top;
+            uns_h[row + x] = u;
+        }
+    }
     let (mut pos, mut nor, mut col) = (Vec::with_capacity(n * n), Vec::with_capacity(n * n), Vec::with_capacity(n * n));
     let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let (lr, lg, lb) = (lin(UNEXPLORED_COLOR[0]), lin(UNEXPLORED_COLOR[1]), lin(UNEXPLORED_COLOR[2]));
     for y in 0..n {
         for x in 0..n {
-            let (mut top, mut unseen, mut k) = (f32::MIN, 0.0, 0.0);
+            let (mut top, mut u) = (f32::MIN, 0.0f32);
             for dy in -3i32..=3 {
-                for dx in -3i32..=3 {
-                    let (cx, cy) = ((x as i32 + dx).clamp(0, n as i32 - 1) as usize, (y as i32 + dy).clamp(0, n as i32 - 1) as usize);
-                    top = top.max(h.get(cx, cy).copied().unwrap_or(0.0) + s.water.depth.get(cx, cy).copied().unwrap_or(0.0).max(0.0));
-                    unseen += 1.0 - (fog.get((cx, cy)) / EXPLORED).min(1.0);
-                    k += 1.0;
-                }
+                let cy = (y as i32 + dy).clamp(0, n as i32 - 1) as usize;
+                let i = cy * n + x;
+                top = top.max(top_h[i]);
+                u += uns_h[i];
             }
-            let t = (unseen / k).clamp(0.0, 1.0);
-            let u = (t / 0.3).clamp(0.0, 1.0);
-            let a = u * u * (3.0 - 2.0 * u) * DENSITY;
+            let t = (u / 49.0).clamp(0.0, 1.0);
+            let s = (t / 0.3).clamp(0.0, 1.0);
+            let a = s * s * (3.0 - 2.0 * s) * DENSITY;
             pos.push([(x as f32 + 0.5) * CELL_SIZE - ox, top + LIFT, (y as f32 + 0.5) * CELL_SIZE - oz]);
             nor.push([0.0, 1.0, 0.0]);
-            col.push([lin(UNEXPLORED_COLOR[0]), lin(UNEXPLORED_COLOR[1]), lin(UNEXPLORED_COLOR[2]), a]);
+            col.push([lr, lg, lb, a]);
         }
     }
     let mut idx = Vec::with_capacity((n - 1) * (n - 1) * 6);

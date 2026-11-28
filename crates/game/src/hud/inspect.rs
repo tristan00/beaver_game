@@ -63,10 +63,14 @@ pub fn inspector(c: &Ctx, sel: Selection) -> Option<VNode> {
     match sel {
         Selection::Site(id) => {
             let b = c.s.buildings.building(id)?;
-            Some(match (b.dam.as_deref(), b.canal.as_deref()) {
-                (Some(d), _) => super::dam_panel::dam_panel(c, id, d),
-                (_, Some(k)) => super::canal_panel::canal_panel(c, id, k),
-                _ => building(c, id),
+            Some(if let Some(d) = b.dam.as_deref() {
+                super::dam_panel::dam_panel(c, id, d)
+            } else if let Some(k) = b.canal.as_deref() {
+                super::canal_panel::canal_panel(c, id, k)
+            } else if let Some(k) = b.basin.as_deref() {
+                super::basin_panel::basin_panel(c, id, k)
+            } else {
+                building(c, id)
             })
         }
         Selection::Beaver(id) => Some(beaver(c, id)),
@@ -113,7 +117,13 @@ pub(super) fn activity(s: &sim::SimState, b: &sim::colony::Beaver) -> (Icon, Col
         Some(Task::Work { kind: WorkKind::Build, .. }) => (job_icon(sim::jobs::Job::with_duty(Duty::Build)), GOOD, "Building"),
         Some(Task::Work { kind: WorkKind::Mend, .. }) => (job_icon(sim::jobs::Job::with_duty(Duty::Mend)), GOOD, "Repairing"),
         Some(Task::Work { kind: WorkKind::Dam, .. }) => (building_icon(BuildingKind::dam()), GOOD, "Building the dam"),
-        Some(Task::Work { kind: WorkKind::Dig, .. }) => (building_icon(BuildingKind::canal()), GOOD, "Digging a canal"),
+        Some(Task::Work { kind: WorkKind::Dig, site, .. }) => {
+            if s.buildings.building(*site).is_some_and(|x| x.basin.is_some()) {
+                (building_icon(BuildingKind::basin()), GOOD, "Digging a pond")
+            } else {
+                (building_icon(BuildingKind::canal()), GOOD, "Digging a canal")
+            }
+        }
         Some(Task::Work { kind: WorkKind::Gate, .. }) => (building_icon(BuildingKind::dam()), GOOD, "Setting a gate"),
         Some(Task::Seed { .. }) => (good_icon(Good::seedling()), GOOD, "Taking seedlings"),
         Some(Task::Plant { .. }) => (good_icon(Good::seedling()), GOOD, "Planting"),
@@ -179,6 +189,15 @@ fn repair_row(c: &Ctx, u: &mut Ui, id: BuildingId) {
         if !b.pebbled && maintenance::can_pebble(b.kind) {
             r.pebble(Icon::Pebbles, 15.0, HudAction::Cmd(sim::Command::Refit { building: id, refit: Some(Refit::Facing) }), Peb::Idle).tip(refit_tip(b, Refit::Facing, "Face with pebbles", true));
         }
+        r.spacer();
+        super::costs::page_button(c, r, id);
+        let armed = c.hud.remove_armed.is_some_and(|(bid, t)| bid == id && c.now - t <= super::REMOVE_ARM_SECS);
+        let tip = if armed {
+            Tip::name("Demolish?").line("Click again to destroy", "")
+        } else {
+            Tip::name("Demolish").line("Stored goods drop to the ground", "")
+        };
+        r.pebble(Icon::Remove, 13.0, HudAction::RemoveSite(id, true), if armed { Peb::Primary } else { Peb::Idle }).tip(tip);
     });
 }
 
@@ -226,21 +245,85 @@ fn building(c: &Ctx, id: BuildingId) -> VNode {
     }
     frame(c, Selection::Site(id), building_icon(b.kind), MUD, name, b.is_complete().then_some(b.condition), tip, |u| {
         let building = site_rows(c, u, id);
+        let pid = sim::ponds::pond_of_building(s, id);
+        if b.is_complete() && !b.kind.is_home() && pid.dam().is_some() {
+            u.row(6.0, |r| {
+                r.icon(Icon::Drop, 13.0, WATER);
+                r.text(sim::ponds::pond_name(s, pid), 12.0, MUTED).action(HudAction::ManagePond(pid)).tip(Tip::name("Open pond"));
+            });
+        }
         if b.kind.is_home() {
             if b.is_complete() {
+                if pid.dam().is_some() || residents.is_empty() {
+                    u.row(6.0, |r| {
+                        if pid.dam().is_some() {
+                            r.icon(Icon::Drop, 13.0, WATER);
+                            r.text(sim::ponds::pond_name(s, pid), 12.0, MUTED).action(HudAction::ManagePond(pid)).tip(Tip::name("Open pond"));
+                        }
+                        r.spacer();
+                        if residents.is_empty() {
+                            r.small_button(Some(Icon::Walk), Some("Move family"), Some(HudAction::Overlay(Some(super::Overlay::Colony(super::ColonyTab::Families)))), Tip::name("Move a family into this empty lodge"), Small::Idle);
+                        }
+                    });
+                }
                 family_rows(c, u, &residents, sim::colony::LODGE_CAPACITY);
                 u.row(6.0, |r| {
                     r.spacer();
-                    r.pebble(Icon::Journal, 13.0, HudAction::Overlay(Some(super::Overlay::Page(super::Page::Lodge(id)))), if c.hud.page() == Some(super::Page::Lodge(id)) { Peb::On } else { Peb::Idle }).tip(Tip::name("Family").line("Who lives here, and the family tree", ""));
+                    r.pebble(Icon::Journal, 13.0, HudAction::Overlay(Some(super::Overlay::Ledger(super::LedgerView::lodge(id)))), if c.hud.detail() == Some(super::Detail::Lodge(id)) { Peb::On } else { Peb::Idle }).tip(Tip::name("Family page in Ledger").line("Who lives here, and the family tree", ""));
                 });
             } else if !building { u.empty_token(22.0).tip(Tip::name("No family yet")); }
         }
         if !b.is_complete() { return; }
         super::costs::upkeep_row(c, u, id);
-        if b.kind.balances() {
+        if b.kind.docks_rafts() {
+            let docks = sim::raft_landing::docks(s, b);
+            let rafts: Vec<_> = s.fleet.rafts.iter().filter(|r| r.raft_landing == id).collect();
+            let active = rafts.iter().filter(|r| r.hauler.is_some()).count();
+            let linked = s.buildings.buildings.iter()
+                .filter(|o| o.id != id && o.is_complete() && o.kind.docks_rafts() && sim::raft_landing::joined(s, id, o.id))
+                .count();
+            u.rule();
+            u.row(8.0, |r| {
+                r.icon(Icon::Raft, 15.0, if docks.is_empty() { WARN } else { WATER });
+                r.bold(format!("{active}/{} sailing", rafts.len()), 12.0, if docks.is_empty() { WARN } else { INK });
+                r.spacer();
+                r.text(if docks.is_empty() { "No deep water".into() } else { format!("{linked} linked") }, 11.0, if docks.is_empty() { WARN } else if linked > 0 { GOOD } else { MUTED });
+            });
+            for rf in &rafts {
+                if let Some(who) = rf.hauler {
+                    let who_name = s.colony.beaver(who).map_or_else(|| "Rafter".into(), |x| x.name.clone());
+                    let cargo = s.agents.get(who).and_then(|a| match a.task {
+                        sim::agents::Task::Raft { good, to, .. } => Some((good, sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, to)))),
+                        _ => None,
+                    });
+                    u.row(6.0, |r| {
+                        r.icon(Icon::Raft, 13.0, WATER);
+                        r.text(who_name, 11.0, INK);
+                        r.spacer();
+                        if let Some((g, dst)) = cargo {
+                            r.icon(good_icon(g), 13.0, good_color(g));
+                            r.text(dst, 11.0, MUTED);
+                        }
+                    }).action(HudAction::GoTo(super::NoticeAt::Beaver(who)));
+                }
+            }
+            u.row(6.0, |r| {
+                let on = c.lens == super::MapLens::Rafts;
+                r.small_button(Some(Icon::Raft), Some("Rafts map"), Some(HudAction::SetLens(if on { super::MapLens::World } else { super::MapLens::Rafts })), Tip::name("Show raft routes").key("F6"), if on { Small::On } else { Small::Idle });
+                r.spacer();
+                r.small_button(Some(Icon::Ledger), Some("Manage rafts"), Some(HudAction::OpenRafts), Tip::name("Open Rafts in Ledger"), Small::Idle);
+            });
+        }
+        if b.kind.balances() || b.kind.balances_rafts() {
             let on = s.work.balanced.contains(&id);
-            toggle_row(u, Icon::Haul, on, Tip::name("Balance stores").line("Haulers even out every store", ""), HudAction::Cmd(sim::Command::SetBalance { building: id, on: !on }), "Stop balancing", "Balance");
-        } else if !b.kind.spec().stores.is_empty() {
+            let (icon, tip) = if b.kind.balances_rafts() {
+                (Icon::Raft, Tip::name("Balance ponds").line("Rafters balance goods across connected docks", ""))
+            } else {
+                (Icon::Haul, Tip::name("Balance stores").line("Haulers balance stores in this pond", ""))
+            };
+            toggle_row(u, icon, on, tip, HudAction::Cmd(sim::Command::SetBalance { building: id, on: !on }), "Stop balancing", "Balance");
+        }
+        if sim::agents::is_store(b.kind) {
             let cap = b.kind.spec().capacity.max(1.0);
             for g in Good::all().filter(|&g| sim::agents::accepts(b.kind, g)) {
                 let have = s.buildings.stores.stock_of(id, g);
@@ -248,7 +331,50 @@ fn building(c: &Ctx, id: BuildingId) -> VNode {
                     .tip(Tip::name(g.name()).with_value(format!("{} / {}", have.round() as i64, cap.round() as i64)));
             }
             let on = s.work.fills.contains(&id);
-            toggle_row(u, Icon::Up, on, Tip::name("Fill").line("Haulers bring it from other stores", ""), HudAction::Cmd(sim::Command::FillStore { store: id, on: !on }), "Stop filling", "Fill");
+            toggle_row(u, Icon::Up, on, Tip::name("Fill").line("Haulers bring it from stores in this pond", ""), HudAction::Cmd(sim::Command::FillStore { store: id, on: !on }), "Stop filling", "Fill");
+        }
+        if b.kind.seats(sim::content::Duty::Forest) {
+            let nursery = s.work.nursery(id);
+            let mut counts = [0.0f32; 3];
+            for (k, amt) in s.buildings.stores.kinds_at(id, Good::seedling()) {
+                counts[k.map_or(sim::inventory::SeedlingSort::Tree, sim::inventory::Species::sort).index()] += amt;
+            }
+            u.rule();
+            u.row(4.0, |r| {
+                r.text("Priority", 11.0, MUTED);
+                r.spacer();
+                for (sort, lbl) in [(sim::inventory::SeedlingSort::Tree, "Trees"), (sim::inventory::SeedlingSort::Land, "Land"), (sim::inventory::SeedlingSort::Water, "Water")] {
+                    r.small_button(None, Some(lbl), Some(HudAction::Cmd(sim::Command::SetPlantPriority { building: id, priority: sort })),
+                        Tip::name(format!("Prioritize {}", sort.name().to_lowercase())),
+                        if nursery.priority == sort { Small::On } else { Small::Idle });
+                }
+            });
+            for (sort, col) in [(sim::inventory::SeedlingSort::Tree, GOOD), (sim::inventory::SeedlingSort::Land, ACCENT), (sim::inventory::SeedlingSort::Water, WATER)] {
+                let area = nursery.area(sort);
+                let have = counts[sort.index()];
+                let drawing = c.hud.tool == super::Tool::PlantArea(id, sort);
+                let missing_warn = area.is_none() && have >= 1.0 - sim::work::EPS;
+                u.row(6.0, |r| {
+                    r.icon(Icon::Area, 14.0, if missing_warn { WARN } else { col });
+                    r.text(sort.name(), 12.0, if missing_warn { WARN } else { INK });
+                    if have >= 0.5 {
+                        r.bold(format!("{}", have.round() as i64), 11.0, MUTED);
+                    }
+                    r.spacer();
+                    let label = if drawing { "Drawing…" } else if area.is_some() { "Redraw" } else { "Draw" };
+                    let tip = if let Some(a) = area {
+                        let (w, h) = (a.max.0 - a.min.0 + 1, a.max.1 - a.min.1 + 1);
+                        Tip::name(sort.name()).line("Area", format!("{w}×{h}")).line("Spots", format!("{}", sim::forestry::valid_plant_cells(s, a, sort)))
+                    } else {
+                        Tip::name(format!("Draw {} planting area", sort.name().to_lowercase()))
+                    };
+                    r.small_button(Some(Icon::Area), Some(label), Some(HudAction::DrawPlantArea(id, sort)), tip,
+                        if drawing { Small::On } else if missing_warn { Small::Hint } else { Small::Idle });
+                    if area.is_some() {
+                        r.pebble(Icon::Cross, 10.0, HudAction::Cmd(sim::Command::SetPlantArea { building: id, sort, area: None }), Peb::Idle).tip(Tip::name("Clear area"));
+                    }
+                });
+            }
         }
         if let Some(pl) = s.work.place(id).filter(|pl| !pl.slots.is_empty() && pl.site.is_none() && !b.kind.is_waterworks()) {
             if b.kind.seats(sim::content::Duty::Forest) {
@@ -262,6 +388,8 @@ fn building(c: &Ctx, id: BuildingId) -> VNode {
                         }
                         r.spacer();
                         r.pebble(if sl.off { Icon::Play } else { Icon::Pause }, 11.0, HudAction::Cmd(sim::Command::SetSlotOff { building: id, slot: i, off: !sl.off }), if sl.off { Peb::Idle } else { Peb::Good }).tip(Tip::name(if sl.off { "Turn on" } else { "Turn off" }));
+                        r.pebble(Icon::Minus, 10.0, HudAction::Cmd(sim::Command::StaffBuilding { building: id, delta: -1 }), if pl.filled() > 0 { Peb::Idle } else { Peb::Faded }).tip(Tip::name("Free a beaver"));
+                        r.pebble(Icon::Plus, 10.0, HudAction::Cmd(sim::Command::StaffBuilding { building: id, delta: 1 }), if sim::jobs::add_beaver_check(s, id).is_ok() { Peb::Idle } else { Peb::Faded }).tip(super::add_beaver_tip(s, id));
                     });
                 }
             } else {
@@ -303,6 +431,28 @@ fn beaver(c: &Ctx, id: BeaverId) -> VNode {
             }
         });
         u.rule();
+        let pid = sim::ponds::pond_of_beaver(s, id);
+        let is_leader = pid.dam().is_some() && s.ponds.leaders.get(&pid) == Some(&id);
+        if pid.dam().is_some() || !b.epithets.is_empty() || !b.genetic_traits.is_empty() {
+            u.row(6.0, |r| {
+                if pid.dam().is_some() {
+                    r.icon(Icon::Drop, 13.0, WATER);
+                    r.text(sim::ponds::pond_name(s, pid), 11.0, MUTED).action(HudAction::ManagePond(pid)).tip(Tip::name("Open pond"));
+                    if is_leader { r.bold("Leader", 11.0, ACCENT); }
+                }
+                for &t in &b.genetic_traits {
+                    let mut tip = Tip::name(t.name()).line("Personal", t.summary());
+                    if t.leader_summary() != "None" { tip = tip.line("As pond leader", t.leader_summary()); }
+                    r.text(t.name(), 11.0, MUTED).tip(tip);
+                }
+                for e in &b.epithets {
+                    let sp = e.spec();
+                    let col = if e.tier() >= 4 { ACCENT } else { GOOD };
+                    r.text(e.word.clone(), 11.0, col)
+                        .tip(Tip::name(format!("{} (Tier {})", e.word, e.tier())).line("Earned by", sp.earned_by).line("Personal", sp.summary).line("As pond leader", sp.leader_summary));
+                }
+            }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(2.0); });
+        }
         let (n, rates) = (&b.needs, s.beaver_rates(id));
         for (icon, col, v, tip) in [
             (good_icon(Good::food()), good_color(Good::food()), n.food, rates.as_ref().map_or_else(|| Tip::name(Good::food().name()).with_value(format!("{:.0}", n.food * 100.0)), |r| super::life::food_tip(b, r))),
@@ -322,7 +472,7 @@ fn beaver(c: &Ctx, id: BeaverId) -> VNode {
             if sim::jobs::is_busy(s, id) {
                 r.pebble(Icon::Minus, 11.0, HudAction::Cmd(sim::Command::Assign { who: vec![id], to: None, queue: false }), Peb::Idle).tip(Tip::name("Free"));
             }
-            r.pebble(Icon::Journal, 13.0, HudAction::Overlay(Some(super::Overlay::Page(super::Page::Beaver(id)))), if c.hud.page() == Some(super::Page::Beaver(id)) { Peb::On } else { Peb::Idle }).tip(Tip::name("Details").line("Life, family, skills", ""));
+            r.pebble(Icon::Journal, 13.0, HudAction::Overlay(Some(super::Overlay::Ledger(super::LedgerView::beaver(id)))), if c.hud.detail() == Some(super::Detail::Beaver(id)) { Peb::On } else { Peb::Idle }).tip(Tip::name("Details in Ledger").line("Life, traits, family, skills", ""));
             r.pebble(Icon::Follow, 13.0, HudAction::Follow(id), if c.hud.follow == Some(id) { Peb::On } else { Peb::Idle }).tip(Tip::name("Follow"));
         });
     })
@@ -360,7 +510,7 @@ fn resource(c: &Ctx, id: sim::resources::ResourceId) -> Option<VNode> {
                 if sim::calendar::Season::at(s.time_days) == sim::calendar::Season::Winter { grow = grow.line("Winter", "×0"); }
                 u.row(8.0, |x| { x.icon(Icon::Hourglass, 16.0, MUTED); x.ticks((r.age_days - from) / (to - from), 10, 170.0, 12.0, GOOD); x.spacer(); x.bold(days(left), 13.0, INK); }).tip(grow);
             }
-            if let Some(&(who, day)) = s.forestry.planted.get(&id) {
+            if let Some(&(who, day, _)) = s.forestry.planted.get(&id) {
                 let name = s.colony.beaver(who).map(|b| b.name.clone());
                 u.row(8.0, |x| {
                     x.icon(good_icon(Good::seedling()), 16.0, GOOD);

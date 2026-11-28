@@ -99,10 +99,19 @@ impl Changes {
     pub(crate) fn guess_ahead(&mut self) { self.guessed.get_or_insert(self.noted()); }
 }
 
+const BUCKET_SHIFT: usize = 4;
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ResourceWorld {
     items: Vec<Resource>,
     #[serde(skip)] changes: Changes,
+    #[serde(skip)] buckets: Vec<Vec<u32>>,
+    #[serde(skip)] bucket_cols: usize,
+    #[serde(skip)] by_id: std::collections::HashMap<ResourceId, usize>,
+    #[serde(skip)] non_trees: Vec<u32>,
+    #[serde(skip)] seedlings: Vec<u32>,
+    #[serde(skip)] sparse: Vec<u32>,
+    #[serde(skip)] non_trees_valid: bool,
     pub water_plants_seeded: bool,
     pub log_changes: bool,
     pub flora: String,
@@ -147,6 +156,8 @@ impl ResourceWorld {
         let mut out = Self::default();
         let mut unit = move || (rng.next_u32() >> 8) as f32 / (1u32 << 24) as f32;
         let n = world.size;
+        out.bucket_cols = (n >> BUCKET_SHIFT) + 1;
+        out.buckets = vec![Vec::new(); out.bucket_cols * out.bucket_cols];
         let treeless = |x, y| world.forest.get(x, y).is_some_and(Option::is_none);
         let mut banks: Vec<_> = (0..n).flat_map(|y| (0..n).map(move |x| (x, y)))
             .filter(|&(x, y)| is_bank(world, (x, y)) && treeless(x, y)).map(|c| (unit(), c)).collect();
@@ -185,8 +196,120 @@ impl ResourceWorld {
         out
     }
 
+    pub fn rebuild_index(&mut self) {
+        let max_c = self.items.iter().map(|r| r.cell.0.max(r.cell.1)).max().unwrap_or(0);
+        let cols = (max_c >> BUCKET_SHIFT) + 1;
+        self.bucket_cols = cols;
+        self.buckets.clear();
+        self.buckets.resize(cols * cols, Vec::new());
+        self.by_id.clear();
+        self.by_id.reserve(self.items.len());
+        self.non_trees.clear();
+        self.seedlings.clear();
+        self.sparse.clear();
+        let tree = ResourceKind::tree();
+        for (i, r) in self.items.iter().enumerate() {
+            let b = (r.cell.1 >> BUCKET_SHIFT) * cols + (r.cell.0 >> BUCKET_SHIFT);
+            self.buckets[b].push(i as u32);
+            self.by_id.insert(r.id, i);
+            if r.kind != tree {
+                self.non_trees.push(i as u32);
+                if !r.kind.is_food_plant() { self.sparse.push(i as u32); }
+            }
+            if r.is_seedling() { self.seedlings.push(i as u32); }
+        }
+        self.non_trees_valid = true;
+    }
+    fn index_push(&mut self, i: usize, cell: Cell) {
+        let (bx, by) = (cell.0 >> BUCKET_SHIFT, cell.1 >> BUCKET_SHIFT);
+        if bx >= self.bucket_cols || by >= self.bucket_cols || self.buckets.len() != self.bucket_cols * self.bucket_cols {
+            self.rebuild_index();
+            return;
+        }
+        self.buckets[by * self.bucket_cols + bx].push(i as u32);
+        self.by_id.insert(self.items[i].id, i);
+        if self.non_trees_valid {
+            if self.items[i].kind != ResourceKind::tree() {
+                self.non_trees.push(i as u32);
+                if !self.items[i].kind.is_food_plant() { self.sparse.push(i as u32); }
+            }
+            if self.items[i].is_seedling() { self.seedlings.push(i as u32); }
+        }
+    }
+    pub(crate) fn seedlings_in(&self, min: Cell, max: Cell) -> Vec<&Resource> {
+        if self.non_trees_valid {
+            self.seedlings.iter().filter_map(|&i| {
+                let r = &self.items[i as usize];
+                (r.cell.0 >= min.0 && r.cell.0 <= max.0 && r.cell.1 >= min.1 && r.cell.1 <= max.1 && r.is_seedling()).then_some(r)
+            }).collect()
+        } else {
+            self.in_area(min, max).filter(|r| r.is_seedling()).collect()
+        }
+    }
+    pub(crate) fn sparse_in(&self, min: Cell, max: Cell) -> Vec<&Resource> {
+        if self.non_trees_valid {
+            self.sparse.iter().filter_map(|&i| {
+                let r = &self.items[i as usize];
+                (r.cell.0 >= min.0 && r.cell.0 <= max.0 && r.cell.1 >= min.1 && r.cell.1 <= max.1).then_some(r)
+            }).collect()
+        } else {
+            self.in_area(min, max).filter(|r| !r.kind.is_tree() && !r.kind.is_food_plant()).collect()
+        }
+    }
+    pub fn in_area(&self, min: Cell, max: Cell) -> ResourceArea<'_> {
+        if self.bucket_cols == 0 || self.buckets.len() != self.bucket_cols * self.bucket_cols {
+            return ResourceArea::All(self.items.iter());
+        }
+        let cols = self.bucket_cols;
+        let x0 = (min.0 >> BUCKET_SHIFT).min(cols - 1);
+        let x1 = (max.0 >> BUCKET_SHIFT).min(cols - 1);
+        let y0 = (min.1 >> BUCKET_SHIFT).min(cols - 1);
+        let y1 = (max.1 >> BUCKET_SHIFT).min(cols - 1);
+        ResourceArea::Buckets { items: &self.items, buckets: &self.buckets, cols, x0, x1, y1, bx: x0, by: y0, pos: 0 }
+    }
+    pub(crate) fn visit_rings(&self, from: Cell, min: Cell, max: Cell, mut visit: impl FnMut(&Resource) -> Option<f32>) {
+        if self.bucket_cols == 0 || self.buckets.len() != self.bucket_cols * self.bucket_cols {
+            for r in &self.items { visit(r); }
+            return;
+        }
+        let cols = self.bucket_cols;
+        let x0 = (min.0 >> BUCKET_SHIFT).min(cols - 1);
+        let x1 = (max.0 >> BUCKET_SHIFT).min(cols - 1);
+        let y0 = (min.1 >> BUCKET_SHIFT).min(cols - 1);
+        let y1 = (max.1 >> BUCKET_SHIFT).min(cols - 1);
+        let cx = (from.0 >> BUCKET_SHIFT).clamp(x0, x1);
+        let cy = (from.1 >> BUCKET_SHIFT).clamp(y0, y1);
+        let max_r = cx.abs_diff(x0).max(cx.abs_diff(x1)).max(cy.abs_diff(y0)).max(cy.abs_diff(y1));
+        let bsize = (1usize << BUCKET_SHIFT) as f32;
+        let mut bound = f32::INFINITY;
+        for rad in 0..=max_r {
+            if rad > 1 && (rad - 1) as f32 * bsize > bound {
+                break;
+            }
+            let rx0 = cx.saturating_sub(rad).max(x0);
+            let rx1 = (cx + rad).min(x1);
+            let ry0 = cy.saturating_sub(rad).max(y0);
+            let ry1 = (cy + rad).min(y1);
+            for by in ry0..=ry1 {
+                for bx in rx0..=rx1 {
+                    if rad > 0 && bx != rx0 && bx != rx1 && by != ry0 && by != ry1 {
+                        continue;
+                    }
+                    for &idx in &self.buckets[by * cols + bx] {
+                        if let Some(b) = visit(&self.items[idx as usize]) {
+                            bound = bound.min(b);
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn index_of(&self, id: ResourceId) -> Option<usize> {
-        self.items.binary_search_by_key(&id, |r| r.id).ok().or_else(|| self.items.iter().position(|r| r.id == id))
+        if !self.by_id.is_empty() {
+            self.by_id.get(&id).copied()
+        } else {
+            self.items.binary_search_by_key(&id, |r| r.id).ok().or_else(|| self.items.iter().position(|r| r.id == id))
+        }
     }
     pub fn get(&self, id: ResourceId) -> Option<&Resource> { self.index_of(id).map(|i| &self.items[i]) }
     pub fn items(&self) -> &[Resource] { &self.items }
@@ -203,12 +326,63 @@ impl ResourceWorld {
         for r in &mut self.items { let was = r.look(); f(r); if r.look() != was { self.changes.note(r.id); } }
     }
     pub(crate) fn keep(&mut self, mut keep: impl FnMut(&Resource) -> bool) {
+        let before = self.items.len();
         let changes = &mut self.changes;
         self.items.retain(|r| { let stays = keep(r); if !stays { changes.note(r.id); } stays });
+        if self.items.len() != before { self.rebuild_index(); }
     }
-    pub(crate) fn remove_at(&mut self, i: usize) -> Resource { self.changes.note(self.items[i].id); self.items.remove(i) }
+    pub(crate) fn remove_at(&mut self, i: usize) -> Resource {
+        let last = self.items.len() - 1;
+        let removed_id = self.items[i].id;
+        let removed_cell = self.items[i].cell;
+        let was_solid = self.items[i].is_solid();
+        self.changes.note(removed_id);
+        let r = self.items.swap_remove(i);
+        if was_solid {
+            self.nav_revision = self.nav_revision.wrapping_add(1);
+        }
+        let indexed = self.bucket_cols > 0 && self.buckets.len() == self.bucket_cols * self.bucket_cols && !self.by_id.is_empty();
+        if indexed {
+            self.by_id.remove(&removed_id);
+            let cols = self.bucket_cols;
+            let rb = (removed_cell.1 >> BUCKET_SHIFT) * cols + (removed_cell.0 >> BUCKET_SHIFT);
+            if let Some(slot) = self.buckets.get_mut(rb).and_then(|v| v.iter().position(|&idx| idx as usize == i).map(|p| (v, p))) {
+                slot.0.swap_remove(slot.1);
+            }
+            if i != last {
+                let moved = &self.items[i];
+                self.by_id.insert(moved.id, i);
+                let mb = (moved.cell.1 >> BUCKET_SHIFT) * cols + (moved.cell.0 >> BUCKET_SHIFT);
+                if let Some(entry) = self.buckets.get_mut(mb).and_then(|v| v.iter_mut().find(|idx| **idx as usize == last)) {
+                    *entry = i as u32;
+                }
+            }
+            if self.non_trees_valid {
+                let patch = |v: &mut Vec<u32>| {
+                    if let Some(p) = v.iter().position(|&x| x as usize == i) {
+                        v.swap_remove(p);
+                    }
+                    if i != last {
+                        if let Some(x) = v.iter_mut().find(|x| **x as usize == last) {
+                            *x = i as u32;
+                        }
+                    }
+                };
+                patch(&mut self.non_trees);
+                patch(&mut self.seedlings);
+                patch(&mut self.sparse);
+            }
+        } else {
+            self.rebuild_index();
+        }
+        r
+    }
+    pub(crate) fn remove_by_id(&mut self, id: ResourceId) -> Option<Resource> {
+        let i = self.index_of(id)?;
+        Some(self.remove_at(i))
+    }
     pub fn clear(&mut self) { self.keep(|_| false); }
-    pub fn at(&self, cell: Cell) -> impl Iterator<Item = &Resource> { self.items.iter().filter(move |r| r.cell == cell) }
+    pub fn at(&self, cell: Cell) -> impl Iterator<Item = &Resource> { self.in_area(cell, cell).filter(move |r| r.cell == cell) }
     pub fn blocks(&self, cell: Cell) -> bool { self.at(cell).any(|r| r.is_solid() && r.has_yield()) || self.boulder_at(cell) }
     pub fn boulder_at(&self, cell: Cell) -> bool { self.boulders.iter().any(|b| b.cell == cell) }
     pub fn taken_cells(&self) -> impl Iterator<Item = Cell> + '_ { self.items.iter().map(|r| r.cell).chain(self.boulders.iter().map(|b| b.cell)) }
@@ -225,6 +399,7 @@ impl ResourceWorld {
             (r.kind, r.amount, r.max_amount, r.branches, r.bark) = (ResourceKind::felled(), logs, logs, branches, bark);
             if self.log_changes { note("FELLED", &self.items[i], format_args!("")); }
             self.nav_revision = self.nav_revision.wrapping_add(1);
+            self.non_trees_valid = false;
             true
         } else { false };
         self.note_look(i, was);
@@ -270,23 +445,43 @@ impl ResourceWorld {
         }
     }
 
-    pub fn step(&mut self, dt_days: f32, time_days: f64) -> Result<(), ResourceError> {
+    pub fn step(&mut self, dt_days: f32, time_days: f64, planted: &std::collections::BTreeMap<ResourceId, (crate::colony::BeaverId, f64, f32)>) -> Result<(), ResourceError> {
         if !dt_days.is_finite() || dt_days < 0.0 { return Err(ResourceError::InvalidAmount); }
         let growth = crate::calendar::vegetation_growth(time_days - dt_days as f64 * 0.5);
         let (decay, keep) = (plant_decay(growth), |r: &Resource| r.kind.is_food_plant() || r.kind.flowing() || r.has_yield());
-        let (survival, mut any_gone, changes) = ((-decay * dt_days).exp(), false, &mut self.changes);
+        let (survival, mut any_gone) = ((-decay * dt_days).exp(), false);
+        let tree = ResourceKind::tree();
+        if !self.non_trees_valid {
+            self.non_trees.clear();
+            self.seedlings.clear();
+            self.sparse.clear();
+            for (i, r) in self.items.iter().enumerate() {
+                if r.kind != tree {
+                    self.non_trees.push(i as u32);
+                    if !r.kind.is_food_plant() { self.sparse.push(i as u32); }
+                }
+                if r.is_seedling() { self.seedlings.push(i as u32); }
+            }
+            self.non_trees_valid = true;
+        }
+        let has_planted = !planted.is_empty();
+        let (items, changes, non_trees) = (&mut self.items, &mut self.changes, &self.non_trees);
         let mut grew = |r: &Resource, was: f32, grown_out: bool| {
             let steps = r.kind.row().fill_steps as f32;
             if grown_out || (r.amount.to_bits() != was.to_bits() && fill(was, r.max_amount, steps) != fill(r.amount, r.max_amount, steps)) { changes.note(r.id); }
         };
-        for r in &mut self.items {
+        for &idx in non_trees {
+            let r = &mut items[idx as usize];
             if r.kind.is_food_plant() {
-                let (was, rate) = (r.amount, plant_regrow(r, growth) + decay * plant_winter_floor(r));
+                if decay <= 1e-7 && r.amount >= r.max_amount && !r.seedling { continue; }
+                let boost = if has_planted { 1.0 + planted.get(&r.id).map_or(0.0, |p| p.2) } else { 1.0 };
+                let (was, rate) = (r.amount, plant_regrow(r, growth) * boost + decay * plant_winter_floor(r));
                 r.amount = (if decay > 1e-7 { r.amount * survival + rate / decay * (1.0 - survival) } else { r.amount + rate * dt_days }).clamp(0.0, r.max_amount);
                 let grown_out = r.seedling && r.amount >= SEEDLING_GROWN * r.max_amount;
                 if grown_out { r.seedling = false; }
                 grew(r, was, grown_out);
             } else if r.kind.flowing() {
+                if r.wet && r.amount >= r.max_amount { continue; }
                 let was = r.amount;
                 r.amount = river_mud_amount(r.amount, r.max_amount, r.wet, dt_days);
                 grew(r, was, false);
@@ -303,7 +498,9 @@ impl ResourceWorld {
 
     pub fn add(&mut self, kind: ResourceKind, cell: Cell, amount: f32) -> ResourceId {
         self.next_id += 1;
-        self.nav_revision = self.nav_revision.wrapping_add(1);
+        if kind.is_solid() {
+            self.nav_revision = self.nav_revision.wrapping_add(1);
+        }
         let id = ResourceId(self.next_id);
         self.changes.note(id);
         self.items.push(Resource {
@@ -311,15 +508,53 @@ impl ResourceWorld {
             branches: 0.0, bark: 0.0, wet: false, age_days: if kind.is_tree() { crate::forestry::DEFAULT_TREE_AGE } else { 0.0 },
             snag: false, species: None, plant: None, seedling: false,
         });
+        let idx = self.items.len() - 1;
+        self.index_push(idx, cell);
         if self.log_changes { note("NEW", self.items.last().unwrap(), format_args!("")); }
         id
     }
 
     pub fn add_tree(&mut self, cell: Cell, age_days: f32, species: crate::trees::Tree) -> ResourceId {
         let id = self.add(ResourceKind::tree(), cell, FELL_WORK * species.spec().fell_work);
-        let r = self.items.last_mut().unwrap();
+        let idx = self.items.len() - 1;
+        let r = &mut self.items[idx];
         (r.age_days, r.species) = (age_days.max(0.0), Some(species));
+        if self.non_trees_valid && r.is_seedling() {
+            self.seedlings.push(idx as u32);
+        }
         id
+    }
+}
+
+pub enum ResourceArea<'a> {
+    All(std::slice::Iter<'a, Resource>),
+    Buckets { items: &'a [Resource], buckets: &'a [Vec<u32>], cols: usize, x0: usize, x1: usize, y1: usize, bx: usize, by: usize, pos: usize },
+}
+
+impl<'a> Iterator for ResourceArea<'a> {
+    type Item = &'a Resource;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ResourceArea::All(it) => it.next(),
+            ResourceArea::Buckets { items, buckets, cols, x0, x1, y1, bx, by, pos } => {
+                while *by <= *y1 {
+                    let b = &buckets[*by * *cols + *bx];
+                    if *pos < b.len() {
+                        let idx = b[*pos] as usize;
+                        *pos += 1;
+                        return items.get(idx);
+                    }
+                    *pos = 0;
+                    if *bx < *x1 {
+                        *bx += 1;
+                    } else {
+                        *bx = *x0;
+                        *by += 1;
+                    }
+                }
+                None
+            }
+        }
     }
 }
 

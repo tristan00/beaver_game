@@ -58,8 +58,8 @@ pub(super) fn upkeep_over(c: &Ctx, u: &mut Ui, id: BuildingId, span: super::Span
 }
 
 pub(super) fn page_button(c: &Ctx, r: &mut Ui, id: BuildingId) {
-    r.pebble(Icon::Journal, 13.0, HudAction::Overlay(Some(Overlay::Page(super::Page::Works(id)))), if c.hud.page() == Some(super::Page::Works(id)) { Peb::On } else { Peb::Idle })
-        .tip(Tip::name("Details").line("What it has cost, and who worked on it", ""));
+    r.pebble(Icon::Journal, 13.0, HudAction::OpenWorks(id), if c.hud.detail() == Some(super::Detail::Works(id)) { Peb::On } else { Peb::Idle })
+        .tip(Tip::name("Details in Ledger").line("What it has cost, and who worked on it", ""));
 }
 
 fn by_season(u: &mut Ui, seasons: &[(u64, Tally)], icon: Icon, col: Color, name: &str, value: String, f: impl Fn(&Tally, Spend) -> f32, unit: &dyn Fn(f32) -> String) {
@@ -77,66 +77,77 @@ fn season_charts(u: &mut Ui, seasons: &[(u64, Tally)], last: &Tally, goods: impl
     }
 }
 
-pub fn screen(c: &Ctx, id: BuildingId) -> Vec<VNode> {
+pub fn body(c: &Ctx, u: &mut Ui, id: BuildingId) {
     let s = c.s;
-    let Some(b) = s.buildings.building(id) else { return Vec::new() };
+    let Some(b) = s.buildings.building(id) else {
+        u.text("This structure is no longer standing.", 13.0, MUTED);
+        return;
+    };
     let (today, empty) = (sim::works::today(s), sim::works::Book::default());
     let book = s.works.book(id).unwrap_or(&empty);
     let (last, life, seasons, daily) = (book.last_season(today), book.life().clone(), book.by_season(today), book.daily(today));
     let mut crew: Vec<_> = s.deeds.of.iter().filter_map(|(who, r)| r.works.get(&id).map(|w| (*who, w.labour, w.repairs))).filter(|w| w.1 + w.2 > 0.0).collect();
     crew.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)).then(a.0.cmp(&b.0)));
     let cond = match (b.dam.as_deref(), b.canal.as_ref()) { (Some(d), _) => sim::dams::health(s, d), (_, Some(k)) => sim::canals::health(s, k), _ => b.condition };
-    Ui::full_page_shell(
-        |r| {
-            r.portrait(building_icon(b.kind), MUD);
-            r.col(6.0, |x| {
-                x.bold(structure_name(s, id), 20.0, INK);
-                x.text(b.kind.name(), 12.0, MUTED);
-                x.pips(cond, level_color(cond)).tip(Tip::name("Condition").with_value(format!("{:.0}%", cond * 100.0)));
+    let pid = sim::ponds::pond_of_building(s, id);
+    u.row(12.0, |r| {
+        r.portrait(building_icon(b.kind), MUD);
+        r.col(5.0, |x| {
+            x.bold(structure_name(s, id), 20.0, INK);
+            x.row(10.0, |y| {
+                y.text(b.kind.name(), 12.0, MUTED);
+                if pid.dam().is_some() {
+                    y.icon(Icon::Drop, 13.0, WATER);
+                    y.text(sim::ponds::pond_name(s, pid), 12.0, WATER).action(HudAction::ManagePond(pid)).tip(Tip::name("Open pond"));
+                }
+                y.pips(cond, level_color(cond)).tip(Tip::name("Condition").with_value(format!("{:.0}%", cond * 100.0)));
             });
-            r.spacer();
-            r.pebble(Icon::Focus, 13.0, HudAction::GoTo(NoticeAt::Building(id)), Peb::Idle).tip(Tip::name("Show on the map"));
-            super::life::page_controls(c, r, HudAction::Overlay(None));
-        },
-        |u| {
-            u.row(28.0, |cols| {
-                cols.node(Node { width: Val::Px(330.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(8.0), flex_shrink: 0.0, ..default() }, |u| {
-                    u.heading(Icon::Hammer, "What it has cost");
-                    for sp in [Spend::Upkeep, Spend::Build] {
-                        u.bold(spend_word(sp), 12.0, INK);
-                        for (when, t) in [("Last season", &last), ("In all", &life)] {
-                            u.row(6.0, |r| { r.text(when, 11.0, MUTED).style(|n| n.width = Val::Px(76.0)); amounts(r, t, sp); })
-                                .tip(lines(Tip::name(format!("{}, {}", spend_word(sp), when.to_lowercase())), t, sp));
-                        }
-                    }
-                    u.rule();
-                    u.heading(Icon::Beaver, "Who worked on it");
-                    if crew.is_empty() { u.text("Nobody yet", 12.0, MUTED); }
-                    let per_day = sim::work::LABOUR_PER_DAY;
-                    for &(who, built, mended) in crew.iter().take(12) {
-                        let name = super::kin::name_of(s, who);
-                        u.row(8.0, |r| {
-                            r.bold(name.clone(), 12.0, if s.colony.beaver(who).is_none() { MUTED } else { INK });
-                            r.spacer();
-                            r.text(format!("{}d building · {}d upkeep", num(built / per_day), num(mended / per_day)), 11.0, MUTED);
-                            r.icon(Icon::Next, 10.0, MUTED);
-                        }).action(HudAction::Overlay(Some(Overlay::Page(super::Page::Beaver(who)))))
-                            .tip(Tip::name(name).line("Building", work(built / per_day)).line("Upkeep", work(mended / per_day)).line("Open their page", ""));
-                    }
+        });
+        r.spacer();
+        if b.kind.is_home() && b.is_complete() {
+            r.small_button(Some(Icon::Home), Some("Family tree"), Some(HudAction::Overlay(Some(Overlay::Ledger(super::LedgerView::lodge(id))))), Tip::name("Open family page"), Small::Idle);
+        }
+        r.small_button(Some(Icon::Focus), Some("Locate"), Some(HudAction::GoTo(NoticeAt::Building(id))), Tip::name("Show on the map"), Small::Idle);
+    });
+    u.rule();
+    u.row(28.0, |cols| {
+        cols.node(Node { width: Val::Px(340.0), height: Val::Percent(100.0), min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(8.0), flex_shrink: 0.0, ..default() }, |u| {
+            u.heading(Icon::Hammer, "What it has cost");
+            for sp in [Spend::Upkeep, Spend::Build] {
+                u.bold(spend_word(sp), 12.0, INK);
+                for (when, t) in [("Last season", &last), ("In all", &life)] {
+                    u.row(6.0, |r| { r.text(when, 11.0, MUTED).style(|n| n.width = Val::Px(76.0)); amounts(r, t, sp); })
+                        .tip(lines(Tip::name(format!("{}, {}", spend_word(sp), when.to_lowercase())), t, sp));
+                }
+            }
+            u.rule();
+            u.heading(Icon::Beaver, "Who worked on it");
+            if crew.is_empty() { u.text("Nobody yet", 12.0, MUTED); }
+            let per_day = sim::work::LABOUR_PER_DAY;
+            for &(who, built, mended) in crew.iter().take(12) {
+                let name = super::kin::name_of(s, who);
+                u.row(8.0, |r| {
+                    r.bold(name.clone(), 12.0, if s.colony.beaver(who).is_none() { MUTED } else { INK });
+                    r.spacer();
+                    r.text(format!("{}d building · {}d upkeep", num(built / per_day), num(mended / per_day)), 11.0, MUTED);
+                    r.icon(Icon::Next, 10.0, MUTED);
+                }).action(HudAction::Overlay(Some(Overlay::Ledger(super::LedgerView::beaver(who)))))
+                    .tip(Tip::name(name).line("Building", work(built / per_day)).line("Upkeep", work(mended / per_day)).line("Open their page", ""));
+            }
+        }).scroll_y();
+        cols.node(Node { flex_grow: 1.0, height: Val::Percent(100.0), min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(12.0), ..default() }, |u| {
+            u.heading(Icon::Hourglass, "Over time");
+            if seasons.is_empty() { u.text("Nothing spent on it yet", 12.0, MUTED); return; }
+            u.node(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(16.0), row_gap: Val::Px(12.0), ..default() }, |g| {
+                season_charts(g, &seasons, &last, Good::all().filter(|&g| life.goods(Spend::Build, g) + life.goods(Spend::Upkeep, g) > 0.0));
+                let first = today.saturating_sub(SEASON - 1);
+                let data: Vec<Bar> = daily.iter().enumerate().map(|(i, t)| Bar { a: t.work_days(Spend::Upkeep), b: t.work_days(Spend::Build), down: 0.0, day0: first + i as u64, day1: first + i as u64 }).collect();
+                chart(g, Icon::Beaver, FUR, Color::srgb(0.55, 0.55, 0.6), "Work each day, last season (upkeep, with building above)", format!("{}d", num(last.work_days(Spend::Upkeep) + last.work_days(Spend::Build))), INK, &data, false, |b| {
+                    Tip::titled(Some((Icon::Beaver, FUR)), date(b.day0 as f64)).line("Upkeep", work(b.a)).line("Building", work(b.b))
                 });
-                cols.col(12.0, |u| {
-                    u.heading(Icon::Hourglass, "Over time");
-                    if seasons.is_empty() { u.text("Nothing spent on it yet", 12.0, MUTED); return; }
-                    season_charts(u, &seasons, &last, Good::all().filter(|&g| life.goods(Spend::Build, g) + life.goods(Spend::Upkeep, g) > 0.0));
-                    let first = today.saturating_sub(SEASON - 1);
-                    let data: Vec<Bar> = daily.iter().enumerate().map(|(i, t)| Bar { a: t.work_days(Spend::Upkeep), b: t.work_days(Spend::Build), down: 0.0, day0: first + i as u64, day1: first + i as u64 }).collect();
-                    chart(u, Icon::Beaver, FUR, Color::srgb(0.55, 0.55, 0.6), "Work each day, last season (upkeep, with building above)", format!("{}d", num(last.work_days(Spend::Upkeep) + last.work_days(Spend::Build))), INK, &data, false, |b| {
-                        Tip::titled(Some((Icon::Beaver, FUR)), date(b.day0 as f64)).line("Upkeep", work(b.a)).line("Building", work(b.b))
-                    });
-                });
-            }).style(|n| { n.align_items = AlignItems::FlexStart; n.flex_grow = 1.0; n.min_height = Val::Px(0.0); });
-        },
-    )
+            });
+        }).scroll_y();
+    }).style(|n| { n.align_items = AlignItems::Stretch; n.width = Val::Percent(100.0); n.flex_grow = 1.0; n.min_height = Val::Px(0.0); });
 }
 
 fn costliest(s: &sim::SimState) -> Vec<(BuildingId, Tally)> {
@@ -170,13 +181,14 @@ pub(super) fn upkeep_tab(c: &Ctx, u: &mut Ui) {
             let Some(b) = s.buildings.building(*id) else { continue };
             let row = rows.row(8.0, |r| {
                 r.icon(building_icon(b.kind), 14.0, MUD);
-                r.bold(structure_name(s, *id), 12.0, INK).style(|n| n.width = Val::Px(160.0));
+                r.bold(structure_name(s, *id), 12.0, INK).style(|n| n.width = Val::Px(180.0));
+                r.text(sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, *id)), 11.0, MUTED).style(|n| n.width = Val::Px(130.0));
                 r.spacer();
                 amounts(r, t, Spend::Upkeep);
+                r.pebble(Icon::Focus, 10.0, HudAction::GoTo(NoticeAt::Building(*id)), Peb::Idle).tip(Tip::name("Locate"));
             });
-            row.node.height = Val::Px(22.0);
-            let open = if b.dam.is_some() || b.canal.is_some() { HudAction::Overlay(Some(Overlay::Page(super::Page::Works(*id)))) } else { HudAction::GoTo(NoticeAt::Building(*id)) };
-            row.action(open).tip(lines(Tip::name(structure_name(s, *id)).line("Upkeep, last season", ""), t, Spend::Upkeep));
+            row.node.height = Val::Px(24.0);
+            row.action(HudAction::OpenWorks(*id)).tip(lines(Tip::name(structure_name(s, *id)).line("Upkeep, last season", "").line("Click", "open details"), t, Spend::Upkeep));
         }
     });
 }

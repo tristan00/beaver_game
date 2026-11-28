@@ -215,7 +215,7 @@ impl BuildingKind {
     }
 
     pub fn is_waterworks(self) -> bool {
-        self.is_dam() || self.is_canal()
+        self.is_dam() || self.is_canal() || self.is_basin()
     }
 
     pub fn work_area_at(self, c: (usize, usize)) -> Option<crate::work::Area> {
@@ -247,6 +247,8 @@ pub struct Building {
     pub water_bound: bool,
     pub dam: Option<Box<crate::dams::Dam>>,
     pub canal: Option<Box<crate::canals::Canal>>,
+    #[serde(default)]
+    pub basin: Option<Box<crate::basins::Basin>>,
 }
 
 impl Building {
@@ -262,6 +264,7 @@ impl Building {
             water_bound: false,
             dam: None,
             canal: None,
+            basin: None,
         }
     }
     pub fn is_home_ready(&self) -> bool { self.kind.is_home() && self.is_complete() }
@@ -300,12 +303,41 @@ impl Building {
     pub fn is_complete(&self) -> bool {
         self.status == Status::Complete
     }
-    pub fn cells(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
-        let mut dam: Vec<(usize, usize)> = self.dam.as_ref().map(|d| d.cells.iter().map(|c| c.cell).collect()).unwrap_or_default();
-        dam.extend(self.canal.as_ref().map(|k| k.cells.iter().map(|c| c.cell).collect::<Vec<_>>()).unwrap_or_default());
-        let (w, h) = if self.dam.is_some() || self.canal.is_some() { (0, 0) } else { self.kind.spec().footprint };
-        let (x, y) = self.pos;
-        (0..h).flat_map(move |dy| (0..w).map(move |dx| (x + dx, y + dy))).chain(dam)
+    pub fn cells(&self) -> BuildingCells<'_> {
+        if let Some(d) = self.dam.as_deref() {
+            BuildingCells::Dam(d.cells.iter())
+        } else if let Some(k) = self.canal.as_deref() {
+            BuildingCells::Canal(k.cells.iter())
+        } else if let Some(b) = self.basin.as_deref() {
+            BuildingCells::Basin(b.cells.iter())
+        } else {
+            let (w, h) = self.kind.spec().footprint;
+            BuildingCells::Rect { x0: self.pos.0, y0: self.pos.1, w, total: w * h, i: 0 }
+        }
+    }
+}
+
+pub enum BuildingCells<'a> {
+    Rect { x0: usize, y0: usize, w: usize, total: usize, i: usize },
+    Dam(std::slice::Iter<'a, crate::dams::DamCell>),
+    Canal(std::slice::Iter<'a, crate::canals::CanalCell>),
+    Basin(std::slice::Iter<'a, crate::basins::BasinCell>),
+}
+
+impl Iterator for BuildingCells<'_> {
+    type Item = (usize, usize);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            BuildingCells::Rect { x0, y0, w, total, i } => {
+                if *i >= *total { return None; }
+                let k = *i;
+                *i += 1;
+                Some((*x0 + k % *w, *y0 + k / *w))
+            }
+            BuildingCells::Dam(it) => it.next().map(|c| c.cell),
+            BuildingCells::Canal(it) => it.next().map(|c| c.cell),
+            BuildingCells::Basin(it) => it.next().map(|c| c.cell),
+        }
     }
 }
 
@@ -322,6 +354,7 @@ pub enum BuildError {
     Stores(StoresError),
     UnknownBuilding(BuildingId),
     Locked(BuildingKind),
+    LockedPop(usize),
 }
 
 impl fmt::Display for BuildError {
@@ -336,6 +369,7 @@ impl fmt::Display for BuildError {
             Self::NeedsWater => write!(f, "Must touch water"),
             Self::TooDeep => write!(f, "Water is too deep"),
             Self::Locked(k) => write!(f, "Needs a finished {} first", k.spec().name.to_lowercase()),
+            Self::LockedPop(n) => write!(f, "Needs {n} beavers first"),
             _ => write!(f, "{self:?}"),
         }
     }
@@ -398,7 +432,8 @@ impl Buildings {
     }
 
     pub fn building(&self, id: BuildingId) -> Option<&Building> {
-        self.buildings.iter().find(|b| b.id == id)
+        self.buildings.binary_search_by_key(&id, |b| b.id).ok().map(|i| &self.buildings[i])
+            .or_else(|| self.buildings.iter().find(|b| b.id == id))
     }
     pub(crate) fn fresh_id(&mut self) -> u64 {
         self.next_id += 1;
@@ -479,20 +514,27 @@ impl Buildings {
         Ok(id)
     }
 
+    pub fn store_space(&self, id: BuildingId, good: Good) -> f32 {
+        let cap = self.building(id).map_or(f32::INFINITY, |b| b.kind.spec().capacity);
+        (cap - self.stores.stock_of(id, good)).max(0.0).min(self.stores.space(good))
+    }
+
     pub fn step(&mut self, terrain: Terrain) {
         self.update_capacity(terrain);
     }
 
     pub(crate) fn update_capacity(&mut self, terrain: Terrain) {
-        let f = 1.0;
         for g in Good::all() {
-            let stored: f32 = self
-                .buildings
-                .iter()
-                .filter(|b| b.is_complete() && !self.unusable(b, terrain.depth) && crate::agents::accepts(b.kind, g))
-                .map(|b| b.kind.spec().capacity)
-                .sum();
-            self.stores.capacity[g] = (BASE_CAPACITY + stored) * f;
+            self.stores.capacity[g] = BASE_CAPACITY;
+        }
+        for b in &self.buildings {
+            if !b.is_complete() || b.kind.spec().stores.is_empty() || self.unusable(b, terrain.depth) {
+                continue;
+            }
+            let cap = b.kind.spec().capacity;
+            for &g in &b.kind.spec().stores {
+                self.stores.capacity[g] += cap;
+            }
         }
     }
 

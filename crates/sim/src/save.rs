@@ -2,7 +2,7 @@ use crate::SimState;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const FORMAT: u32 = 15;
+pub const FORMAT: u32 = 17;
 const MAGIC: [u8; 8] = *b"BEAVSAVE";
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -60,6 +60,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
         .map_err(|e| format!("this save was made by a different build ({}) and cannot be read: {e}", header.version))?;
     sim.water.sky = crate::weather::Sky::for_seed(sim.seed);
     sim.colony.sky = sim.water.sky;
+    sim.resources.rebuild_index();
+    crate::ponds::step(&mut sim);
     sim.instance = crate::next_instance();
     Ok((header, sim))
 }

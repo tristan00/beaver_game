@@ -49,7 +49,21 @@ fn primary_window(automated: bool) -> Window {
     Window { title: "Beaver Colony".into(), resolution: size.unwrap_or((1280, 720)).into(), mode, ..default() }
 }
 
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("PANIC {info}\n{}", std::backtrace::Backtrace::force_capture());
+        let dir = input_trace::captures();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("crash-{}.log", input_trace::stamp())), &msg);
+        sim::trace::event(&msg);
+        sim::trace::flush();
+        prev(info);
+    }));
+}
+
 fn main() -> AppExit {
+    install_panic_hook();
     let cli = match cli::Cli::parse(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(msg) => {

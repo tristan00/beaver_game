@@ -117,7 +117,10 @@ impl AudioWorld for SimWorld<'_> {
         }
         let (gx, gz) = (gx as usize, gz as usize);
         h.get(gx, gz)?;
-        Some(Cell { water_depth: self.sim.water.depth.get(gx, gz).copied().unwrap_or(0.0) })
+        Some(Cell {
+            water_depth: self.sim.water.depth.get(gx, gz).copied().unwrap_or(0.0),
+            ice: self.sim.water.ice_cover(gx, gz),
+        })
     }
 }
 
@@ -269,8 +272,9 @@ fn volume_keys(
 }
 
 const WOLF_SOUND_DAYS: f64 = 30.0;
+const SLAP_SOUND_DAYS: f64 = 8.0;
 
-type WolfSound = (((u32, u32), (u32, u32)), Option<f64>);
+type WolfSound = (((u32, u32), (u32, u32)), (Option<f64>, Option<f64>));
 
 fn update_mix(
     time: Res<Time>,
@@ -294,16 +298,21 @@ fn update_mix(
     let snap = mix::snapshot(&SimWorld { sim: &sim.0 }, orbit.target.x, orbit.target.z, orbit.distance);
     let (slapped, alarm_amp) = slaps.map_or((0, 0.0), |s| (s.count, s.amp));
     let sighted = wolves.as_ref().map_or(0, |w| w.sighted);
-    let (heard, last) = &mut *wolf_sound;
-    let (seen_before, slaps_before) = heard.0;
-    if sighted != seen_before || slapped != slaps_before {
-        let now = sim.0.time_days;
-        let quiet = last.is_none_or(|t| now < t || now - t >= WOLF_SOUND_DAYS);
-        if quiet {
-            heard.1 = (heard.1 .0.wrapping_add((sighted != seen_before) as u32), heard.1 .1.wrapping_add((slapped != slaps_before) as u32));
-            *last = Some(now);
+    let (heard, (last_wolf, last_slap)) = &mut *wolf_sound;
+    let now = sim.0.time_days;
+    if sighted != heard.0 .0 {
+        if last_wolf.is_none_or(|t| now < t || now - t >= WOLF_SOUND_DAYS) {
+            heard.1 .0 = heard.1 .0.wrapping_add(1);
+            *last_wolf = Some(now);
         }
-        heard.0 = (sighted, slapped);
+        heard.0 .0 = sighted;
+    }
+    if slapped != heard.0 .1 {
+        if last_slap.is_none_or(|t| now < t || now - t >= SLAP_SOUND_DAYS) {
+            heard.1 .1 = heard.1 .1.wrapping_add(1);
+            *last_slap = Some(now);
+        }
+        heard.0 .1 = slapped;
     }
     let mix = Mix { layers: mix::layer_volumes(&snap), settings: vols.0, alarm_slaps: heard.1 .1, alarm_amp, floods: floods.map_or(0, |f| f.0), wolf_sighted: heard.1 .0, wolf_kills: wolves.as_ref().map_or(0, |w| w.kills) };
     *shared.0.lock().unwrap_or_else(|e| e.into_inner()) = mix;

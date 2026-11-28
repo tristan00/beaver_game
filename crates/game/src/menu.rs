@@ -5,10 +5,11 @@ use crate::flow::{Flow, Selection};
 use crate::hud::{self, MenuOpen, ACCENT, BAD, BARK, FAINT, GOOD, INK, MUTED, PANEL, WARN};
 use crate::icons::{icon_node, Icon, Icons};
 use crate::sim_driver::SimClock;
-use crate::state::{CurrentMap, MapChoice, PlannedDam, Sim};
+use crate::state::{CurrentMap, MapChoice, Sim, StartCamp};
 use bevy::app::AppExit;
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
+use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,10 @@ pub struct Menu {
     pub map: MapChoice,
     pub ui_scale: f32,
     pub water: sim::water::EngineKind,
+    pub fullscreen: bool,
+    pub vsync: bool,
+    pub edge_pan: bool,
+    pub pan_speed: f32,
     confirm: Option<MenuAction>,
     loading: bool,
     load_error: Option<String>,
@@ -32,7 +37,7 @@ pub struct Menu {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SaveNote { Saving, Saved, Failed(String) }
 
-type LoadedValley = Result<(sim::SimState, Option<sim::starts::DamSite>), String>;
+type LoadedValley = Result<(sim::SimState, Option<sim::water::Cell>), String>;
 
 #[derive(Resource)]
 struct PendingValley {
@@ -45,7 +50,8 @@ struct PendingValley {
 enum MenuAction {
     NewGame, OpenLoad, LoadSave(usize), Save, MapPrev, MapNext, OpenSettings, Back,
     Resume, Restart, ToTitle, Quit, Scale(f32), Water(sim::water::EngineKind),
-    Fahrenheit(bool), DevSpeed(bool), Volume(crate::audio::Channel, f32), Ask(Ask), Confirm(bool),
+    Fahrenheit(bool), DevSpeed(bool), Fullscreen(bool), Vsync(bool), EdgePan(bool), PanSpeed(f32),
+    Volume(crate::audio::Channel, f32), Ask(Ask), Confirm(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +63,7 @@ struct MenuRoot;
 pub struct MenuPlugin;
 
 const SCALES: [f32; 4] = [0.85, 1.0, 1.15, 1.3];
+const PAN_SPEEDS: [f32; 3] = [0.6, 1.0, 1.5];
 const LEVELS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
 impl Plugin for MenuPlugin {
@@ -66,15 +73,30 @@ impl Plugin for MenuPlugin {
         let benchmarking = std::env::var_os("BC_PERF").is_some() && (std::env::var_os("BC_SPEED").is_some() || std::env::var_os("BC_REPORT_BENCH").is_some());
         let scripted = cli.colony_script.is_some() || cli.sandbox || cli.load.is_some() || (benchmarking && std::env::var_os("BC_SETTLE").is_some()) || (cli.screenshot.is_some() && forced.is_none());
         let first = match forced.as_deref() { Some("pause") => Some(Screen::Pause), Some("settings") => Some(Screen::Settings), _ if scripted => None, _ => Some(Screen::Start) };
-        app.insert_resource(Menu {
-            screen: first, back_to: if first == Some(Screen::Pause) { Screen::Pause } else { Screen::Start }, was_paused: true,
-            map: app.world().resource::<CurrentMap>().0.clone(), ui_scale: 1.0, water: sim::water::EngineKind::from_env(),
-            confirm: None, loading: false, load_error: None, saves: Vec::new(), saved: None,
-        })
-        .init_resource::<MenuOpen>()
-        .add_systems(Startup, spawn_root)
-        .add_systems(Update, (menu_keys, load_keys, menu_actions, finish_loading, hold_still, pause_on_collapse, title_orbit, rebuild_menu).chain().before(hud::HudSet));
+        let prefs = load_prefs();
+        if std::env::var_os("BC_WATER_ENGINE").is_none() {
+            sim::water::set_default_engine(prefs.water);
+        }
+        let map = app.world().resource::<CurrentMap>().0.clone();
+        app.insert_resource(crate::input::CameraSettings { edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed })
+            .insert_resource(Menu {
+                screen: first, back_to: if first == Some(Screen::Pause) { Screen::Pause } else { Screen::Start }, was_paused: true,
+                map, ui_scale: prefs.ui_scale, water: sim::water::EngineKind::from_env(),
+                fullscreen: prefs.fullscreen, vsync: prefs.vsync, edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed,
+                confirm: None, loading: false, load_error: None, saves: Vec::new(), saved: None,
+            })
+            .init_resource::<MenuOpen>()
+            .add_systems(Startup, (spawn_root, apply_window_prefs))
+            .add_systems(Update, (menu_keys, load_keys, menu_actions, finish_loading, hold_still, pause_on_collapse, title_orbit, rebuild_menu).chain().before(hud::HudSet));
     }
+}
+
+fn apply_window_prefs(cli: Res<crate::cli::Cli>, menu: Res<Menu>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+    let Ok(mut w) = windows.single_mut() else { return };
+    if !cli.is_automated() && std::env::var_os("BEAVER_WINDOW").is_none() && !menu.fullscreen {
+        w.mode = WindowMode::Windowed;
+    }
+    w.present_mode = if menu.vsync { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync };
 }
 
 fn spawn_root(mut commands: Commands) {
@@ -106,10 +128,12 @@ fn menu_keys(
 #[allow(clippy::too_many_arguments)]
 fn menu_actions(
     mut commands: Commands, q: Query<(&Interaction, &MenuAction), Changed<Interaction>>, mut menu: ResMut<Menu>,
-    mut sim: ResMut<Sim>, current: Res<CurrentMap>, planned: Res<PlannedDam>, mut flow: ResMut<Flow>,
+    mut sim: ResMut<Sim>, current: Res<CurrentMap>, start: Res<StartCamp>, mut flow: ResMut<Flow>,
     mut clock: ResMut<SimClock>, mut orbit: ResMut<OrbitCamera>, mut sel: ResMut<Selection>,
     mut exit: MessageWriter<AppExit>, mut save: ResMut<crate::savegame::SaveRequest>,
     sim_thread: Option<Res<crate::sim_driver::SimulationThread>>,
+    mut cam_cfg: ResMut<crate::input::CameraSettings>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     if menu.loading { return; }
     let pressed: Vec<MenuAction> = q.iter().filter(|(i, _)| **i == Interaction::Pressed).map(|(_, &a)| match a {
@@ -126,7 +150,7 @@ fn menu_actions(
         match a {
             MenuAction::NewGame | MenuAction::Restart => {
                 if current.0 == menu.map && sim.0.time_days == 0.0 && a == MenuAction::NewGame {
-                    if let Err(error) = crate::startflow::begin_play(&mut sim.0, &mut flow, &mut clock, &mut orbit, &mut sel, planned.0.as_ref().map(|d| d.camp)) {
+                    if let Err(error) = crate::startflow::begin_play(&mut sim.0, &mut flow, &mut clock, &mut orbit, &mut sel, start.0) {
                         menu.load_error = Some(error);
                         continue;
                     }
@@ -156,15 +180,28 @@ fn menu_actions(
             MenuAction::Resume => { menu.screen = None; clock.paused = menu.was_paused; }
             MenuAction::ToTitle => { menu.map = current.0.clone(); menu.screen = Some(Screen::Start); }
             MenuAction::Quit => { exit.write(AppExit::Success); }
-            MenuAction::Scale(s) => menu.ui_scale = s,
+            MenuAction::Scale(s) => { menu.ui_scale = s; save_prefs(&menu); }
             MenuAction::Fahrenheit(on) => set_fahrenheit(on),
             MenuAction::DevSpeed(on) => crate::sim_driver::set_dev_speed(on),
+            MenuAction::Fullscreen(on) => {
+                menu.fullscreen = on;
+                if let Ok(mut w) = windows.single_mut() { w.mode = if on { WindowMode::BorderlessFullscreen(MonitorSelection::Current) } else { WindowMode::Windowed }; }
+                save_prefs(&menu);
+            }
+            MenuAction::Vsync(on) => {
+                menu.vsync = on;
+                if let Ok(mut w) = windows.single_mut() { w.present_mode = if on { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync }; }
+                save_prefs(&menu);
+            }
+            MenuAction::EdgePan(on) => { menu.edge_pan = on; cam_cfg.edge_pan = on; save_prefs(&menu); }
+            MenuAction::PanSpeed(s) => { menu.pan_speed = s; cam_cfg.pan_speed = s; save_prefs(&menu); }
             MenuAction::Volume(ch, v) => commands.queue(move |w: &mut World| { if let Some(mut vols) = w.get_resource_mut::<crate::audio::AudioVolumes>() { vols.set(ch, v); } }),
             MenuAction::Water(kind) => {
                 menu.water = kind;
                 sim::water::set_default_engine(kind);
                 sim.0.water.set_engine(kind);
                 if let Some(t) = &sim_thread { t.set_water_engine(kind); }
+                save_prefs(&menu);
             }
             MenuAction::Ask(_) => menu.confirm = Some(a),
             MenuAction::Confirm(_) => {}
@@ -207,7 +244,7 @@ fn load_keys(keys: Res<ButtonInput<KeyCode>>, mut commands: Commands, mut menu: 
 #[allow(clippy::too_many_arguments)]
 fn finish_loading(
     pending: Option<Res<PendingValley>>, mut commands: Commands, mut menu: ResMut<Menu>, mut sim: ResMut<Sim>,
-    mut planned: ResMut<PlannedDam>, mut current: ResMut<CurrentMap>, mut flow: ResMut<Flow>,
+    mut start: ResMut<StartCamp>, mut current: ResMut<CurrentMap>, mut flow: ResMut<Flow>,
     mut clock: ResMut<SimClock>, mut orbit: ResMut<OrbitCamera>, mut sel: ResMut<Selection>,
 ) {
     let Some(pending) = pending else { return };
@@ -219,8 +256,8 @@ fn finish_loading(
     if pending.preview {
         if pending.map == menu.map && menu.screen == Some(Screen::Start) {
             match result {
-                Ok((state, dam)) => {
-                    crate::startflow::install_preview(state, dam, &mut sim, &mut planned, &mut flow, &mut clock, &mut orbit, &mut sel);
+                Ok((state, camp)) => {
+                    crate::startflow::install_preview(state, camp, &mut sim, &mut start, &mut flow, &mut clock, &mut orbit, &mut sel);
                     current.0 = pending.map.clone();
                     commands.queue(hud::reset_for_new_game);
                 }
@@ -229,7 +266,7 @@ fn finish_loading(
         }
     } else {
         menu.loading = false;
-        match result.and_then(|(state, dam)| crate::startflow::install_game(state, dam, &mut sim, &mut planned, &mut flow, &mut clock, &mut orbit, &mut sel)) {
+        match result.and_then(|(state, camp)| crate::startflow::install_game(state, camp, &mut sim, &mut start, &mut flow, &mut clock, &mut orbit, &mut sel)) {
             Ok(()) => { current.0 = pending.map.clone(); (menu.screen, clock.paused) = (None, true); commands.queue(hud::reset_for_new_game); }
             Err(error) => menu.load_error = Some(error),
         }
@@ -383,6 +420,20 @@ fn pause_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons, s: &si
     wide(p, "Quit", MenuAction::Ask(Ask::Quit), FAINT);
 }
 
+fn setting_row(p: &mut ChildSpawnerCommands, label: &str, gap: f32, body: impl FnOnce(&mut ChildSpawnerCommands)) {
+    p.spawn(Node { justify_content: JustifyContent::SpaceBetween, ..hud::row(6.0) }).with_children(|r| {
+        hud::text(r, label, 12.0, INK);
+        r.spawn(hud::row(gap)).with_children(body);
+    });
+}
+
+fn toggle_row(p: &mut ChildSpawnerCommands, label: &str, off: &str, on_label: &str, on: bool, mk: fn(bool) -> MenuAction) {
+    setting_row(p, label, 6.0, |b| {
+        button(b, off, mk(false), FAINT, !on);
+        button(b, on_label, mk(true), FAINT, on);
+    });
+}
+
 fn settings_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons, vols: Option<&crate::audio::AudioVolumes>) {
     p.spawn(Node { justify_content: JustifyContent::SpaceBetween, ..hud::row(8.0) }).with_children(|r| {
         hud::bold(r, "Settings", 20.0, INK);
@@ -393,38 +444,77 @@ fn settings_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons, vol
         for (ch, name) in [(crate::audio::Channel::Master, "Master"), (crate::audio::Channel::Effects, "Sound effects"), (crate::audio::Channel::Ambience, "Ambience")] {
             let now = vols.level(ch);
             let nearest = LEVELS.iter().copied().fold(LEVELS[0], |a, l| if (l - now).abs() < (a - now).abs() { l } else { a });
-            p.spawn(Node { justify_content: JustifyContent::SpaceBetween, ..hud::row(6.0) }).with_children(|r| {
-                hud::text(r, name, 12.0, INK);
-                r.spawn(hud::row(4.0)).with_children(|b| {
-                    for l in LEVELS {
-                        let label = if l == 0.0 { "Off".into() } else { format!("{:.0}", l * 100.0) };
-                        btn_box(b, MenuAction::Volume(ch, l), Node { width: Val::Px(44.0), padding: UiRect::vertical(Val::Px(5.0)), ..default() }, FAINT, l == nearest, |x| hud::bold(x, label, 12.0, INK));
-                    }
-                });
+            setting_row(p, name, 4.0, |b| {
+                for l in LEVELS {
+                    let label = if l == 0.0 { "Off".into() } else { format!("{:.0}", l * 100.0) };
+                    btn_box(b, MenuAction::Volume(ch, l), Node { width: Val::Px(44.0), padding: UiRect::vertical(Val::Px(5.0)), ..default() }, FAINT, l == nearest, |x| hud::bold(x, label, 12.0, INK));
+                }
             });
         }
     }
-    hud::bold(p, "UI size", 12.0, MUTED);
-    p.spawn(hud::row(6.0)).with_children(|r| for s in SCALES { button(r, &format!("{:.0}%", s * 100.0), MenuAction::Scale(s), FAINT, (menu.ui_scale - s).abs() < 0.01); });
-    hud::bold(p, "Temperature", 12.0, MUTED);
-    p.spawn(hud::row(6.0)).with_children(|r| { let f = fahrenheit(); button(r, "°C", MenuAction::Fahrenheit(false), FAINT, !f); button(r, "°F", MenuAction::Fahrenheit(true), FAINT, f); });
-    hud::bold(p, "Dev speed", 12.0, MUTED);
-    p.spawn(hud::row(6.0)).with_children(|r| { let on = crate::sim_driver::dev_speed(); button(r, "Off", MenuAction::DevSpeed(false), FAINT, !on); button(r, "On", MenuAction::DevSpeed(true), FAINT, on); });
-    hud::bold(p, "Water", 12.0, MUTED);
-    p.spawn(hud::row(6.0)).with_children(|r| for kind in sim::water::EngineKind::ALL { button(r, water_label(kind), MenuAction::Water(kind), FAINT, menu.water == kind); });
+    hud::bold(p, "Display", 12.0, MUTED);
+    toggle_row(p, "Window", "Windowed", "Borderless", menu.fullscreen, MenuAction::Fullscreen);
+    toggle_row(p, "VSync", "Off", "On", menu.vsync, MenuAction::Vsync);
+    setting_row(p, "UI size", 4.0, |b| for s in SCALES { button(b, &format!("{:.0}%", s * 100.0), MenuAction::Scale(s), FAINT, (menu.ui_scale - s).abs() < 0.01); });
+    hud::bold(p, "Camera & Units", 12.0, MUTED);
+    toggle_row(p, "Edge pan", "Off", "On", menu.edge_pan, MenuAction::EdgePan);
+    setting_row(p, "Pan speed", 6.0, |b| for (s, label) in [(PAN_SPEEDS[0], "Slow"), (PAN_SPEEDS[1], "Normal"), (PAN_SPEEDS[2], "Fast")] { button(b, label, MenuAction::PanSpeed(s), FAINT, (menu.pan_speed - s).abs() < 0.05); });
+    toggle_row(p, "Temperature", "°C", "°F", fahrenheit(), MenuAction::Fahrenheit);
     hud::bold(p, "Keys", 12.0, MUTED);
     for (k, v) in [
-        ("Select", "LMB"), ("Order selected beavers", "RMB"), ("Step back", "RMB / Esc"), ("Pan", "WASD / arrows"),
-        ("Rotate", "Q E / middle drag"), ("Zoom", "Wheel"), ("Dam, lodge, stick pile", "Z X C"), ("Gather, cut trees", "G T"),
-        ("Build the dam", "Enter"), ("Undo", "Ctrl+Z"), ("Water, forest, height", "F1 F2 F3"), ("Peek water", "Alt"),
-        ("Tree canopies", "F8"), ("Colony", "Tab"), ("Territory", "L"), ("Next free beaver", "I"),
+        ("Select / multi-select", "LMB / Shift+LMB"), ("Order selected beavers", "RMB (Shift queues)"), ("Step back", "RMB / Esc"), ("Pan", "WASD / arrows"),
+        ("Rotate", "Q E / middle drag"), ("Zoom", "Wheel"), ("Dam, canal, pond, lodge", "Z V G X"), ("Build the dam", "Enter"),
+        ("Undo site", "Ctrl+Z"), ("Quick save / load", "Ctrl+S / Ctrl+L"), ("Lenses (water…rafts)", "F1–F6"), ("Peek water", "Alt"),
+        ("Tree canopies", "F8"), ("Colony / Ledger / Journal", "Tab / L / J"), ("Next free beaver", "I"),
         ("Pause, speed", if crate::sim_driver::dev_speed() { "Space, 1 2 3 4" } else { "Space, 1 2 3" }),
         ("Volume: master, effects, ambience", "- =  ; '  , ."), ("Mute", "M"), ("Menu", "Esc"),
     ] {
         p.spawn(Node { justify_content: JustifyContent::SpaceBetween, ..hud::row(8.0) }).with_children(|r| { hud::text(r, k, 12.0, MUTED); hud::bold(r, v, 12.0, INK); });
     }
+    hud::bold(p, "Advanced", 12.0, MUTED);
+    toggle_row(p, "Dev speed", "Off", "On", crate::sim_driver::dev_speed(), MenuAction::DevSpeed);
+    p.spawn(hud::row(6.0)).with_children(|r| for kind in sim::water::EngineKind::ALL { button(r, water_label(kind), MenuAction::Water(kind), FAINT, menu.water == kind); });
     hud::bold(p, "About", 12.0, MUTED);
     hud::text(p, "Elevation: AWS Open Data Terrain Tiles (SRTM, USGS 3DEP, NRCan CDEM, EU-DEM)", 11.0, MUTED);
+}
+
+struct Prefs {
+    ui_scale: f32,
+    water: sim::water::EngineKind,
+    fullscreen: bool,
+    vsync: bool,
+    edge_pan: bool,
+    pan_speed: f32,
+}
+
+fn prefs_path() -> std::path::PathBuf { crate::savegame::save_dir().join("settings.txt") }
+
+fn load_prefs() -> Prefs {
+    let mut p = Prefs { ui_scale: 1.0, water: sim::water::DEFAULT_ENGINE, fullscreen: true, vsync: true, edge_pan: true, pan_speed: 1.0 };
+    let Ok(text) = std::fs::read_to_string(prefs_path()) else { return p };
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k.trim() {
+            "ui_scale" => if let Ok(x) = v.trim().parse::<f32>() && SCALES.iter().any(|&s| (s - x).abs() < 0.02) { p.ui_scale = x; }
+            "water" => if let Some(w) = sim::water::EngineKind::parse(v.trim()) { p.water = w; }
+            "fullscreen" => p.fullscreen = v.trim() != "off",
+            "vsync" => p.vsync = v.trim() != "off",
+            "edge_pan" => p.edge_pan = v.trim() != "off",
+            "pan_speed" => if let Ok(x) = v.trim().parse::<f32>() && (0.3..=2.5).contains(&x) { p.pan_speed = x; }
+            _ => {}
+        }
+    }
+    p
+}
+
+fn save_prefs(menu: &Menu) {
+    let flag = |b: bool| if b { "on" } else { "off" };
+    let text = format!(
+        "ui_scale={:.2}\nwater={}\nfullscreen={}\nvsync={}\nedge_pan={}\npan_speed={:.2}\n",
+        menu.ui_scale, menu.water.name(), flag(menu.fullscreen), flag(menu.vsync), flag(menu.edge_pan), menu.pan_speed
+    );
+    let _ = std::fs::create_dir_all(crate::savegame::save_dir());
+    let _ = std::fs::write(prefs_path(), text);
 }
 
 static FAHRENHEIT: AtomicU8 = AtomicU8::new(2);

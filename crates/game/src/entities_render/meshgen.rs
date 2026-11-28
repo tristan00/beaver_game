@@ -276,7 +276,12 @@ impl Mb {
     }
 
     pub fn renormal(&mut self, from: usize) {
-        let mut acc = vec![Vec3::ZERO; self.pos.len() - from.min(self.pos.len())];
+        let len = self.pos.len();
+        if from >= len {
+            return;
+        }
+        let mut buckets: std::collections::HashMap<[i32; 3], Vec3> = std::collections::HashMap::new();
+        let key = |p: [f32; 3]| [(p[0] * 1e4).round() as i32, (p[1] * 1e4).round() as i32, (p[2] * 1e4).round() as i32];
         for t in self.idx.chunks_exact(3) {
             let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
             if a < from || b < from || c < from {
@@ -285,14 +290,16 @@ impl Mb {
             let (pa, pb, pc) = (Vec3::from(self.pos[a]), Vec3::from(self.pos[b]), Vec3::from(self.pos[c]));
             let n = (pb - pa).cross(pc - pa);
             for i in [a, b, c] {
-                acc[i - from] += n;
+                *buckets.entry(key(self.pos[i])).or_insert(Vec3::ZERO) += n;
             }
         }
-        for (i, n) in acc.into_iter().enumerate() {
-            if n.length_squared() > 1e-12 {
-                let old = Vec3::from(self.nor[from + i]);
-                let n = n.normalize();
-                self.nor[from + i] = if n.dot(old) < 0.0 { (-n).to_array() } else { n.to_array() };
+        for i in from..len {
+            if let Some(&n) = buckets.get(&key(self.pos[i])) {
+                if n.length_squared() > 1e-12 {
+                    let old = Vec3::from(self.nor[i]);
+                    let n = n.normalize();
+                    self.nor[i] = if n.dot(old) < 0.0 { (-n).to_array() } else { n.to_array() };
+                }
             }
         }
     }
@@ -320,14 +327,6 @@ impl Mb {
                 c[k] += (to[k] - c[k]) * t;
             }
         }
-    }
-
-    pub fn append(&mut self, other: Mb, off: Vec3) {
-        let base = self.pos.len() as u32;
-        self.pos.extend(other.pos.iter().map(|p| (Vec3::from(*p) + off).to_array()));
-        self.nor.extend(other.nor);
-        self.col.extend(other.col);
-        self.idx.extend(other.idx.iter().map(|i| i + base));
     }
 
     pub fn build(self) -> Mesh {

@@ -267,8 +267,7 @@ pub fn on_watch(sim: &SimState, b: &Building) -> bool {
 }
 
 fn warned(sim: &SimState, a: &Agent) -> bool {
-    !a.inside && sim.predators.alarms.iter().filter_map(|&id| sim.buildings.building(id))
-        .any(|b| dist(lookout_centre(b), centre(a.cell)) <= lookout_sight(sim, b))
+    !a.inside && !sim.predators.alarms.is_empty() && seen(sim).any(|w| dist(w.pos, centre(a.cell)) <= WOLF_SIGHT)
 }
 
 pub fn seen(sim: &SimState) -> impl Iterator<Item = &Wolf> { sim.predators.wolves.iter().filter(|w| w.seen) }
@@ -276,14 +275,41 @@ pub fn nearest_seen(sim: &SimState) -> Option<&Wolf> {
     let home = crate::agents::colony_home(sim).map(centre);
     seen(sim).min_by(|a, b| home.map_or(0.0, |h| dist(a.pos, h)).total_cmp(&home.map_or(0.0, |h| dist(b.pos, h))))
 }
-pub fn in_view(sim: &SimState, c: Cell) -> bool {
-    seen(sim).any(|w| dist(w.pos, centre(c)) <= crate::fog::BEAVER_SIGHT)
-        || sim.predators.alarms.iter().filter_map(|&id| sim.buildings.building(id))
-            .any(|b| dist(lookout_centre(b), centre(c)) <= lookout_sight(sim, b))
+fn near_seen_wolf(sim: &SimState, c: Cell) -> bool {
+    seen(sim).any(|w| dist(w.pos, centre(c)) <= WOLF_SIGHT)
 }
+
+pub fn in_view(sim: &SimState, c: Cell) -> bool {
+    if !near_seen_wolf(sim, c) || is_refuge(sim, c) {
+        return false;
+    }
+    if walkable(sim, c) {
+        return true;
+    }
+    let (x, y) = c;
+    ![(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))]
+        .into_iter()
+        .any(|n| is_refuge(sim, n))
+}
+
 pub fn building_in_view(sim: &SimState, id: BuildingId) -> bool {
-    if id == crate::agents::SUPPLIES { return sim.work.supplies.is_some_and(|c| in_view(sim, c)); }
-    sim.buildings.building(id).is_some_and(|b| b.cells().any(|c| in_view(sim, c)))
+    if !sim.predators.wolves.iter().any(|w| w.seen) {
+        return false;
+    }
+    if id == crate::agents::SUPPLIES {
+        return sim.work.supplies.is_some_and(|c| in_view(sim, c));
+    }
+    let Some(b) = sim.buildings.building(id) else { return false };
+    if b.kind.is_dam() || b.kind.is_canal() || b.kind.is_basin() {
+        return false;
+    }
+    let cells: Vec<Cell> = b.cells().collect();
+    let near_water = cells.iter().any(|&(x, y)| {
+        [(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))]
+            .into_iter()
+            .any(|n| !cells.contains(&n) && is_refuge(sim, n))
+    });
+    !near_water && cells.iter().any(|&c| near_seen_wolf(sim, c))
 }
 pub fn in_sight(sim: &SimState) -> Option<(f32, f32)> { nearest_seen(sim).map(|w| w.pos) }
 pub fn last_seen(sim: &SimState) -> Option<(f32, f32)> {
@@ -441,7 +467,7 @@ fn roam_goal(sim: &mut SimState, wolf: &Wolf) -> Vec<Cell> {
 }
 
 fn is_refuge(sim: &SimState, c: Cell) -> bool {
-    !walkable(sim, c) && matches!(sim.nav.surface_at(c), Some(Surface::Water | Surface::Canal | Surface::LodgeEntrance | Surface::Lock | Surface::Land))
+    !walkable(sim, c) && matches!(sim.nav.surface_at(c), Some(Surface::Water | Surface::Canal | Surface::LodgeEntrance | Surface::LodgeInside | Surface::Dam | Surface::Lock | Surface::Land))
 }
 
 fn nearest_water(sim: &SimState, from: Cell) -> Option<Cell> {
@@ -469,6 +495,9 @@ fn sees(sim: &SimState, a: &Agent, wolf: &Wolf) -> bool {
 }
 
 pub fn flee(sim: &mut SimState, ag: &mut Agent, dt: f32) -> bool {
+    if sim.predators.wolves.is_empty() && sim.agents.fleeing.is_empty() {
+        return false;
+    }
     if sim.predators.wolves.iter().any(|w| matches!(w.state, WolfState::Attack { prey: Prey::Beaver(target), .. } if target == ag.id)) {
         ag.path = None;
         ag.trail.clear();
@@ -477,22 +506,26 @@ pub fn flee(sim: &mut SimState, ag: &mut Agent, dt: f32) -> bool {
     if let Task::Watch { lookout } = ag.task
         && sim.buildings.building(lookout).is_some_and(|b| b.cells().any(|c| c.0.abs_diff(ag.cell.0).max(c.1.abs_diff(ag.cell.1)) <= SENTRY_POST_REACH as usize))
     {
+        sim.agents.fleeing.remove(&ag.id);
         return false;
     }
-    let in_sight = sim.predators.wolves.iter().any(|w| sees(sim, ag, w)) || warned(sim, ag);
-    if !in_sight {
+    if ag.inside || is_refuge(sim, ag.cell) || !(sim.predators.wolves.iter().any(|w| sees(sim, ag, w)) || warned(sim, ag)) {
         if sim.agents.fleeing.remove(&ag.id) { (ag.path, ag.task) = (None, Task::Idle); }
         return false;
     }
-    if sim.agents.fleeing.insert(ag.id) { (ag.path, ag.task) = (None, Task::Idle); }
-    if !matches!(ag.task, Task::Idle | Task::Rest) { return false; }
+    if sim.agents.fleeing.insert(ag.id) || !matches!(ag.task, Task::Idle | Task::Rest) {
+        (ag.path, ag.task) = (None, Task::Idle);
+    }
     ag.trail.clear();
-    if is_refuge(sim, ag.cell) { (ag.path, ag.task) = (None, Task::Idle); return false; }
     if !ag.path.as_ref().and_then(|p| p.steps.last()).is_some_and(|s| is_refuge(sim, s.0)) { ag.path = None; }
     let (load, boost) = (ag.load.take(), dt * crate::agents::MOVE_COST_PER_DAY * (FLEE_PACE - 1.0));
     ag.step_frac += boost;
     let went = crate::agents::walk(sim, ag, dt, |sim, ag| sim.nav.find_path(ag.id, ag.cell, Goal::Cell(nearest_water(sim, ag.cell)?)));
     if went.is_none() { ag.step_frac -= boost; }
     ag.load = load;
+    if is_refuge(sim, ag.cell) {
+        sim.agents.fleeing.remove(&ag.id);
+        (ag.path, ag.task) = (None, Task::Idle);
+    }
     went.is_some()
 }

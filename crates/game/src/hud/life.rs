@@ -3,7 +3,7 @@ use super::panels::{stage_icon, Ctx};
 use super::ui::*;
 use super::words::*;
 use super::world::mood_icon;
-use super::{HudAction, NoticeAt, Overlay, Page};
+use super::{Detail, HudAction, LedgerView, NoticeAt, Overlay};
 use crate::icons::Icon;
 use bevy::prelude::*;
 use sim::colony::{Beaver, BeaverId, DeathCause, Job, Stage};
@@ -13,17 +13,13 @@ const PORTRAIT_ASPECT: f32 = crate::entities_render::portrait::WIDTH as f32 / cr
 const COL_MAX: f32 = 430.0;
 const HARMS: [&str; 5] = ["Hunger", "Cold", "Injury", "Exhaustion", "Old age"];
 
-pub(super) fn page_name(s: &sim::SimState, p: Page) -> String {
-    match p {
-        Page::Beaver(id) => name_of(s, id),
-        Page::Works(b) => super::costs::structure_name(s, b),
-        Page::Lodge(l) => s.colony.lodge_family(l).and_then(|f| s.colony.family(f)).map_or_else(|| sim::buildings::BuildingKind::home().name().to_string(), |f| format!("{} family", f.name)),
+pub(super) fn detail_name(s: &sim::SimState, d: Detail) -> String {
+    match d {
+        Detail::Beaver(id) => name_of(s, id),
+        Detail::Candidate(id) => s.society.get(id).map_or_else(|| "Newcomer".into(), |r| sim::deeds::beaver_full_name(&r.candidate)),
+        Detail::Works(b) => super::costs::structure_name(s, b),
+        Detail::Lodge(l) => s.colony.lodge_family(l).and_then(|f| s.colony.family(f)).map_or_else(|| sim::buildings::BuildingKind::home().name().to_string(), |f| format!("{} family", f.name)),
     }
-}
-
-pub(super) fn page_controls(c: &Ctx, r: &mut Ui, close: HudAction) {
-    if let Some(&p) = c.hud.back.last() { r.back_button(&page_name(c.s, p)); }
-    r.close_button(close, c.hud.back.is_empty());
 }
 
 fn cause(c: DeathCause) -> &'static str {
@@ -105,7 +101,7 @@ pub(super) fn food_tip(b: &Beaver, r: &sim::colony::Rates) -> Tip {
 
 pub(super) fn rest_tip(b: &Beaver, r: &sim::colony::Rates) -> Tip {
     use sim::colony::{EXHAUSTED_REST, EXHAUST_BELOW, MOOD_REST_WEIGHT, RESUME_WORK_REST};
-    let state = if r.resting { "Resting off exhaustion" } else if b.current_job.is_some() { "Working" } else { "Idle" };
+    let state = if r.resting { "Resting" } else if b.current_job.is_some() { "Working" } else { "Idle" };
     let mut tip = Tip::name("Rest").with_value(pts(b.needs.rest)).line("Change", per_day(r.rest)).line("State", state)
         .line("Sleep quality", format!("×{:.2} ({})", r.sleep, if b.lodge.is_some() { "lodge" } else { "no lodge" }))
         .line("Rests below", format!("{} (to {})", pts(EXHAUSTED_REST), pts(RESUME_WORK_REST)));
@@ -205,7 +201,7 @@ fn family(c: &Ctx, u: &mut Ui, id: BeaverId, b: Option<&Beaver>, life: Option<&L
         r.bold("Family", 14.0, INK);
         r.spacer();
         match b.and_then(|b| b.lodge) {
-            Some(l) => r.small_button(Some(hi), Some("Family tree"), Some(HudAction::Overlay(Some(Overlay::Page(Page::Lodge(l))))), Tip::name("Family page").line("Who lives in its lodge, and the family tree", ""), Small::Idle),
+            Some(l) => r.small_button(Some(hi), Some("Family tree"), Some(HudAction::Overlay(Some(Overlay::Ledger(LedgerView::lodge(l))))), Tip::name("Family page").line("Who lives in its lodge, and the family tree", ""), Small::Idle),
             None => r.small_button(Some(hi), Some("Family tree"), None, Tip::name("Family page").line("No home: a family page belongs to a lodge", ""), Small::Idle),
         };
     });
@@ -256,7 +252,7 @@ fn family(c: &Ctx, u: &mut Ui, id: BeaverId, b: Option<&Beaver>, life: Option<&L
         u.row(6.0, |r| {
             r.text(word, 11.0, MUTED).style(|n| n.width = Val::Px(92.0));
             r.row(5.0, |x| { x.token(Icon::Beaver, 13.0, None); x.bold(nm.clone(), 12.0, if s.colony.beaver(o).is_some() { INK } else { MUTED }); })
-                .style(|n| n.width = Val::Px(104.0)).action(HudAction::Overlay(Some(Overlay::Page(Page::Beaver(o))))).tip(Tip::name(nm).line("Open their page", ""));
+                .style(|n| n.width = Val::Px(104.0)).action(HudAction::Overlay(Some(Overlay::Ledger(LedgerView::beaver(o))))).tip(Tip::name(nm).line("Open their page", ""));
             r.text(litter, 11.0, INK).style(|n| n.width = Val::Px(84.0)).tip(ltip);
             r.text(note, 11.0, MUTED);
         });
@@ -287,7 +283,7 @@ fn skills(c: &Ctx, u: &mut Ui, b: &Beaver) {
     u.rule();
     for j in Job::all() {
         let v = b.skills[j];
-        let mut tip = Tip::name(j.row().skill.as_str()).with_value(format!("{:.0}", v * 100.0)).line("Gives", j.row().skill_effect.as_str()).line("Now", sim::growth::effect_now(b, j));
+        let mut tip = Tip::name(j.row().skill.as_str()).with_value(format!("{:.0}", v * 100.0)).line("Now", sim::growth::effect_now(b, j));
         if let Some(d) = rec.map(|r| r.days[j] as f64).filter(|d| *d >= 1.0) { tip = tip.line("Time at it", span(d)); }
         u.row(8.0, |r| {
             r.icon(job_icon(j), 15.0, INK);
@@ -428,37 +424,168 @@ fn chronology(c: &Ctx, u: &mut Ui, life: Option<&Life>) {
     }
 }
 
-pub fn screen(c: &Ctx, id: BeaverId) -> Vec<VNode> {
-    let (s, b, life) = (c.s, c.s.colony.beaver(id), c.s.lives.of.get(&id));
-    Ui::full_page_shell(
-        |r| {
-            r.col(4.0, |x| {
-                x.bold(full_name(s, id, &name_of(s, id)), 20.0, INK);
-                match b {
-                    Some(b) => {
-                        let sex = if b.sex == sim::colony::Sex::Male { "Male" } else { "Female" };
-                        x.row(8.0, |y| { y.icon(stage_icon(b.stage), 15.0, INK); y.text(format!("{sex} · {} · {} old", stage_word(b.stage), span(b.age_days as f64)), 13.0, MUTED); });
-                    }
-                    None => { x.text(about(s, id), 13.0, MUTED); }
+fn traits_section(c: &Ctx, u: &mut Ui, b: &Beaver, in_colony: bool) {
+    let s = c.s;
+    u.heading(Icon::Beaver, "Traits & Genetics");
+    if in_colony {
+        let pid = sim::ponds::pond_of_beaver(s, b.id);
+        if pid.dam().is_some() {
+            let pname = sim::ponds::pond_name(s, pid);
+            let is_leader = s.ponds.leaders.get(&pid) == Some(&b.id);
+            u.row(8.0, |r| {
+                r.icon(Icon::Drop, 14.0, WATER);
+                r.text(pname, 12.0, INK).action(HudAction::ManagePond(pid)).tip(Tip::name("Open pond"));
+                if is_leader {
+                    r.bold("Pond leader", 12.0, ACCENT);
+                } else if b.stage == Stage::Adult {
+                    r.spacer();
+                    r.small_button(Some(Icon::Adult), Some("Make leader"), Some(HudAction::Cmd(sim::Command::SetPondLeader { pond: pid, beaver: Some(b.id) })), Tip::name("Appoint as pond leader"), Small::Idle);
                 }
             });
-            r.spacer();
-            if b.is_some() { r.small_button(Some(Icon::Focus), None, Some(HudAction::GoTo(NoticeAt::Beaver(id))), Tip::name("Show on the map"), Small::Idle); }
-            page_controls(c, r, HudAction::Overlay(None));
-        },
-        |u| {
-            u.row(28.0, |cols| {
-                let col = |cols: &mut Ui, f: &dyn Fn(&mut Ui)| {
-                    cols.node(Node { flex_grow: 1.0, flex_basis: Val::Px(0.0), min_width: Val::Px(0.0), max_width: Val::Px(COL_MAX), height: Val::Percent(100.0), min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(7.0), ..default() }, |u| f(u)).scroll_y();
-                };
-                col(cols, &|u| {
-                    if let Some(p) = c.portrait { u.image(p.0.clone(), Node { width: Val::Percent(100.0), aspect_ratio: Some(PORTRAIT_ASPECT), flex_shrink: 0.0, ..default() }).skin(Skin::Portrait); }
-                    match b { Some(b) => condition(c, u, b), None => { u.text("No longer in the colony", 13.0, MUTED); } }
-                    records(c, u, id);
-                });
-                col(cols, &|u| { if let Some(b) = b { work(c, u, b); u.rule(); } family(c, u, id, b, life); });
-                col(cols, &|u| { if let Some(b) = b { skills(c, u, b); u.rule(); bonuses(u, b); u.rule(); } chronology(c, u, life); });
-            }).style(|n| { n.align_items = AlignItems::Stretch; n.width = Val::Percent(100.0); n.flex_grow = 1.0; n.min_height = Val::Px(0.0); });
-        },
-    )
+        }
+    }
+    if b.genetic_traits.is_empty() && !b.outbred {
+        u.text("No genetic traits", 11.0, MUTED);
+    } else {
+        for &t in &b.genetic_traits {
+            let mut tip = Tip::name(t.name()).line("Personal", t.summary());
+            if t.leader_summary() != "None" { tip = tip.line("As pond leader", t.leader_summary()); }
+            u.row(8.0, |r| {
+                r.bold(t.name(), 12.0, INK);
+                r.spacer();
+                r.text(t.summary(), 11.0, MUTED);
+            }).tip(tip);
+        }
+        if b.outbred {
+            u.row(8.0, |r| {
+                r.bold("Outbred", 12.0, GOOD);
+                r.spacer();
+                r.text("+8% healing", 11.0, MUTED);
+            }).tip(Tip::name("Outbred").line("Lineage", "Unrelated parents").line("Personal", "+8% healing"));
+        }
+    }
+    if b.epithets.is_empty() {
+        u.text("No epithets earned yet", 11.0, MUTED);
+    } else {
+        let top_tier = b.epithets.iter().map(|e| e.tier()).max().unwrap_or(0);
+        for e in &b.epithets {
+            let sp = e.spec();
+            let col = if e.tier() >= 4 { ACCENT } else if e.tier() == top_tier { GOOD } else { INK };
+            u.row(8.0, |r| {
+                r.bold(format!("T{}", e.tier()), 11.0, col);
+                r.bold(e.word.clone(), 12.0, col);
+                r.spacer();
+                r.text(sp.summary, 11.0, MUTED);
+            }).tip(Tip::name(format!("{} (Tier {})", e.word, e.tier())).line("Earned by", sp.earned_by).line("Personal", sp.summary).line("As pond leader", sp.leader_summary));
+        }
+    }
+}
+
+pub fn body(c: &Ctx, u: &mut Ui, id: BeaverId) {
+    let (s, b, life) = (c.s, c.s.colony.beaver(id), c.s.lives.of.get(&id));
+    u.row(12.0, |r| {
+        r.col(3.0, |x| {
+            x.bold(full_name(s, id, &name_of(s, id)), 20.0, INK);
+            match b {
+                Some(b) => {
+                    let sex = if b.sex == sim::colony::Sex::Male { "Male" } else { "Female" };
+                    let pid = sim::ponds::pond_of_beaver(s, id);
+                    let meta = if pid.dam().is_some() {
+                        format!("{sex} · {} · {} old · {}", stage_word(b.stage), span(b.age_days as f64), sim::ponds::pond_name(s, pid))
+                    } else {
+                        format!("{sex} · {} · {} old", stage_word(b.stage), span(b.age_days as f64))
+                    };
+                    x.row(8.0, |y| { y.icon(stage_icon(b.stage), 15.0, INK); y.text(meta, 13.0, MUTED); });
+                }
+                None => { x.text(about(s, id), 13.0, MUTED); }
+            }
+        });
+        r.spacer();
+        if let Some(bv) = b {
+            if bv.stage == Stage::Adult && bv.mate.is_none() {
+                r.small_button(Some(Icon::MoodGood), Some("Pair"), Some(HudAction::PickPair(Some(id))), Tip::name("Pair with another adult"), Small::Idle);
+            }
+            if bv.stage == Stage::Adult {
+                let armed = c.hud.exile_armed.is_some_and(|(bid, t)| bid == id && c.now - t <= super::REMOVE_ARM_SECS);
+                r.small_button(Some(Icon::Remove), Some(if armed { "Exile?" } else { "Exile" }), Some(HudAction::ExileBeaver(id)), Tip::name(if armed { "Click again to exile from colony" } else { "Exile this beaver from the colony" }), if armed { Small::Armed } else { Small::Danger });
+            }
+            r.small_button(Some(Icon::Focus), Some("Locate"), Some(HudAction::GoTo(NoticeAt::Beaver(id))), Tip::name("Show on the map"), Small::Idle);
+        }
+    });
+    u.rule();
+    u.row(28.0, |cols| {
+        let col = |cols: &mut Ui, f: &dyn Fn(&mut Ui)| {
+            cols.node(Node { flex_grow: 1.0, flex_basis: Val::Px(0.0), min_width: Val::Px(0.0), max_width: Val::Px(COL_MAX), height: Val::Percent(100.0), min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(7.0), ..default() }, |u| f(u)).scroll_y();
+        };
+        col(cols, &|u| {
+            if let Some(p) = c.portrait { u.image(p.0.clone(), Node { width: Val::Percent(100.0), aspect_ratio: Some(PORTRAIT_ASPECT), flex_shrink: 0.0, ..default() }).skin(Skin::Portrait); }
+            match b { Some(b) => condition(c, u, b), None => { u.text("No longer in the colony", 13.0, MUTED); } }
+            records(c, u, id);
+        });
+        col(cols, &|u| {
+            if let Some(b) = b {
+                traits_section(c, u, b, true);
+                u.rule();
+                work(c, u, b);
+                u.rule();
+            }
+            family(c, u, id, b, life);
+        });
+        col(cols, &|u| { if let Some(b) = b { skills(c, u, b); u.rule(); bonuses(u, b); u.rule(); } chronology(c, u, life); });
+    }).style(|n| { n.align_items = AlignItems::Stretch; n.width = Val::Percent(100.0); n.flex_grow = 1.0; n.min_height = Val::Px(0.0); });
+}
+
+pub fn candidate_body(c: &Ctx, u: &mut Ui, req_id: sim::society::RequestId) {
+    let s = c.s;
+    let Some(req) = s.society.get(req_id) else {
+        u.bold("Newcomer moved on", 18.0, MUTED);
+        u.text("This request has already been answered or expired.", 13.0, MUTED);
+        return;
+    };
+    let b = &req.candidate;
+    let sex = if b.sex == sim::colony::Sex::Male { "Male" } else { "Female" };
+    let left = sim::society::Society::days_to_answer(req, s.time_days);
+    let ponds_with_room: Vec<(sim::ponds::PondId, String)> = sim::ponds::list(s).into_iter()
+        .filter(|p| p.lodges.iter().any(|&l| !s.colony.beavers.iter().any(|x| x.lodge == Some(l))))
+        .map(|p| (p.id, p.name)).collect();
+    u.row(12.0, |r| {
+        r.col(3.0, |x| {
+            x.bold(format!("{} · Asks to join", sim::deeds::beaver_full_name(b)), 20.0, INK);
+            x.row(8.0, |y| {
+                y.icon(stage_icon(b.stage), 15.0, INK);
+                y.text(format!("{sex} · {} · {} old · {:.0}d to answer", stage_word(b.stage), span(b.age_days as f64), left), 13.0, MUTED);
+            });
+        });
+        r.spacer();
+        if ponds_with_room.len() > 1 {
+            for (pid, pname) in ponds_with_room.iter().take(3) {
+                let lbl = format!("Welcome → {pname}");
+                r.small_button(Some(Icon::Check), Some(&lbl), Some(HudAction::Cmd(sim::Command::AnswerJoin { id: req_id, answer: sim::society::Answer::Accept, pond: Some(*pid) })), Tip::name("Welcome into this pond"), Small::On);
+            }
+        } else {
+            r.small_button(Some(Icon::Check), Some("Welcome"), Some(HudAction::Cmd(sim::Command::AnswerJoin { id: req_id, answer: sim::society::Answer::Accept, pond: None })), Tip::name("Welcome into the colony"), Small::On);
+        }
+        r.small_button(Some(Icon::Cross), Some("Turn away"), Some(HudAction::Cmd(sim::Command::AnswerJoin { id: req_id, answer: sim::society::Answer::TurnAway, pond: None })), Tip::name("Turn this beaver away"), Small::Idle);
+    });
+    u.rule();
+    u.row(28.0, |cols| {
+        let col = |cols: &mut Ui, f: &dyn Fn(&mut Ui)| {
+            cols.node(Node { flex_grow: 1.0, flex_basis: Val::Px(0.0), min_width: Val::Px(0.0), max_width: Val::Px(COL_MAX), height: Val::Percent(100.0), min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(7.0), ..default() }, |u| f(u)).scroll_y();
+        };
+        col(cols, &|u| {
+            if let Some(p) = c.portrait { u.image(p.0.clone(), Node { width: Val::Percent(100.0), aspect_ratio: Some(PORTRAIT_ASPECT), flex_shrink: 0.0, ..default() }).skin(Skin::Portrait); }
+            u.heading(Icon::Health, "Arrival");
+            fact(u, Icon::Health, level_color(b.health), "Health", pts(b.health));
+            fact(u, Icon::MoodGood, level_color(b.mood), "Mood", pts(b.mood));
+            fact(u, Icon::Hourglass, MUTED, "Experience", format!("{:.0}", b.experience * 100.0));
+        });
+        col(cols, &|u| {
+            traits_section(c, u, b, false);
+            u.rule();
+            bonuses(u, b);
+        });
+        col(cols, &|u| {
+            skills(c, u, b);
+        });
+    }).style(|n| { n.align_items = AlignItems::Stretch; n.width = Val::Percent(100.0); n.flex_grow = 1.0; n.min_height = Val::Px(0.0); });
 }

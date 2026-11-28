@@ -7,7 +7,6 @@ use crate::jobs::Job;
 use crate::maintenance::Refit;
 use crate::resources::{ResourceId, ResourceKind};
 use crate::society::{Answer, RequestId};
-use crate::starts::DamSite;
 use crate::water::Cell;
 use crate::work::Area;
 use crate::{Command, SimState, STEP_DAYS};
@@ -43,6 +42,8 @@ pub fn to_line(c: &Command) -> String {
         Command::DigCanal { cells: v, depth } => format!("dig-canal {depth} {}", cells_str(v)),
         Command::PlaceCanal { cells: v } => format!("canal {}", cells_str(v)),
         Command::GrowCanal { canal, growth, cells: v } => format!("grow-canal {} {growth:?} {}", canal.0, cells_str(v)),
+        Command::PlaceBasin { area } => format!("basin {} {} {} {}", area.min.0, area.min.1, area.max.0, area.max.1),
+        Command::DeepenBasin { basin } => format!("deepen-basin {}", basin.0),
         Command::AddDamGate { dam, cell } => format!("dam-gate {} {},{}", dam.0, cell.0, cell.1),
         Command::SetGate { building, cell, setting } => match setting {
             crate::gates::GateSetting::Level(e) => format!("gate {} {},{} level {e}", building.0, cell.0, cell.1),
@@ -67,12 +68,21 @@ pub fn to_line(c: &Command) -> String {
         Command::PlaceSite { kind, pos } => format!("place {kind:?} {} {}", pos.0, pos.1),
         Command::StaffBuilding { building, delta } => format!("staff {} {delta}", building.0),
         Command::SetPaused { building, paused } => format!("pause {} {}", building.0, flag(*paused)),
-        Command::AdjustRole { role, delta } => format!("role {role:?} {delta}"),
-        Command::SetShoreLimit { role, cells } => format!("shore {role:?} {}", cells.map_or("none".into(), |n| n.to_string())),
+        Command::AdjustRole { pond, role, delta } => format!("role {} {role:?} {delta}", pond.0),
+        Command::SetShoreLimit { pond, role, cells } => format!("shore {} {role:?} {}", pond.0, cells.map_or("none".into(), |n| n.to_string())),
         Command::SetBalance { building, on } => format!("balance {} {}", building.0, flag(*on)),
         Command::FillStore { store, on } => format!("fill-store {} {}", store.0, flag(*on)),
-        Command::AnswerJoin { id, answer } => format!("answer {} {}", id.0, if *answer == Answer::Accept { "accept" } else { "decline" }),
+        Command::SetPlantArea { building, sort, area } => match area {
+            Some(a) => format!("plant-area {} {sort:?} {} {} {} {}", building.0, a.min.0, a.min.1, a.max.0, a.max.1),
+            None => format!("plant-area {} {sort:?} none", building.0),
+        },
+        Command::SetPlantPriority { building, priority } => format!("plant-priority {} {priority:?}", building.0),
+        Command::AnswerJoin { id, answer, pond } => format!("answer {} {}{}", id.0, if *answer == Answer::Accept { "accept" } else { "decline" }, pond.map_or(String::new(), |p| format!(" {}", p.0))),
         Command::CancelSite { building } => format!("cancel {}", building.0),
+        Command::SetPondLeader { pond, beaver } => format!("leader {} {}", pond.0, beaver.map_or("none".into(), |b| b.0.to_string())),
+        Command::PairBeavers { a, b, lodge } => format!("pair {} {} {}", a.0, b.0, lodge.0),
+        Command::MigrateFamily { family, lodge } => format!("migrate {} {}", family.0, lodge.0),
+        Command::ExileBeaver { beaver } => format!("exile {}", beaver.0),
     }
 }
 
@@ -123,6 +133,8 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
                 .find(|g| t.get(2).is_some_and(|x| format!("{g:?}").eq_ignore_ascii_case(x))).ok_or("grow-canal takes deepen, widen or extend")?,
             cells: parse_cells(&t[3..])?,
         },
+        "basin" => Command::PlaceBasin { area: parse_area(&t, 1)? },
+        "deepen-basin" => Command::DeepenBasin { basin: b(1)? },
         "dam-gate" => Command::AddDamGate { dam: b(1)?, cell: cell_at(2)? },
         "ungate" => Command::RemoveGate { building: b(1)?, cell: cell_at(2)? },
         "lock" => Command::UpgradeLock { building: b(1)?, cell: cell_at(2)? },
@@ -152,18 +164,46 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "place" => Command::PlaceSite { kind: parse_kind(t.get(1).ok_or("missing kind")?)?, pos: (num(t.get(2), "x")?, num(t.get(3), "y")?) },
         "staff" => Command::StaffBuilding { building: b(1)?, delta: num(t.get(2), "delta")? },
         "pause" => Command::SetPaused { building: b(1)?, paused: on(2)? },
-        "shore" => Command::SetShoreLimit {
-            role: parse_role(t.get(1).ok_or("missing role")?)?,
-            cells: if t.get(2) == Some(&"none") { None } else { Some(num(t.get(2), "cells")?) },
-        },
-        "role" => Command::AdjustRole { role: parse_role(t.get(1).ok_or("missing role")?)?, delta: num(t.get(2), "delta")? },
+        "shore" => {
+            let (pond, i) = t.get(1).and_then(|s| s.parse::<u64>().ok()).map_or((crate::ponds::PondId::HOME, 1), |p| (crate::ponds::PondId(p), 2));
+            Command::SetShoreLimit {
+                pond,
+                role: parse_role(t.get(i).ok_or("missing role")?)?,
+                cells: if t.get(i + 1) == Some(&"none") { None } else { Some(num(t.get(i + 1), "cells")?) },
+            }
+        }
+        "role" => {
+            let (pond, i) = t.get(1).and_then(|s| s.parse::<u64>().ok()).map_or((crate::ponds::PondId::HOME, 1), |p| (crate::ponds::PondId(p), 2));
+            Command::AdjustRole { pond, role: parse_role(t.get(i).ok_or("missing role")?)?, delta: num(t.get(i + 1), "delta")? }
+        }
         "balance" => Command::SetBalance { building: b(1)?, on: on(2)? },
         "fill-store" => Command::FillStore { store: b(1)?, on: on(2)? },
+        "plant-area" => {
+            let sort = crate::inventory::SeedlingSort::ALL.into_iter()
+                .find(|s| t.get(2).is_some_and(|x| format!("{s:?}").eq_ignore_ascii_case(x)))
+                .ok_or("plant-area takes tree, land or water")?;
+            let area = if t.get(3) == Some(&"none") { None } else { Some(parse_area(&t, 3)?) };
+            Command::SetPlantArea { building: b(1)?, sort, area }
+        }
+        "plant-priority" => {
+            let priority = crate::inventory::SeedlingSort::ALL.into_iter()
+                .find(|s| t.get(2).is_some_and(|x| format!("{s:?}").eq_ignore_ascii_case(x)))
+                .ok_or("plant-priority takes tree, land or water")?;
+            Command::SetPlantPriority { building: b(1)?, priority }
+        }
         "answer" => Command::AnswerJoin {
             id: RequestId(num(t.get(1), "request id")?),
             answer: match t.get(2).copied() { Some("accept") => Answer::Accept, Some("decline") => Answer::TurnAway, o => return Err(format!("want accept/decline, got {o:?}")) },
+            pond: t.get(3).map(|_| num(t.get(3), "pond id").map(crate::ponds::PondId)).transpose()?,
         },
         "cancel" => Command::CancelSite { building: b(1)? },
+        "leader" => Command::SetPondLeader {
+            pond: crate::ponds::PondId(num(t.get(1), "pond id")?),
+            beaver: if t.get(2) == Some(&"none") { None } else { Some(BeaverId(num(t.get(2), "beaver id")?)) },
+        },
+        "pair" => Command::PairBeavers { a: BeaverId(num(t.get(1), "beaver a")?), b: BeaverId(num(t.get(2), "beaver b")?), lodge: b(3)? },
+        "migrate" => Command::MigrateFamily { family: crate::colony::FamilyId(num(t.get(1), "family id")?), lodge: b(2)? },
+        "exile" => Command::ExileBeaver { beaver: BeaverId(num(t.get(1), "beaver id")?) },
         other => return Err(format!("unknown command '{other}'")),
     })
 }
@@ -178,7 +218,7 @@ pub fn parse_log(text: &str) -> Result<Vec<(u64, Command)>, String> {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-enum Stmt { Settle(Option<Cell>, bool), Place(BuildingKind, Option<Cell>), DesignedDam, FixTop, Do(Command) }
+enum Stmt { Settle(Option<Cell>, bool), Place(BuildingKind, Option<Cell>), FixTop, Do(Command) }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Stats {
@@ -193,7 +233,7 @@ pub struct Outcome { pub lines: Vec<String>, pub checks: Vec<(String, bool)>, pu
 impl Outcome { pub fn all_ok(&self) -> bool { self.checks.iter().all(|c| c.1) } }
 
 struct Runner {
-    s: SimState, dam: Option<DamSite>, camp: Option<Cell>,
+    s: SimState, start: Option<Cell>, camp: Option<Cell>,
     at: Vec<(f64, Stmt)>, every: Vec<(f64, f64, Stmt)>, replay: Vec<(u64, Command)>,
     report_every: Option<f64>, next_report: f64, next_day: f64, done: BTreeSet<u64>,
     started: std::time::Instant, out: Outcome,
@@ -207,7 +247,6 @@ fn parse_stmt(t: &str) -> Result<Stmt, String> {
         ["settle", x, y] => Ok(Stmt::Settle(Some((x.parse().map_err(|_| "bad x")?, y.parse().map_err(|_| "bad y")?)), false)),
         ["place", k, "near", "designed"] => Ok(Stmt::Place(parse_kind(k)?, None)),
         ["place", k, "near", x, y] => Ok(Stmt::Place(parse_kind(k)?, Some((x.parse().map_err(|_| "bad x")?, y.parse().map_err(|_| "bad y")?)))),
-        ["dam", "designed"] => Ok(Stmt::DesignedDam),
         ["fix", "top"] => Ok(Stmt::FixTop),
         ["do", ..] => Ok(Stmt::Do(parse_command(t.trim_start().trim_start_matches("do").trim())?)),
         _ => Err(format!("unknown statement '{t}'")),
@@ -219,15 +258,11 @@ impl Runner {
 
     fn exec(&mut self, st: &Stmt) {
         let res: Result<String, String> = match st {
-            Stmt::Settle(c, best) => match c.or_else(|| if *best { crate::site::best_site(&self.s) } else { self.dam.as_ref().map(|d| d.camp) }) {
+            Stmt::Settle(c, best) => match c.or_else(|| if *best { crate::site::best_site(&self.s) } else { self.start }) {
                 Some(c) => { self.camp = Some(c); self.s.apply(Command::Settle { cell: c }).map(|_| format!("settled at {c:?}")).map_err(|e| e.to_string()) }
                 None => Err("no settling place".into()),
             },
             Stmt::Place(k, near) => crate::construction::place_best(&mut self.s, *k, near.or(self.camp).unwrap_or((0, 0)), &[]).map(|id| format!("placed {k:?} #{}", id.0)),
-            Stmt::DesignedDam => match self.dam.clone() {
-                Some(d) => self.s.apply(Command::PlaceDam { cells: d.cells }).map(|_| "drew the designed dam".into()).map_err(|e| e.to_string()),
-                None => Err("no designed dam".into()),
-            },
             Stmt::FixTop => match crate::hud::problems(&self.s).into_iter().next() {
                 Some(p) => match p.fix {
                     crate::hud::Fix::Place(k) => crate::construction::place_best(&mut self.s, k, self.camp.unwrap_or((0, 0)), &[]).map(|_| format!("fix: placed {k:?}")),
@@ -344,7 +379,7 @@ pub fn run_script_with(text: &str, load: &dyn Fn(&str) -> Result<String, String>
     Ok(out)
 }
 
-pub fn run_to_state(text: &str, load: &dyn Fn(&str) -> Result<String, String>) -> Result<(Outcome, SimState, Option<DamSite>), String> {
+pub fn run_to_state(text: &str, load: &dyn Fn(&str) -> Result<String, String>) -> Result<(Outcome, SimState, Option<Cell>), String> {
     let mut r: Option<Runner> = None;
     for (n, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -352,14 +387,14 @@ pub fn run_to_state(text: &str, load: &dyn Fn(&str) -> Result<String, String>) -
         let err = |e: String| format!("line {}: {e}", n + 1);
         let w: Vec<&str> = line.split_whitespace().collect();
         if r.is_none() {
-            let (mut s, dam) = match w.as_slice() {
+            let (mut s, start) = match w.as_slice() {
                 ["map", m] => crate::starts::new_game_on_map(m).map_err(|e| err(format!("{e:?}")))?,
-                ["seed", x] => crate::starts::new_game_with_dam(x.parse().map_err(|_| err("bad seed".into()))?).map_err(|e| err(format!("{e:?}")))?,
+                ["seed", x] => crate::starts::new_game(x.parse().map_err(|_| err("bad seed".into()))?).map_err(|e| err(format!("{e:?}")))?,
                 _ => return Err(err("a script starts with 'map NAME' or 'seed N'".into())),
             };
             s.recorder = Some(Vec::new());
             r = Some(Runner {
-                s, dam: Some(dam), camp: None, at: Vec::new(), every: Vec::new(), replay: Vec::new(),
+                s, start: Some(start), camp: None, at: Vec::new(), every: Vec::new(), replay: Vec::new(),
                 report_every: None, next_report: 0.0, next_day: 0.0, done: BTreeSet::new(),
                 started: std::time::Instant::now(), out: Outcome { stats: Stats { min_food: f32::MAX, ..Default::default() }, ..Default::default() },
             });
@@ -398,5 +433,5 @@ pub fn run_to_state(text: &str, load: &dyn Fn(&str) -> Result<String, String>) -
         st.completed.iter().map(|(d, k)| format!("{k:?}@{d:.0}")).collect::<Vec<_>>().join(" "),
         if st.collapsed.is_some() { "COLLAPSED" } else { "alive" }
     ));
-    Ok((run.out, run.s, run.dam))
+    Ok((run.out, run.s, run.start))
 }

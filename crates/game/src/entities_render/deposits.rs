@@ -79,27 +79,38 @@ pub(super) fn pebble_colour(r: &mut Rng, bleached: bool) -> [f32; 3] {
 pub fn pebble_heap_mesh(q: u8) -> Mesh {
     let mut mb = Mb::new();
     let mut r = Rng(4040 + q as u32);
-    mb.disc(v(0.0, 0.012, 0.0), 0.5, 0.42, hex(0xA49C8E), 16);
+    let start = mb.len();
+    mb.ellipsoid_g(v(0.0, -0.02, 0.0), v(0.46, 0.06 + 0.02 * q as f32, 0.4), hex(0x6E6454), hex(0x9A8E7A), 12, 4);
+    mb.displace(start, |p| {
+        let a = p.z.atan2(p.x);
+        let k = 1.0 + 0.14 * (3.0 * a + 0.5).sin() + 0.08 * (5.0 * a).cos();
+        v(p.x * k, p.y.max(-0.04), p.z * k)
+    });
+    mb.renormal(start);
     let n = 10 + 12 * q as usize;
-    let top = 0.1 + 0.07 * q as f32;
+    let top = 0.08 + 0.06 * q as f32;
     for i in 0..n {
         let a = i as f32 * 2.399 + r.range(-0.2, 0.2);
         let d = 0.42 * ((i as f32 + 0.5) / n as f32).sqrt();
         let h = top * (1.0 - (d / 0.45).powi(2)).max(0.0);
         let s = r.range(0.035, 0.075);
-        stone(&mut mb, v(a.cos() * d, h + s * 0.4, a.sin() * d * 0.9), s, r.range(0.0, TAU), pebble_colour(&mut r, false), &mut r);
+        stone(&mut mb, v(a.cos() * d, h + s * 0.32, a.sin() * d * 0.9), s, r.range(0.0, TAU), pebble_colour(&mut r, false), &mut r);
     }
     mb.build()
 }
 
-pub const GRAVEL_BAR_H: f32 = 0.35;
+pub const GRAVEL_BAR_H: f32 = 0.22;
 
 pub fn gravel_bar_mesh(q: u8) -> Mesh {
     let mut mb = Mb::new();
     let mut r = Rng(5050 + q as u32);
     let start = mb.len();
-    mb.ellipsoid_g(v(0.0, 0.0, 0.0), v(0.55, GRAVEL_BAR_H, 0.32), hex(0x7A7468), hex(0xB4AC9C), 12, 6);
-    mb.displace(start, |p| v(p.x, p.y.max(-0.05), p.z));
+    mb.ellipsoid_g(v(0.0, -0.03, 0.0), v(0.56, GRAVEL_BAR_H, 0.34), hex(0x6C6456), hex(0xA49884), 12, 6);
+    mb.displace(start, |p| {
+        let a = p.z.atan2(p.x);
+        let k = 1.0 + 0.1 * (2.0 * a + 0.8).sin() + 0.06 * (5.0 * a).cos();
+        v(p.x * k, p.y.max(-0.04), p.z * k)
+    });
     mb.renormal(start);
     let n = 8 + 10 * q as usize;
     for i in 0..n {
@@ -108,7 +119,7 @@ pub fn gravel_bar_mesh(q: u8) -> Mesh {
         let (x, z) = (a.cos() * d * 0.5, a.sin() * d * 0.28);
         let h = (1.0 - (x / 0.55).powi(2) - (z / 0.32).powi(2)).max(0.0).sqrt();
         let s = r.range(0.04, 0.08);
-        stone(&mut mb, v(x, h * GRAVEL_BAR_H * 0.96, z), s, r.range(0.0, TAU), pebble_colour(&mut r, true), &mut r);
+        stone(&mut mb, v(x, (h * GRAVEL_BAR_H - 0.03).max(0.0), z), s, r.range(0.0, TAU), pebble_colour(&mut r, true), &mut r);
     }
     mb.build()
 }

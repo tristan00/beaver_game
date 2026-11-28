@@ -1,22 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::buildings::{PerId, BuildingId, BuildingKind, Good};
-use crate::colony::{BeaverId, Event, Job, Stage};
+use crate::buildings::{BuildingId, BuildingKind, Good, PerId};
+use crate::colony::{Beaver, BeaverId, Event, Job, Sex, Stage};
+use crate::content::Duty;
 use crate::plants::Plant;
 use crate::resources::ResourceId;
+use crate::traits::{Epithet, EpithetKind};
 use crate::trees::Tree;
 use crate::SimState;
 
 include!(concat!(env!("OUT_DIR"), "/deeds_constants.rs"));
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Epithet {
-    pub word: String,
-    pub job: Job,
-    pub tier: u8,
-    pub day: f64,
-    pub was: Option<String>,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Work {
@@ -43,6 +36,8 @@ pub struct Record {
     pub built: BTreeMap<BuildingKind, u32>,
     pub dam_loads: u32,
     pub canal_cells: u32,
+    #[serde(default)]
+    pub basin_cells: u32,
     pub gates: u32,
     pub mended: f32,
     pub leaks: u32,
@@ -51,8 +46,11 @@ pub struct Record {
     pub seedlings: u32,
     pub wolves: u32,
     pub warned: u32,
+    #[serde(default)]
+    pub days_leading: f32,
     pub days: PerId<Job, f32>,
-    pub epithet: Option<Epithet>,
+    #[serde(default)]
+    pub epithets: Vec<Epithet>,
 }
 
 fn waterworks_materials() -> Vec<Good> {
@@ -62,6 +60,12 @@ fn waterworks_materials() -> Vec<Good> {
 }
 
 impl Record {
+    pub fn top_epithet(&self) -> Option<&Epithet> {
+        self.epithets.iter().max_by_key(|e| e.tier())
+    }
+    pub fn has_tier(&self, tier: u8) -> bool {
+        self.epithets.iter().any(|e| e.tier() == tier)
+    }
     pub fn water_food(&self) -> f32 {
         self.harvested.iter().filter(|(p, _)| p.aquatic()).map(|(_, f)| f).sum()
     }
@@ -86,29 +90,6 @@ impl Record {
     }
 }
 
-fn key(job: Job) -> String {
-    job.key().to_lowercase()
-}
-
-fn variant(r: &Record, job: Job) -> Option<&'static str> {
-    use crate::content::Duty;
-    let forages = crate::resources::ResourceKind::all().any(|k| k.is_food_plant() && k.row().role == job);
-    match job.duty() {
-        Duty::Haul if r.rafted_total() > r.hauled => Some("raft"),
-        Duty::Build if r.dam_labour() * 2.0 > r.labour() => Some("dam"),
-        Duty::Gather if forages && r.water_food() * 2.0 > r.gathered[Good::food()] => Some("water"),
-        _ => None,
-    }
-}
-
-fn words(r: &Record, job: Job) -> &'static [&'static str] {
-    let job_key = key(job);
-    variant(r, job)
-        .map(|v| crate::names::pool(&format!("epithet/{job_key}/{v}")))
-        .filter(|w| !w.is_empty())
-        .unwrap_or_else(|| crate::names::pool(&format!("epithet/{job_key}")))
-}
-
 pub fn kits(sim: &SimState, id: BeaverId) -> (u32, u32) {
     let mut born = 0;
     let mut raised = 0;
@@ -126,51 +107,159 @@ pub fn kits(sim: &SimState, id: BeaverId) -> (u32, u32) {
     (born, raised)
 }
 
-struct Deed {
-    past: f32,
-    job: Option<Job>,
-    names: Vec<String>,
+fn pool_words(key: &str) -> Vec<String> {
+    crate::names::pool(key).iter().map(|s| (*s).to_string()).collect()
 }
 
-fn pool_names(key: &str) -> Vec<String> {
-    crate::names::pool(&format!("deed/{key}")).iter().map(|s| s.to_string()).collect()
-}
-
-fn deeds(sim: &SimState, id: BeaverId, r: &Record) -> Vec<Deed> {
+fn tier1_candidates(b: &Beaver) -> Vec<(f32, EpithetKind, Vec<String>)> {
     let mut out = Vec::new();
-    let mut add = |value: f32, mark: f32, job: Option<Job>, names: Vec<String>| {
-        if mark > 0.0 && value >= mark && !names.is_empty() {
-            out.push(Deed { past: value / mark, job, names });
+    let mut push = |score: f32, kind: EpithetKind| {
+        let names = pool_words(kind.spec().pool);
+        if !names.is_empty() {
+            out.push((score, kind, names));
         }
     };
-    add(r.dam_loads as f32, DAM_LOADS_MARK, Some(Job::with_duty(crate::content::Duty::Build)), pool_names("dam"));
-    for (dam, w) in r.works.iter().filter(|(_, w)| w.kind == Some(BuildingKind::dam())) {
-        let total = sim.deeds.dam_loads.get(dam).copied().unwrap_or(0).max(1);
-        let pond = sim.buildings.building(*dam).and_then(|b| b.dam.as_deref()?.pond.as_ref()).map_or(0, |p| p.area);
-        if let Some(name) = crate::names::pond_name(sim, *dam).filter(|_| w.loads * 2 >= total && pond >= KEEPER_POND_CELLS as usize) {
-            add(w.loads as f32, KEEPER_LOADS_MARK, Some(Job::with_duty(crate::content::Duty::Build)), vec![format!("the Keeper of {name}")]);
+    for j in Job::all() {
+        let s = b.skills[j];
+        if s < TIER1_SKILL {
+            continue;
+        }
+        let kind = match j.duty() {
+            Duty::Build => EpithetKind::Quickpaw,
+            Duty::Haul => EpithetKind::Surefoot,
+            Duty::Raft => EpithetKind::Poler,
+            Duty::Forest => EpithetKind::Sproutkeeper,
+            Duty::Mend => EpithetKind::Patchpaw,
+            Duty::Watch => EpithetKind::Watchful,
+            Duty::Gather => match j.key() {
+                "Feller" => EpithetKind::Sharpchip,
+                "Forager" => EpithetKind::Swiftgrazer,
+                "MudDigger" => EpithetKind::Mudslinger,
+                _ => EpithetKind::Stonepicker,
+            },
+        };
+        push(s / TIER1_SKILL, kind);
+    }
+    if b.experience >= 0.25 {
+        use crate::traits::GeneticTrait::*;
+        if b.genetic_traits.contains(&Stout) { push(0.75 + b.experience, EpithetKind::Stoutheart); }
+        if b.genetic_traits.contains(&BroadTailed) { push(0.75 + b.experience, EpithetKind::Swifttail); }
+        if b.genetic_traits.contains(&ThickCoated) { push(0.75 + b.experience, EpithetKind::Thickcoat); }
+        if b.genetic_traits.contains(&Keen) { push(0.75 + b.experience, EpithetKind::Keeneye); }
+    }
+    out.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    out
+}
+
+fn tier2_candidates(b: &Beaver, r: &Record) -> Vec<(f32, EpithetKind, Vec<String>)> {
+    let mut out = Vec::new();
+    for j in Job::all() {
+        let s = b.skills[j];
+        if s < EPITHET_SKILL {
+            continue;
+        }
+        let kind = match j.duty() {
+            Duty::Build => if r.dam_labour() * 2.0 > r.labour() { EpithetKind::Damwright } else { EpithetKind::Lodgebuilder },
+            Duty::Haul => EpithetKind::Packhorse,
+            Duty::Raft => EpithetKind::RafterMaster,
+            Duty::Forest => EpithetKind::GreenThumb,
+            Duty::Mend => EpithetKind::MasterMender,
+            Duty::Watch => EpithetKind::Warden,
+            Duty::Gather => match j.key() {
+                "Feller" => EpithetKind::Timberjack,
+                "Forager" => if r.water_food() * 2.0 > r.gathered[Good::food()] { EpithetKind::Deepdiver } else { EpithetKind::Foragewise },
+                "MudDigger" => EpithetKind::Muddelver,
+                _ => EpithetKind::Stonewright,
+            },
+        };
+        let names = pool_words(kind.spec().pool);
+        if !names.is_empty() {
+            out.push((s / EPITHET_SKILL, kind, names));
         }
     }
-    add(r.canal_cells as f32, CANAL_CELLS_MARK, Some(Job::with_duty(crate::content::Duty::Build)), pool_names("canal"));
-    add(*r.built.get(&BuildingKind::home()).unwrap_or(&0) as f32, LODGES_MARK, Some(Job::with_duty(crate::content::Duty::Build)), pool_names("lodges"));
-    add(r.leaks as f32, LEAKS_MARK, Some(Job::with_duty(crate::content::Duty::Mend)), pool_names("leaks"));
+    out.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    out
+}
+
+fn tier3_candidates(sim: &SimState, b: &Beaver, r: &Record) -> Vec<(f32, EpithetKind, Vec<String>)> {
+    if !broad(&b.skills) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut add = |value: f32, mark: f32, kind: EpithetKind, names: Vec<String>| {
+        if mark > 0.0 && value >= mark && !names.is_empty() {
+            out.push((value / mark, kind, names));
+        }
+    };
+    add(r.dam_loads as f32, DAM_LOADS_MARK, EpithetKind::Pondmaker, pool_words("deed/dam"));
+    for (dam, w) in r.works.iter().filter(|(_, w)| w.kind == Some(BuildingKind::dam())) {
+        let total = sim.deeds.dam_loads.get(dam).copied().unwrap_or(0).max(1);
+        let pond = sim.buildings.building(*dam).and_then(|x| x.dam.as_deref()?.pond.as_ref()).map_or(0, |p| p.area);
+        if let Some(name) = crate::names::pond_name(sim, *dam).filter(|_| w.loads * 2 >= total && pond >= KEEPER_POND_CELLS as usize) {
+            add(w.loads as f32, KEEPER_LOADS_MARK, EpithetKind::Pondmaker, vec![format!("the Keeper of {name}")]);
+        }
+    }
+    add(r.canal_cells as f32, CANAL_CELLS_MARK, EpithetKind::Riverbender, pool_words("deed/canal"));
+    add(r.basin_cells as f32, BASIN_CELLS_MARK, EpithetKind::BasinDelver, pool_words("deed/basin"));
+    add(*r.built.get(&BuildingKind::home()).unwrap_or(&0) as f32, LODGES_MARK, EpithetKind::Hallraiser, pool_words("deed/lodges"));
+    add(r.leaks as f32, LEAKS_MARK, EpithetKind::Damkeeper, pool_words("deed/leaks"));
     if let Some((t, n)) = r.felled.iter().max_by_key(|(t, n)| (**n, std::cmp::Reverse(**t))) {
-        add(*n as f32, SPECIES_FELLED_MARK, Some(Job::gathering(crate::resources::ResourceKind::tree())), vec![format!("the {}bane", t.name()), format!("the {}gnawer", t.name())]);
+        add(*n as f32, SPECIES_FELLED_MARK, EpithetKind::Forestbane, vec![format!("the {}bane", t.name()), format!("the {}gnawer", t.name())]);
     }
-    add(r.great_trees as f32, GREAT_TREES_MARK, Some(Job::gathering(crate::resources::ResourceKind::tree())), pool_names("great_trees"));
-    add(r.water_food(), WATER_FOOD_MARK, Some(Job::gathering(crate::resources::ResourceKind::food_plant(false))), pool_names("water_food"));
+    add(r.great_trees as f32, GREAT_TREES_MARK, EpithetKind::Forestbane, pool_words("deed/great_trees"));
+    add(r.grown as f32, GROWN_MARK, EpithetKind::Forestmaker, pool_words("deed/grown"));
+    add(r.winter_food, WINTER_FOOD_MARK, EpithetKind::Winterkeeper, pool_words("deed/winter_food"));
+    add(r.water_food(), WATER_FOOD_MARK, EpithetKind::Provider, pool_words("deed/water_food"));
     if let Some((p, f)) = r.harvested.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
-        add(*f, PLANT_FOOD_MARK, Some(Job::gathering(crate::resources::ResourceKind::food_plant(false))), pool_names(&format!("plant/{p:?}")));
+        add(*f, PLANT_FOOD_MARK, EpithetKind::Provider, pool_words(&format!("deed/plant/{p:?}")));
     }
-    add(r.winter_food, WINTER_FOOD_MARK, Some(Job::gathering(crate::resources::ResourceKind::food_plant(false))), pool_names("winter_food"));
-    add(r.carried_to(&waterworks_materials(), &[BuildingKind::dam(), BuildingKind::canal()]), TO_DAMS_MARK, Some(Job::with_duty(crate::content::Duty::Haul)), pool_names("to_dams"));
-    add(r.carried_to(&[Good::food()], &BuildingKind::all().filter(|k| k.row().stores.contains(&Good::food())).collect::<Vec<_>>()), TO_CACHE_MARK, Some(Job::with_duty(crate::content::Duty::Haul)), pool_names("to_cache"));
-    add(r.rafted_total(), RAFTED_MARK, Some(Job::with_duty(crate::content::Duty::Haul)), pool_names("rafted"));
-    add(r.swum, SWUM_MARK, None, pool_names("swum"));
-    add(r.grown as f32, GROWN_MARK, Some(Job::with_duty(crate::content::Duty::Forest)), pool_names("grown"));
-    add(r.wolves as f32, WOLVES_MARK, Some(Job::with_duty(crate::content::Duty::Watch)), pool_names("wolves"));
-    add(kits(sim, id).1 as f32, KITS_RAISED_MARK, None, pool_names("kits"));
-    out.sort_by(|a, b| b.past.total_cmp(&a.past));
+    add(r.carried_to(&waterworks_materials(), &[BuildingKind::dam(), BuildingKind::canal()]), TO_DAMS_MARK, EpithetKind::Provider, pool_words("deed/to_dams"));
+    add(r.carried_to(&[Good::food()], &BuildingKind::all().filter(|k| crate::agents::accepts(*k, Good::food())).collect::<Vec<_>>()), TO_CACHE_MARK, EpithetKind::Provider, pool_words("deed/to_cache"));
+    add(r.rafted_total(), RAFTED_MARK, EpithetKind::Rivermaster, pool_words("deed/rafted"));
+    add(r.swum, SWUM_MARK, EpithetKind::Rivermaster, pool_words("deed/swum"));
+    add(r.wolves as f32, WOLVES_MARK, EpithetKind::Wolfbane, pool_words("deed/wolves"));
+    add(kits(sim, b.id).1 as f32, KITS_RAISED_MARK, EpithetKind::Kinmaker, pool_words("deed/kits"));
+    out.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    out
+}
+
+fn tier4_candidates(sim: &SimState, b: &Beaver, r: &Record) -> Vec<(f32, EpithetKind, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut add = |score: f32, kind: EpithetKind, key: &str| {
+        let names = pool_words(key);
+        if !names.is_empty() {
+            out.push((score, kind, names));
+        }
+    };
+    let lodges = *r.built.get(&BuildingKind::home()).unwrap_or(&0);
+    if r.dam_loads >= 1200 && lodges >= 6 && r.leaks >= 40 {
+        add(r.dam_loads as f32 / 1200.0, EpithetKind::GreatBuilder, "legend/great_builder");
+    }
+    if r.canal_cells + r.basin_cells >= 240 && r.dam_loads >= 600 {
+        add((r.canal_cells + r.basin_cells) as f32 / 240.0, EpithetKind::ValleyShaper, "legend/valley_shaper");
+    }
+    if r.grown >= 40 && r.planted >= 80 {
+        add(r.grown as f32 / 40.0, EpithetKind::LivingForest, "legend/living_forest");
+    }
+    if r.winter_food >= 600.0 && r.mended >= 80.0 {
+        add(r.winter_food / 600.0, EpithetKind::Wintershield, "legend/wintershield");
+    }
+    if r.wolves >= 25 && r.warned >= 60 {
+        add(r.wolves as f32 / 25.0, EpithetKind::Wolfscourge, "legend/wolfscourge");
+    }
+    if r.days_leading >= LEADING_DAYS_MARK && b.experience >= 0.85 {
+        let key = if b.sex == Sex::Male { "legend/river_king" } else { "legend/river_queen" };
+        add(r.days_leading / LEADING_DAYS_MARK, EpithetKind::RiverSovereign, key);
+    }
+    let raised = kits(sim, b.id).1;
+    if raised >= 10 && b.age_years() >= 7.0 {
+        let key = if b.sex == Sex::Male { "legend/first_father" } else { "legend/first_mother" };
+        add(raised as f32 / 10.0, EpithetKind::FirstRoot, key);
+    }
+    if r.rafted_total() >= 4000.0 && r.swum >= 10000.0 {
+        add(r.rafted_total() / 4000.0, EpithetKind::GrandNavigator, "legend/grand_navigator");
+    }
+    out.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     out
 }
 
@@ -216,8 +305,21 @@ impl Deeds {
     }
 }
 
+pub fn top_epithet(sim: &SimState, id: BeaverId) -> Option<&Epithet> {
+    sim.colony.beaver(id)
+        .and_then(|b| b.epithets.iter().max_by_key(|e| e.tier()))
+        .or_else(|| sim.deeds.get(id).and_then(|r| r.top_epithet()))
+}
+
+pub fn beaver_full_name(b: &Beaver) -> String {
+    match b.epithets.iter().max_by_key(|e| e.tier()) {
+        Some(e) => format!("{} {}", b.name, e.word),
+        None => b.name.clone(),
+    }
+}
+
 pub fn full_name(sim: &SimState, id: BeaverId, name: &str) -> String {
-    match sim.deeds.get(id).and_then(|r| r.epithet.as_ref()) {
+    match top_epithet(sim, id) {
         Some(e) => format!("{name} {}", e.word),
         None => name.to_string(),
     }
@@ -227,6 +329,11 @@ pub fn step(sim: &mut SimState, dt: f32, new_day: bool) {
     for b in &sim.colony.beavers {
         if let Some(j) = b.current_job {
             sim.deeds.of.entry(b.id).or_default().days[j] += dt;
+        }
+    }
+    for &leader in sim.ponds.leaders.values() {
+        if sim.colony.beaver(leader).is_some() {
+            sim.deeds.of.entry(leader).or_default().days_leading += dt;
         }
     }
     if new_day {
@@ -255,8 +362,8 @@ fn close_day(sim: &mut SimState) {
     }
     let grown: Vec<(ResourceId, BeaverId)> = sim.forestry.planted.iter()
         .filter(|(tree, _)| !sim.deeds.grown.contains(tree))
-        .filter(|(tree, _)| sim.resources.get(**tree).is_some_and(|r| r.kind.is_tree() && r.age_days >= crate::forestry::MATURE_AGE as f32))
-        .map(|(tree, (who, _))| (*tree, *who))
+        .filter(|(tree, _)| sim.resources.get(**tree).is_some_and(|r| r.kind.is_tree() && r.age_days >= crate::forestry::MATURE_AGE))
+        .map(|(tree, (who, _, _))| (*tree, *who))
         .collect();
     for (tree, who) in grown {
         sim.deeds.grown.insert(tree);
@@ -270,40 +377,72 @@ fn broad(skills: &PerId<Job, f32>) -> bool {
     rest >= BREADTH
 }
 
-fn give_epithets(sim: &mut SimState) {
-    let living: BTreeSet<BeaverId> = sim.colony.beavers.iter().map(|b| b.id).collect();
-    let mut held: BTreeSet<String> = sim.deeds.of.iter().filter(|(id, _)| living.contains(id)).filter_map(|(_, r)| r.epithet.as_ref().map(|e| e.word.clone())).collect();
-    let mut earned = Vec::new();
+pub fn give_epithets(sim: &mut SimState) {
     for b in &sim.colony.beavers {
-        let Some(r) = sim.deeds.get(b.id) else { continue };
-        let was = r.epithet.as_ref();
-        if was.is_some_and(|e| e.tier >= 2) {
+        if !b.epithets.is_empty() {
+            let rec = sim.deeds.of.entry(b.id).or_default();
+            for e in &b.epithets {
+                if !rec.has_tier(e.tier()) {
+                    rec.epithets.push(e.clone());
+                }
+            }
+        }
+    }
+    let living: BTreeSet<BeaverId> = sim.colony.beavers.iter().map(|b| b.id).collect();
+    let mut held_living: BTreeSet<String> = sim.deeds.of.iter()
+        .filter(|(id, _)| living.contains(id))
+        .flat_map(|(_, r)| r.epithets.iter().map(|e| e.word.clone()))
+        .collect();
+    let mut held_t4: BTreeSet<EpithetKind> = sim.deeds.of.values()
+        .flat_map(|r| r.epithets.iter().filter(|e| e.tier() == 4).map(|e| e.kind))
+        .collect();
+
+    let mut earned: Vec<(BeaverId, Epithet)> = Vec::new();
+    for b in &sim.colony.beavers {
+        if !b.can_work() {
             continue;
         }
-        let Some(best) = Job::all().filter(|&j| b.skills[j] >= EPITHET_SKILL).max_by(|&a, &c| b.skills[a].total_cmp(&b.skills[c])) else { continue };
-        let choose = |names: &[String]| -> Option<String> {
+        let empty = Record::default();
+        let r = sim.deeds.get(b.id).unwrap_or(&empty);
+        let choose = |names: &[String], held: &BTreeSet<String>| -> Option<String> {
             let free: Vec<&String> = names.iter().filter(|w| !held.contains(*w)).collect();
             free.get((b.id.0 as usize).wrapping_mul(2654435761) % free.len().max(1)).map(|w| (*w).clone())
         };
-        let greater = if broad(&b.skills) {
-            deeds(sim, b.id, r).into_iter().find_map(|d| choose(&d.names).map(|w| (w, d.job.unwrap_or(best))))
-        } else {
-            None
-        };
-        let pick = match (greater, was) {
-            (Some((word, job)), _) => Some((2, word, job)),
-            (None, None) => {
-                let names: Vec<String> = words(r, best).iter().map(|s| s.to_string()).collect();
-                choose(&names).map(|w| (1, w, best))
+        let mut try_tier = |tier: u8, cands: Vec<(f32, EpithetKind, Vec<String>)>, held_living: &mut BTreeSet<String>, held_t4: &mut BTreeSet<EpithetKind>| {
+            if r.has_tier(tier) {
+                return;
             }
-            (None, Some(_)) => None,
+            let picked = cands.into_iter().find_map(|(_, kind, names)| {
+                if tier == 4 {
+                    if held_t4.contains(&kind) { return None; }
+                    names.first().cloned().map(|w| (kind, w))
+                } else {
+                    choose(&names, held_living).map(|w| (kind, w))
+                }
+            });
+            if let Some((kind, word)) = picked {
+                if tier == 4 { held_t4.insert(kind); }
+                held_living.insert(word.clone());
+                earned.push((b.id, Epithet { kind, word, day: sim.time_days }));
+            }
         };
-        let Some((tier, word, job)) = pick else { continue };
-        held.insert(word.clone());
-        earned.push((b.id, Epithet { word, job, tier, day: sim.time_days, was: was.map(|e| e.word.clone()) }));
+        try_tier(1, tier1_candidates(b), &mut held_living, &mut held_t4);
+        try_tier(2, tier2_candidates(b, r), &mut held_living, &mut held_t4);
+        try_tier(3, tier3_candidates(sim, b, r), &mut held_living, &mut held_t4);
+        try_tier(4, tier4_candidates(sim, b, r), &mut held_living, &mut held_t4);
     }
+
+    let mut noted: BTreeSet<BeaverId> = BTreeSet::new();
     for (id, e) in earned {
-        sim.deeds.of(id).epithet = Some(e);
-        sim.colony.note(Event::Epithet { id });
+        sim.deeds.of(id).epithets.push(e.clone());
+        if let Some(b) = sim.colony.beavers.iter_mut().find(|b| b.id == id) {
+            if !b.epithets.iter().any(|x| x.tier() == e.tier()) {
+                b.epithets.push(e);
+                b.epithets.sort_by_key(|x| x.tier());
+            }
+        }
+        if noted.insert(id) {
+            sim.colony.note(Event::Epithet { id });
+        }
     }
 }

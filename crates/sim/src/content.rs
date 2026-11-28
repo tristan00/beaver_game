@@ -256,7 +256,10 @@ pub struct Spec {
     #[serde(default)] pub area: Option<(usize, usize)>,
     #[serde(default)] pub capacity: f32,
     #[serde(default)] pub requires: Option<BuildingKind>,
+    #[serde(default)] pub requires_all: Vec<BuildingKind>,
+    #[serde(default)] pub requires_pop: usize,
     #[serde(default)] pub stores: Vec<crate::buildings::Good>,
+    #[serde(default)] pub stores_all: bool,
     #[serde(default)] pub refits: BTreeMap<crate::maintenance::Refit, RefitRow>,
     #[serde(default)] pub reinforced_repair: Vec<Amount>,
     #[serde(default)] pub built_as: BuiltAs,
@@ -269,26 +272,59 @@ pub struct Spec {
     pub icon: String,
     #[serde(default)] pub hotkey: Option<String>,
     #[serde(default)] pub menu: Option<u32>,
+    #[serde(default)] pub category: Option<BuildCategory>,
     #[serde(default)] pub round_area: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
+pub enum BuildCategory {
+    Waterworks,
+    Colony,
+    Stores,
+    Yield,
+    Logistics,
+}
+
+impl BuildCategory {
+    pub const ALL: [BuildCategory; 5] = [
+        BuildCategory::Waterworks,
+        BuildCategory::Colony,
+        BuildCategory::Stores,
+        BuildCategory::Yield,
+        BuildCategory::Logistics,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildCategory::Waterworks => "Waterworks",
+            BuildCategory::Colony => "Colony",
+            BuildCategory::Stores => "Stores",
+            BuildCategory::Yield => "Yield",
+            BuildCategory::Logistics => "Logistics",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-pub enum BuiltAs { #[default] Site, Dam, Canal }
+pub enum BuiltAs { #[default] Site, Dam, Canal, Basin }
 
 impl BuildingKind {
     pub fn spec(self) -> &'static Spec { self.row() }
+    pub fn category(self) -> Option<BuildCategory> { self.row().category }
     fn one(f: impl Fn(&Spec) -> bool) -> BuildingKind { Self::all().find(|k| f(k.row())).expect("validated on load") }
     pub fn dam() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Dam) }
     pub fn canal() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Canal) }
+    pub fn basin() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Basin) }
     pub fn home() -> BuildingKind { Self::one(|r| r.home) }
     pub fn is_dam(self) -> bool { self.row().built_as == BuiltAs::Dam }
     pub fn is_canal(self) -> bool { self.row().built_as == BuiltAs::Canal }
+    pub fn is_basin(self) -> bool { self.row().built_as == BuiltAs::Basin }
     pub fn is_home(self) -> bool { self.row().home }
     pub fn docks_rafts(self) -> bool { self.row().docks_rafts }
     pub fn seats(self, d: Duty) -> bool { self.row().slots.iter().any(|j| j.duty() == d) }
     pub fn watches(self) -> bool { self.seats(Duty::Watch) }
     pub fn balances(self) -> bool { self.seats(Duty::Haul) }
-    pub fn store_for(g: Good) -> Option<BuildingKind> { Self::all().find(|k| k.row().stores.contains(&g)) }
+    pub fn balances_rafts(self) -> bool { self.seats(Duty::Raft) }
+    pub fn store_for(g: Good) -> Option<BuildingKind> { Self::all().find(|k| !k.docks_rafts() && k.row().stores.contains(&g)) }
 }
 
 #[derive(Debug, Deserialize)]
@@ -370,19 +406,11 @@ pub struct Roles {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-pub enum SkillTrait {
-    Speed,
-    HeavyLoads,
-    Sight,
-    Steady,
-    Healing,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum Duty {
     Gather,
     Build,
     Haul,
+    Raft,
     Forest,
     Watch,
     Mend,
@@ -398,8 +426,6 @@ pub struct JobRow {
     pub duty: Duty,
     pub priority: u32,
     #[serde(default)] pub shore_limit: bool,
-    pub skill_trait: SkillTrait,
-    pub skill_effect: String,
     pub icon: String,
     pub path_colour: [f32; 3],
 }
@@ -409,8 +435,6 @@ impl Job {
     pub fn with_duty(d: Duty) -> Job {
         Job::all().find(|j| j.duty() == d).unwrap_or_else(|| panic!("no job does {d:?}"))
     }
-    pub fn skill_speeds(self) -> bool { self.row().skill_trait == SkillTrait::Speed }
-    pub fn with_trait(t: SkillTrait) -> Option<Job> { Job::all().find(|j| j.row().skill_trait == t) }
     pub fn gathering(k: ResourceKind) -> Job { k.row().role }
     pub fn by_priority() -> Vec<Job> {
         static ORDER: std::sync::OnceLock<Vec<Job>> = std::sync::OnceLock::new();
@@ -531,10 +555,15 @@ impl Content {
             Ok(Good(found[0] as u16))
         };
         let (food, seedling) = (one(|g| g.edible, "edible")?, one(|g| g.carries_species, "marked carries_species")?);
-        for w in [BuiltAs::Dam, BuiltAs::Canal] {
+        for w in [BuiltAs::Dam, BuiltAs::Canal, BuiltAs::Basin] {
             check(c.building.iter().filter(|b| b.built_as == w).count() == 1, || format!("building: exactly one must be built as a {w:?}"))?;
         }
         check(c.building.iter().any(|b| b.home), || "building: some building must be a home".into())?;
+        for b in &mut c.building {
+            if b.stores_all {
+                b.stores = (0..c.good.len()).map(|i| Good(i as u16)).collect();
+            }
+        }
         for b in &c.building {
             check((1..=64).contains(&b.footprint.0) && (1..=64).contains(&b.footprint.1), || format!("building {}: footprint must be 1 to 64 cells a side", b.key))?;
             check(b.area.is_none_or(|a| (1..=1024).contains(&a.0) && a.0 == a.1), || format!("building {}: area must be square, 1 to 1024", b.key))?;
@@ -553,7 +582,7 @@ impl Content {
             c.resource[i].alike = tiers.iter().find(|t| t.contains(&me)).and_then(|t| t.first().copied());
             check(c.resource[i].alike.is_some(), || format!("resource {}: not in its group", c.resource[i].key))?;
         }
-        for d in [Duty::Build, Duty::Haul, Duty::Forest, Duty::Watch, Duty::Mend] {
+        for d in [Duty::Build, Duty::Haul, Duty::Raft, Duty::Forest, Duty::Watch, Duty::Mend] {
             check(c.job.iter().filter(|j| j.duty == d).count() == 1, || format!("job: exactly one must have duty {d:?}"))?;
         }
         for r in &c.resource {

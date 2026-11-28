@@ -134,7 +134,7 @@ fn labour_room(sim: &SimState, spot: crate::supply::Spot, p: Piece) -> f32 {
 
 pub fn visit_ready(sim: &SimState, building: BuildingId, g: &Gate) -> bool {
     let spot = crate::supply::Spot { building, cell: g.cell };
-    piece(sim, building, g).is_some_and(|p| crate::supply::labour(sim, spot) < labour_room(sim, spot, p) - 1e-3)
+    piece(sim, building, g).is_some_and(|p| crate::supply::labour(sim, spot) < labour_room(sim, spot, p) - 1e-3 || crate::supply::has(sim, spot, cost(p).0))
 }
 
 pub fn work(sim: &mut SimState, building: BuildingId, cell: Cell, amount: f32) -> Result<Option<Piece>, SimError> {

@@ -14,9 +14,11 @@ pub(super) enum GalleryLoop {
 
 const POSES: [Pose; 10] = [Pose::Idle, Pose::Walk, Pose::Carry, Pose::Gnaw, Pose::Work, Pose::Dig, Pose::Forage, Pose::Climb, Pose::Rest, Pose::Swim];
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_gallery(
     mut commands: Commands,
     sim: Res<crate::state::Sim>,
+    season: Res<crate::terrain_render::Season>,
     models: Option<Res<super::Models>>,
     wolf_meshes: Option<Res<super::wolf::WolfMeshes>>,
     wild_meshes: Option<Res<super::wildlife::WildMeshes>>,
@@ -65,21 +67,22 @@ pub(super) fn spawn_gallery(
             for (i, &stage) in stages.iter().enumerate() {
                 let (x, z) = (cx + (i as f32 - stages.len() as f32 / 2.0) * 4.0, cz - 3.0 - row as f32 * 4.5);
                 let base = (0..9).map(|k| ground(x + (k % 3) as f32 - 1.0, z + (k / 3) as f32 - 1.0)).fold(f32::MIN, f32::max);
-                let mesh = meshes.add(models::struct_mesh(kind, stage));
+                let look_bits = models::season_band(season.phase) | 8;
+                let mesh = meshes.add(models::struct_mesh(kind, stage, look_bits, false));
                 commands.spawn((Mesh3d(mesh), MeshMaterial3d(white.clone()), Transform::from_xyz(x, base, z).with_scale(Vec3::splat(super::sim_sync::BUILDING_SIZE))));
             }
         }
-        use super::structures::{dam_cell_mesh, faced_dam_cell_mesh, DamStage};
+        use super::structures::{dam_cell_mesh, DamStage};
         for (k, st) in [DamStage::Staked, DamStage::Rising, DamStage::Done].into_iter().enumerate() {
             for i in 0..4u8 {
                 let (x, z) = (cx - 8.0 + k as f32 * 6.0 + i as f32, cz - 40.0);
-                let mesh = meshes.add(dam_cell_mesh(4 + (i % 2) * 2, 1.35, i as u32, st));
+                let mesh = meshes.add(dam_cell_mesh(4 + (i % 2) * 2, 1.35, i as u32, st, false, false));
                 commands.spawn((Mesh3d(mesh), MeshMaterial3d(white.clone()), Transform::from_xyz(x, ground(x, z), z)));
             }
         }
         for (i, steps) in [1u8, 2, 4, 4, 6, 8, 8, 12].into_iter().enumerate() {
             let (x, z) = (cx - 4.0 + i as f32, cz - 46.0);
-            let mesh = meshes.add(faced_dam_cell_mesh(steps, 1.35, i as u32 % 3, DamStage::Done));
+            let mesh = meshes.add(dam_cell_mesh(steps, 1.35, i as u32 % 3, DamStage::Done, true, false));
             commands.spawn((Mesh3d(mesh), MeshMaterial3d(white.clone()), Transform::from_xyz(x, ground(x, z), z).with_rotation(Quat::from_rotation_y(std::f32::consts::PI))));
         }
     }
@@ -135,7 +138,7 @@ pub(super) fn spawn_gallery(
             };
             let base = Vec3::new(x, ground(x, z), z);
             let mut e = commands.spawn((
-                BeaverSprite { id, pose, load: None, yaw, wet: pose == Pose::Swim, look, features: Default::default() },
+                BeaverSprite { id, pose, load: None, yaw, slope: Vec2::ZERO, wet: pose == Pose::Swim, kit: 0.0, look, features: Default::default() },
                 GalleryBeaver(base, paces),
                 Transform::from_translation(base).with_scale(Vec3::splat(super::sim_sync::BEAVER_SIZE)),
                 Visibility::Inherited,
@@ -186,7 +189,7 @@ pub(super) fn spawn_gallery(
             let base = Vec3::new(x, ground(x, z), z);
             let paces = matches!(pose, Pose::Walk | Pose::Carry | Pose::Climb | Pose::Swim);
             commands.spawn((
-                BeaverSprite { id, pose, load: load.map(|g| (g, sim::agents::load_size(g))), yaw, wet: pose == Pose::Swim, look: Default::default(), features: Default::default() },
+                BeaverSprite { id, pose, load: load.map(|g| (g, sim::agents::load_size(g))), yaw, slope: Vec2::ZERO, wet: pose == Pose::Swim, kit: ((1.0 - size) / 0.45).clamp(0.0, 1.0), look: Default::default(), features: Default::default() },
                 GalleryBeaver(base, paces),
                 Transform::from_translation(base).with_scale(Vec3::splat(super::sim_sync::BEAVER_SIZE * size)),
                 Visibility::Inherited,
@@ -250,8 +253,8 @@ pub(super) fn select_home(sim: Res<crate::state::Sim>, sel: Option<ResMut<crate:
     }
     let nth = std::env::var("BC_SELECT_HOME").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1) - 1;
     let (Some(mut sel), Some(l)) = (sel, sim.0.buildings.buildings.iter().filter(|b| b.is_home_ready()).nth(nth)) else { return };
-    if let Some(mut hud) = hud.filter(|h| std::env::var_os("BC_DETAILS").is_some() && h.page() != Some(crate::hud::Page::Lodge(l.id))) {
-        hud.overlay = Some(crate::hud::Overlay::Page(crate::hud::Page::Lodge(l.id)));
+    if let Some(mut hud) = hud.filter(|h| std::env::var_os("BC_DETAILS").is_some() && h.detail() != Some(crate::hud::Detail::Lodge(l.id))) {
+        hud.overlay = Some(crate::hud::Overlay::Ledger(crate::hud::LedgerView::lodge(l.id)));
     }
     let want = crate::flow::Selection::Site(l.id);
     if *sel != want {
@@ -261,17 +264,29 @@ pub(super) fn select_home(sim: Res<crate::state::Sim>, sel: Option<ResMut<crate:
 
 pub(super) fn select_debug(sim: Res<crate::state::Sim>, sel: Option<ResMut<crate::flow::Selection>>, mut hud: Option<ResMut<crate::hud::HudState>>) {
     if let (Some(page), Some(h)) = (std::env::var("BC_LEDGER").ok(), hud.as_mut()) {
-        use crate::hud::{ColonyTab, LedgerTab, Overlay};
-        let want = Some(match page.as_str() {
-            "beavers" => Overlay::Colony(ColonyTab::Beavers),
-            "run" => Overlay::Colony(ColonyTab::Run),
-            "dams" => Overlay::Ledger(LedgerTab::Dams),
-            "canals" => Overlay::Ledger(LedgerTab::Canals),
-            "buildings" => Overlay::Ledger(LedgerTab::Buildings),
-            "stores" => Overlay::Ledger(LedgerTab::Stores),
-            "upkeep" => Overlay::Ledger(LedgerTab::Upkeep),
-            _ => Overlay::Ledger(LedgerTab::Charts),
-        });
+        use crate::hud::{ColonyTab, LedgerTab, LedgerView, Overlay, WorksTab};
+        let want = match page.as_str() {
+            "colony_work" => Some(Overlay::Colony(ColonyTab::Work)),
+            "colony_ponds" => Some(Overlay::Colony(ColonyTab::Ponds)),
+            "colony_families" => Some(Overlay::Colony(ColonyTab::Families)),
+            "colony_pairing" => Some(Overlay::Colony(ColonyTab::Pairing)),
+            _ => {
+                let (tab, wt) = match page.as_str() {
+                    "ponds" => (LedgerTab::Ponds, None),
+                    "beavers" => (LedgerTab::Beavers, None),
+                    "families" | "lodges" => (LedgerTab::Lodges, None),
+                    "run" => (LedgerTab::Run, None),
+                    "dams" => (LedgerTab::Works, Some(WorksTab::Dams)),
+                    "canals" => (LedgerTab::Works, Some(WorksTab::Canals)),
+                    "buildings" => (LedgerTab::Works, Some(WorksTab::Buildings)),
+                    "upkeep" => (LedgerTab::Works, Some(WorksTab::Upkeep)),
+                    "stores" => (LedgerTab::Stores, None),
+                    _ => (LedgerTab::Charts, None),
+                };
+                if let Some(wt) = wt { h.works_tab = wt; }
+                Some(Overlay::Ledger(LedgerView::tab(tab)))
+            }
+        };
         if h.overlay != want {
             h.overlay = want;
         }
@@ -279,10 +294,11 @@ pub(super) fn select_debug(sim: Res<crate::state::Sim>, sel: Option<ResMut<crate
     let Some(mut sel) = sel else { return };
     let s = &sim.0;
     if let Some(id) = std::env::var("BC_SELECT_BUILDING").ok().and_then(|v| v.parse::<u64>().ok()) {
-        if let Some(h) = hud.as_mut().filter(|h| std::env::var_os("BC_DETAILS").is_some() && h.page() != Some(crate::hud::Page::Works(sim::buildings::BuildingId(id)))) {
-            h.overlay = Some(crate::hud::Overlay::Page(crate::hud::Page::Works(sim::buildings::BuildingId(id))));
+        let bid = sim::buildings::BuildingId(id);
+        if let Some(h) = hud.as_mut().filter(|h| std::env::var_os("BC_DETAILS").is_some() && h.detail() != Some(crate::hud::Detail::Works(bid))) {
+            h.overlay = Some(crate::hud::Overlay::Ledger(crate::hud::LedgerView::works(bid)));
         }
-        let want = crate::flow::Selection::Site(sim::buildings::BuildingId(id));
+        let want = crate::flow::Selection::Site(bid);
         if *sel != want {
             *sel = want;
         }
@@ -309,8 +325,8 @@ pub(super) fn select_debug(sim: Res<crate::state::Sim>, sel: Option<ResMut<crate
                 hud.select(&mut sel, w);
             }
             if let crate::flow::Selection::Beaver(id) = w {
-                if std::env::var_os("BC_DETAILS").is_some() && hud.page() != Some(crate::hud::Page::Beaver(id)) {
-                    hud.overlay = Some(crate::hud::Overlay::Page(crate::hud::Page::Beaver(id)));
+                if std::env::var_os("BC_DETAILS").is_some() && hud.detail() != Some(crate::hud::Detail::Beaver(id)) {
+                    hud.overlay = Some(crate::hud::Overlay::Ledger(crate::hud::LedgerView::beaver(id)));
                 }
             }
         } else if *sel != w {

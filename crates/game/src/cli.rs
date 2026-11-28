@@ -9,6 +9,7 @@ pub struct Cli {
     pub seed: u64,
     pub map: Option<String>,
     pub cam: String,
+    pub cam_set: bool,
     pub screenshot: Option<PathBuf>,
     pub frames: u32,
     pub sandbox: bool,
@@ -20,7 +21,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
-        let mut cli = Cli { seed: 1, map: None, cam: "iso".into(), screenshot: None, frames: DEFAULT_FRAMES, sandbox: false, sandbox_script: None, colony_script: None, report_dir: None, load: None };
+        let mut cli = Cli { seed: 1, map: None, cam: "iso".into(), cam_set: false, screenshot: None, frames: DEFAULT_FRAMES, sandbox: false, sandbox_script: None, colony_script: None, report_dir: None, load: None };
         let mut it = args.into_iter();
         while let Some(arg) = it.next() {
             let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} requires a value"));
@@ -42,6 +43,7 @@ impl Cli {
                 }
                 "--cam" => {
                     cli.cam = value("--cam")?;
+                    cli.cam_set = true;
                     if crate::camera::preset(&cli.cam).is_none() {
                         return Err(format!("--cam: unknown preset '{}'", cli.cam));
                     }

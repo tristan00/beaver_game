@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 mod actions;
+mod basin_panel;
 mod canal_panel;
 mod colony;
 mod costs;
@@ -24,7 +25,6 @@ mod works;
 mod world;
 
 pub(crate) use ui::{font, ACCENT, BAD, BARK, FAINT, GOOD, INK, MUTED, PANEL, WARN, WATER};
-pub(crate) use words::job_icon;
 pub(crate) use world::Hover;
 pub use crate::build_logic::LinePlan;
 
@@ -58,42 +58,65 @@ pub(crate) const REMOVE_ARM_SECS: f32 = 3.0;
 pub const POP_SECS: f32 = 2.4;
 pub const NOTICE_SECS: f32 = 7.0;
 pub const JOURNAL_KEPT: usize = 200;
+const UI_DESIGN_WIDTH: f32 = 1600.0;
 const UI_DESIGN_HEIGHT: f32 = 900.0;
+const UI_FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/FiraSans-Regular.ttf");
+const UI_FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/FiraSans-Bold.ttf");
 const SETTLE_AFTER_S: f32 = 0.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Tool { #[default] None, Building(BuildingKind), Dam, Canal, Harvest(Harvest), Opening(BuildingId, Opening) }
+pub enum Tool { #[default] None, Building(BuildingKind), Dam, Canal, Basin, Opening(BuildingId, Opening), PlantArea(BuildingId, sim::inventory::SeedlingSort) }
 
 impl Tool {
     pub fn of(kind: BuildingKind) -> Tool {
-        if kind.is_dam() { Tool::Dam } else if kind.is_canal() { Tool::Canal } else { Tool::Building(kind) }
+        if kind.is_dam() { Tool::Dam } else if kind.is_canal() { Tool::Canal } else if kind.is_basin() { Tool::Basin } else { Tool::Building(kind) }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Harvest { Gather, Cut }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Opening { Gate, Lock }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DamTab { #[default] Status, History }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColonyTab { Population, Jobs, Beavers, Run }
+pub enum ColonyTab { Work, Ponds, Families, Pairing }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WorksTab { #[default] Dams, Canals, Rafts, Buildings, Upkeep }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LedgerTab { Charts, Dams, Canals, Buildings, Stores, Upkeep }
+pub enum LedgerTab { Beavers, Lodges, Ponds, Works, Stores, Charts, Run }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Span { Season, Year, #[default] All }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum BeaverCol { #[default] Family, Name, Age, Job, Doing, Skill, Pace }
+pub enum BeaverCol { #[default] Family, Pond, Name, Age, Job, Doing, Pace }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BeaverStatusFilter { #[default] All, Free, Unmated, Leaders, Traited, Distress }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct BeaverFilter {
+    pub pond: Option<sim::ponds::PondId>,
+    pub status: BeaverStatusFilter,
+}
+impl BeaverFilter {
+    pub fn active(self) -> bool { self.pond.is_some() || self.status != BeaverStatusFilter::All }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page { Beaver(BeaverId), Lodge(BuildingId), Works(BuildingId) }
+pub enum Detail { Beaver(BeaverId), Candidate(sim::society::RequestId), Lodge(BuildingId), Works(BuildingId) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Overlay { Colony(ColonyTab), Ledger(LedgerTab), Page(Page) }
+pub struct LedgerView { pub tab: LedgerTab, pub detail: Option<Detail> }
+impl LedgerView {
+    pub const fn tab(tab: LedgerTab) -> Self { Self { tab, detail: None } }
+    pub const fn beaver(id: BeaverId) -> Self { Self { tab: LedgerTab::Beavers, detail: Some(Detail::Beaver(id)) } }
+    pub const fn candidate(id: sim::society::RequestId) -> Self { Self { tab: LedgerTab::Beavers, detail: Some(Detail::Candidate(id)) } }
+    pub const fn lodge(id: BuildingId) -> Self { Self { tab: LedgerTab::Lodges, detail: Some(Detail::Lodge(id)) } }
+    pub const fn works(id: BuildingId) -> Self { Self { tab: LedgerTab::Works, detail: Some(Detail::Works(id)) } }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overlay { Colony(ColonyTab), Ledger(LedgerView) }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Msg { pub icon: Option<(Icon, Color)>, pub icon2: Option<(Icon, Color)>, pub text: String }
 
 #[derive(Resource, Default)]
 pub struct HudState {
     pub open_badge: Option<String>,
+    pub build_cat: Option<sim::content::BuildCategory>,
     pub tool: Tool,
     pub drag_from: Option<Cell>,
     pub grab: Option<(BuildingId, Cell)>,
@@ -107,14 +130,22 @@ pub struct HudState {
     pub dam_tab: DamTab,
     pub gate_sel: Option<(BuildingId, Cell)>,
     pub remove_armed: Option<(BuildingId, f32)>,
+    pub exile_armed: Option<(BeaverId, f32)>,
+    pub selected_pond: sim::ponds::PondId,
+    pub pair_pick: Option<BeaverId>,
+    pub migrate_pick: Option<sim::colony::FamilyId>,
     pub dam_ghost: Option<(BuildingId, f64, Vec<Cell>)>,
     pub msg: Option<Msg>,
     idle_cursor: usize,
     pub overlay: Option<Overlay>,
     pub kin: kin::KinFilter,
-    pub back: Vec<Page>,
+    pub back: Vec<LedgerView>,
     pub span: Span,
+    pub works_tab: WorksTab,
     pub sort: (BeaverCol, bool),
+    pub beaver_filter: BeaverFilter,
+    pub ledger_pond: Option<sim::ponds::PondId>,
+    pub only_empty_lodges: bool,
     pub peek: Option<BeaverId>,
     pub journal_open: bool,
     pub paths_only: Option<Option<Job>>,
@@ -129,11 +160,11 @@ pub struct HudState {
 }
 
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum MapLens { #[default] World, Water, Forest, Elevation, Deposits, Paths }
+pub enum MapLens { #[default] World, Water, Forest, Elevation, Deposits, Paths, Rafts }
 
 impl MapLens {
     pub fn code(self) -> u8 {
-        match self { MapLens::World | MapLens::Paths => 0, MapLens::Water => 1, MapLens::Forest => 3, MapLens::Elevation => 4, MapLens::Deposits => crate::terrain_render::DEPOSIT_LENS }
+        match self { MapLens::World | MapLens::Paths => 0, MapLens::Water => 1, MapLens::Forest => 3, MapLens::Elevation => 4, MapLens::Deposits => crate::terrain_render::DEPOSIT_LENS, MapLens::Rafts => crate::terrain_render::RAFT_LENS }
     }
 }
 
@@ -148,7 +179,7 @@ pub struct Pops(pub Vec<Pop>);
 #[derive(Clone, Debug)]
 pub struct Notice { pub icons: Vec<(Icon, Color)>, pub text: String, pub born: f32, pub day: f64, pub focus: Option<NoticeAt> }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NoticeAt { Beaver(BeaverId), Building(BuildingId), Spot((f32, f32)), Wolf(Option<(f32, f32)>) }
+pub enum NoticeAt { Beaver(BeaverId), Building(BuildingId), Spot((f32, f32)), Wolf(Option<(f32, f32)>), Pond(sim::ponds::PondId) }
 #[derive(Resource, Default)]
 pub struct Notices(pub Vec<Notice>, pub f64);
 #[derive(Resource, Default)]
@@ -185,6 +216,7 @@ pub enum HudAction {
     Pause,
     Speed(Speed),
     Pick(BuildingKind),
+    BuildCategory(sim::content::BuildCategory),
     CancelTool,
     GrowDam(BuildingId, sim::DamGrowth),
     Opening(BuildingId, Opening),
@@ -205,6 +237,18 @@ pub enum HudAction {
     Pin(Selection),
     ClosePanel(Selection, bool),
     RemoveSite(BuildingId, bool),
+    SelectPond(sim::ponds::PondId),
+    PickPair(Option<BeaverId>),
+    PickMigrate(Option<sim::colony::FamilyId>),
+    ExileBeaver(BeaverId),
+    BeaverFilter(BeaverFilter),
+    LedgerPond(Option<sim::ponds::PondId>),
+    ToggleEmptyLodges,
+    WorksTab(WorksTab),
+    ManagePond(sim::ponds::PondId),
+    OpenWorks(BuildingId),
+    OpenRafts,
+    DrawPlantArea(BuildingId, sim::inventory::SeedlingSort),
 }
 
 pub fn reset_for_new_game(world: &mut World) {
@@ -223,19 +267,20 @@ impl HudState {
         self.corners.clear();
     }
     fn finish_placement(&mut self) { self.set_tool(Tool::None); }
-    pub fn page(&self) -> Option<Page> { match self.overlay { Some(Overlay::Page(p)) => Some(p), _ => None } }
     pub fn colony(&self) -> Option<ColonyTab> { match self.overlay { Some(Overlay::Colony(t)) => Some(t), _ => None } }
-    pub fn ledger(&self) -> Option<LedgerTab> { match self.overlay { Some(Overlay::Ledger(t)) => Some(t), _ => None } }
+    pub fn ledger(&self) -> Option<LedgerView> { match self.overlay { Some(Overlay::Ledger(v)) => Some(v), _ => None } }
+    pub fn detail(&self) -> Option<Detail> { self.ledger().and_then(|v| v.detail) }
     pub fn opening(&self) -> Option<(BuildingId, Opening)> { match self.tool { Tool::Opening(id, o) => Some((id, o)), _ => None } }
     pub fn is_busy(&self, sel: Selection, lens: MapLens, welcome: bool) -> bool {
-        welcome || self.tool != Tool::None || self.overlay.is_some()
+        welcome || self.tool != Tool::None || self.build_cat.is_some() || self.overlay.is_some()
             || self.open_badge.is_some() || self.journal_open || self.follow.is_some()
             || sel != Selection::None || !self.selected.is_empty() || lens != MapLens::World
     }
     pub fn dismiss_top(&mut self, sel: &mut Selection, lens: &mut MapLens, welcome: &mut bool) {
         if *welcome { *welcome = false; }
         else if self.tool != Tool::None { self.set_tool(Tool::None); }
-        else if self.page().is_some() { self.page_back(); }
+        else if self.build_cat.is_some() { self.build_cat = None; }
+        else if !self.back.is_empty() { self.page_back(); }
         else if self.overlay.is_some() { self.overlay = None; }
         else if self.open_badge.is_some() { self.open_badge = None; }
         else if self.journal_open { self.journal_open = false; }
@@ -272,13 +317,17 @@ impl HudState {
     }
     pub(crate) fn set_overlay(&mut self, o: Option<Overlay>) {
         match o {
-            Some(Overlay::Page(p)) => {
-                if let Some(now) = self.page().filter(|now| *now != p) {
-                    self.back.push(now);
+            Some(Overlay::Ledger(next)) => {
+                if next.detail.is_none() {
+                    self.back.clear();
+                } else if let Some(prev) = self.ledger().filter(|p| *p != next) {
+                    self.back.push(prev);
                     if self.back.len() > 16 { self.back.remove(0); }
                 }
-                if matches!(p, Page::Beaver(_)) && self.page() != Some(p) { self.kin = kin::KinFilter::All; }
-                self.overlay = Some(Overlay::Page(p));
+                if matches!(next.detail, Some(Detail::Beaver(_))) && self.detail() != next.detail {
+                    self.kin = kin::KinFilter::All;
+                }
+                self.overlay = Some(Overlay::Ledger(next));
             }
             other => {
                 self.back.clear();
@@ -287,9 +336,16 @@ impl HudState {
         }
     }
     pub(crate) fn page_back(&mut self) {
-        let next = self.back.pop();
-        if matches!(next, Some(Page::Beaver(_))) && self.page() != next { self.kin = kin::KinFilter::All; }
-        self.overlay = next.map(Overlay::Page);
+        if let Some(next) = self.back.pop() {
+            if matches!(next.detail, Some(Detail::Beaver(_))) && self.detail() != next.detail {
+                self.kin = kin::KinFilter::All;
+            }
+            self.overlay = Some(Overlay::Ledger(next));
+        } else if let Some(lv) = self.ledger().filter(|v| v.detail.is_some()) {
+            self.overlay = Some(Overlay::Ledger(LedgerView::tab(lv.tab)));
+        } else {
+            self.overlay = None;
+        }
     }
     fn say(&mut self, icon: Option<(Icon, Color)>, icon2: Option<(Icon, Color)>, text: impl Into<String>) {
         self.msg = Some(Msg { icon, icon2, text: text.into() });
@@ -420,9 +476,8 @@ pub struct ActiveLens(pub MapLens);
 pub struct HudSet;
 
 fn load_ui_font(mut fonts: ResMut<Assets<Font>>) {
-    for path in ["C:/Windows/Fonts/bahnschrift.ttf", "/System/Library/Fonts/Supplemental/Futura.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"] {
-        if let Ok(bytes) = std::fs::read(path) { let _ = fonts.insert(Handle::<Font>::default().id(), Font::from_bytes(bytes)); return; }
-    }
+    let _ = fonts.insert(Handle::<Font>::default().id(), Font::from_bytes(UI_FONT_REGULAR.to_vec()));
+    let _ = fonts.insert(ui::BOLD_FONT.id(), Font::from_bytes(UI_FONT_BOLD.to_vec()));
 }
 
 fn env_lens() -> Option<MapLens> {
@@ -431,6 +486,7 @@ fn env_lens() -> Option<MapLens> {
         Ok("height") => Some(MapLens::Elevation),
         Ok("deposits") => Some(MapLens::Deposits),
         Ok("paths") => Some(MapLens::Paths),
+        Ok("rafts") => Some(MapLens::Rafts),
         _ => None,
     }
 }
@@ -464,7 +520,8 @@ impl Plugin for HudPlugin {
 
 fn fit_ui_scale(windows: Query<&Window, With<bevy::window::PrimaryWindow>>, menu: Option<Res<crate::menu::Menu>>, mut scale: ResMut<UiScale>) {
     let Ok(w) = windows.single() else { return };
-    let want = (w.height() / UI_DESIGN_HEIGHT).max(1.0) * menu.map_or(1.0, |m| m.ui_scale);
+    let fit = (w.width() / UI_DESIGN_WIDTH).min(w.height() / UI_DESIGN_HEIGHT).clamp(0.72, 2.5);
+    let want = fit * menu.map_or(1.0, |m| m.ui_scale);
     if (scale.0 - want).abs() > 0.005 { scale.0 = want; }
 }
 
@@ -566,6 +623,17 @@ fn refresh_panels(
             }
         }
     }
+    let ponds = sim::ponds::list(s);
+    let has_home = s.colony.beavers.iter().any(|b| sim::ponds::pond_of_beaver(s, b.id) == sim::ponds::PondId::HOME);
+    if ponds.is_empty() {
+        hud.selected_pond = sim::ponds::PondId::HOME;
+    } else if hud.selected_pond == sim::ponds::PondId::HOME {
+        if !has_home {
+            hud.selected_pond = ponds[0].id;
+        }
+    } else if !ponds.iter().any(|p| p.id == hud.selected_pond) {
+        hud.selected_pond = if has_home { sim::ponds::PondId::HOME } else { ponds[0].id };
+    }
     let problems = sim::hud::problems(s);
     last.0 = problems.clone();
     let ctx = panels::Ctx {
@@ -582,7 +650,7 @@ fn refresh_panels(
             _ if !founded => Vec::new(),
             Panel::Strip => panels::strip(&ctx),
             Panel::Calendar => panels::calendar(&ctx),
-            Panel::Right if ctx.hud.page().is_some() => Vec::new(),
+            Panel::Right if ctx.hud.ledger().is_some() => Vec::new(),
             Panel::Right => panels::right(&ctx),
             Panel::Rail if matches!(ctx.hud.tool, Tool::None | Tool::Opening(_, _)) => panels::rail(&ctx),
             Panel::Rail => Vec::new(),
@@ -590,10 +658,7 @@ fn refresh_panels(
             Panel::Minimap => panels::minimap(&ctx),
             Panel::Colony => match ctx.hud.overlay {
                 Some(Overlay::Colony(tab)) => colony::screen(&ctx, tab),
-                Some(Overlay::Ledger(tab)) => ledger::screen(&ctx, tab),
-                Some(Overlay::Page(Page::Beaver(id))) => life::screen(&ctx, id),
-                Some(Overlay::Page(Page::Lodge(id))) => family::screen(&ctx, id),
-                Some(Overlay::Page(Page::Works(id))) => costs::screen(&ctx, id),
+                Some(Overlay::Ledger(view)) => ledger::screen(&ctx, view),
                 None => Vec::new(),
             },
             Panel::Journal => journal::screen(&ctx),
@@ -666,7 +731,54 @@ fn refresh_fast(
 fn sync_lens(keys: Res<ButtonInput<KeyCode>>, lens: Res<MapLens>, hud: Res<HudState>, mut active: ResMut<ActiveLens>) {
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     let shown = env_lens().unwrap_or_else(|| {
-        if alt || matches!(hud.tool, Tool::Dam | Tool::Canal) { MapLens::Water } else { *lens }
+        if alt || matches!(hud.tool, Tool::Dam | Tool::Canal | Tool::Basin) { MapLens::Water } else { *lens }
     });
     if active.0 != shown { active.0 = shown; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_category_dismiss_order() {
+        let mut h = HudState::default();
+        let (mut sel, mut lens, mut welcome) = (Selection::None, MapLens::World, false);
+        h.build_cat = Some(sim::content::BuildCategory::Waterworks);
+        h.set_tool(Tool::Basin);
+        assert!(h.is_busy(sel, lens, welcome));
+        h.dismiss_top(&mut sel, &mut lens, &mut welcome);
+        assert_eq!(h.tool, Tool::None);
+        assert_eq!(h.build_cat, Some(sim::content::BuildCategory::Waterworks));
+        h.dismiss_top(&mut sel, &mut lens, &mut welcome);
+        assert_eq!(h.build_cat, None);
+        assert!(!h.is_busy(sel, lens, welcome));
+    }
+
+    #[test]
+    fn ledger_navigation_and_back_stack() {
+        let mut h = HudState::default();
+        let (mut sel, mut lens, mut welcome) = (Selection::None, MapLens::World, false);
+        let list = LedgerView::tab(LedgerTab::Beavers);
+        let b1 = LedgerView::beaver(BeaverId(1));
+        let l1 = LedgerView::lodge(BuildingId(2));
+
+        h.set_overlay(Some(Overlay::Ledger(list)));
+        h.set_overlay(Some(Overlay::Ledger(b1)));
+        h.set_overlay(Some(Overlay::Ledger(l1)));
+        assert_eq!(h.detail(), Some(Detail::Lodge(BuildingId(2))));
+        assert_eq!(h.back, vec![list, b1]);
+
+        h.dismiss_top(&mut sel, &mut lens, &mut welcome);
+        assert_eq!(h.ledger(), Some(b1));
+        h.dismiss_top(&mut sel, &mut lens, &mut welcome);
+        assert_eq!(h.ledger(), Some(list));
+        h.dismiss_top(&mut sel, &mut lens, &mut welcome);
+        assert_eq!(h.overlay, None);
+
+        h.set_overlay(Some(Overlay::Ledger(b1)));
+        assert!(h.back.is_empty());
+        h.dismiss_top(&mut sel, &mut lens, &mut welcome);
+        assert_eq!(h.overlay, None);
+    }
 }

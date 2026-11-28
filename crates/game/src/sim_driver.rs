@@ -2,7 +2,7 @@ use crate::state::Sim;
 use bevy::prelude::*;
 
 pub const FIXED_DT_DAYS: f32 = sim::STEP_DAYS;
-pub const BASE_DAYS_PER_SECOND: f32 = 1.0 / 30.0;
+pub const BASE_DAYS_PER_SECOND: f32 = 1.0 / 5.0;
 pub const MAX_STEPS_PER_FRAME: u32 = 64;
 const FRAME_SIM_BUDGET_S: f32 = 0.012;
 const FAST_FRAME_SIM_BUDGET_S: f32 = 0.030;
@@ -19,9 +19,9 @@ impl Speed {
     pub fn multiplier(self) -> f32 {
         match self {
             Speed::X1 => 1.0,
-            Speed::X2 => 24.0,
-            Speed::X3 => 120.0,
-            Speed::X4 => 180.0,
+            Speed::X2 => 4.0,
+            Speed::X3 => 20.0,
+            Speed::X4 => 30.0,
         }
     }
 
@@ -111,9 +111,16 @@ impl SimClock {
     fn advance_presentation(&mut self, real_dt: f64, latest: f64) {
         let shown = self.presentation_days.get_or_insert(latest);
         if !self.paused && real_dt.is_finite() && real_dt > 0.0 {
+            let dt = real_dt.min(0.25);
             let rate = BASE_DAYS_PER_SECOND as f64 * self.speed.multiplier() as f64;
-            let behind = (latest - *shown - FIXED_DT_DAYS as f64).max(0.0);
-            *shown = (*shown + real_dt.min(0.25) * rate + behind * (real_dt * 4.0).min(1.0)).min(latest);
+            let lag = (FIXED_DT_DAYS as f64 + rate * 0.075).min(latest);
+            let error = latest - *shown - lag;
+            let step = if error >= 0.0 {
+                dt * rate + error * (dt * 4.0).min(1.0)
+            } else {
+                dt * rate * (1.0 + (error / lag.max(1e-9)).max(-0.25))
+            };
+            *shown = (*shown + step).min(latest);
         }
         self.acc_days = (*shown - latest + FIXED_DT_DAYS as f64).clamp(0.0, FIXED_DT_DAYS as f64);
     }

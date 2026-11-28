@@ -62,7 +62,7 @@ struct WaterChunks {
     material: Handle<WaterMaterial>,
 }
 
-fn style_for(p: &Palette) -> WaterStyle {
+fn style_for(p: &Palette, flow_t: f32) -> WaterStyle {
     let lin = |c: [f32; 3]| {
         let l = crate::palette::display_linear(c);
         Vec4::new(l[0], l[1], l[2], 1.0)
@@ -72,15 +72,15 @@ fn style_for(p: &Palette) -> WaterStyle {
         deep: lin(crate::palette::mix(SURFACE_DEEP, crate::palette::WATER_DEEP, 0.15)),
         foam: lin(crate::palette::FOAM),
         ice: lin(p.ice),
-        look: Vec4::new(WATER_DEEP_M, WATER_FILM_ALPHA, WATER_DEEP_ALPHA, (p.winter * 1.5).clamp(0.0, 1.0)),
+        look: Vec4::new(WATER_DEEP_M, WATER_FILM_ALPHA, WATER_DEEP_ALPHA, flow_t),
     }
 }
 
-const SURFACE_SHALLOW: [f32; 3] = [0.32, 0.68, 0.72];
-const SURFACE_DEEP: [f32; 3] = [0.13, 0.40, 0.55];
-const WATER_DEEP_M: f32 = 0.6;
-const WATER_FILM_ALPHA: f32 = 0.72;
-const WATER_DEEP_ALPHA: f32 = 0.93;
+const SURFACE_SHALLOW: [f32; 3] = [0.24, 0.58, 0.64];
+const SURFACE_DEEP: [f32; 3] = [0.12, 0.39, 0.54];
+const WATER_DEEP_M: f32 = 0.85;
+const WATER_FILM_ALPHA: f32 = 0.24;
+const WATER_DEEP_ALPHA: f32 = 0.92;
 
 #[derive(Resource, Clone)]
 pub struct SharedWater(pub Handle<WaterMaterial>);
@@ -101,26 +101,39 @@ pub fn water_sheet(corners: [Vec3; 4], depth: f32, ice: f32) -> Mesh {
 fn setup_water(mut commands: Commands, sim: Res<Sim>, season: Res<Season>, mut water: ResMut<WaterChunks>, mut materials: ResMut<Assets<WaterMaterial>>) {
     water.material = materials.add(WaterMaterial {
         base: StandardMaterial { base_color: Color::WHITE, alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.3, reflectance: 0.06, cull_mode: None, ..default() },
-        extension: style_for(&Palette::at(season.phase)),
+        extension: style_for(&Palette::at(season.phase), 0.0),
     });
     commands.insert_resource(SharedWater(water.material.clone()));
     let (cols, rows) = chunk_dims(&sim.0);
     water.slots = (0..cols * rows).map(|_| WSlot::default()).collect();
 }
 
-fn update_water_style(season: Res<Season>, water: Res<WaterChunks>, mut materials: ResMut<Assets<WaterMaterial>>, mut last: Local<Option<u32>>) {
-    let bucket = (season.phase * 400.0) as u32;
-    if *last == Some(bucket) {
-        return;
+fn update_water_style(
+    time: Res<Time>,
+    clock: Option<Res<crate::sim_driver::SimClock>>,
+    season: Res<Season>,
+    water: Res<WaterChunks>,
+    mut materials: ResMut<Assets<WaterMaterial>>,
+    mut last: Local<Option<u32>>,
+    mut flow_t: Local<f32>,
+) {
+    let paused = clock.as_ref().is_some_and(|c| c.paused);
+    if !paused {
+        *flow_t = (*flow_t + time.delta_secs()).rem_euclid(10_000.0);
     }
-    *last = Some(bucket);
+    let bucket = (season.phase * 400.0) as u32;
     if let Some(mut m) = materials.get_mut(&water.material) {
-        m.extension = style_for(&Palette::at(season.phase));
+        if *last != Some(bucket) {
+            *last = Some(bucket);
+            m.extension = style_for(&Palette::at(season.phase), *flow_t);
+        } else if !paused {
+            m.extension.look.w = *flow_t;
+        }
     }
 }
 
 fn hide_water_under_lens(active: Option<Res<crate::hud::ActiveLens>>, mut q: Query<&mut Visibility, With<WaterSurface>>) {
-    let hide = active.is_some_and(|l| l.0 == crate::hud::MapLens::Water);
+    let hide = active.is_some_and(|l| matches!(l.0, crate::hud::MapLens::Water | crate::hud::MapLens::Rafts));
     let want = if hide { Visibility::Hidden } else { Visibility::Inherited };
     for mut v in &mut q {
         v.set_if_neq(want);
@@ -159,15 +172,10 @@ fn clip_poly(poly: &[WV]) -> Vec<WV> {
     out
 }
 
-fn shows_water(s: &SimState, x: i32, y: i32) -> f32 {
-    let h = at(&s.water.depth, x, y);
-    (h > SHOW_MIN_M && !s.water.lone_film(x, y)) as i32 as f32
-}
+const WET_EDGE: f32 = 0.225;
+const EDGE_M: f32 = 1.2;
+const DIAG_LEVEL_M: f32 = 0.6;
 
-const WET_EDGE: f32 = 0.3;
-const EDGE_M: f32 = 0.4;
-
-use sim::water::SHOW_MIN_M;
 use crate::seasonal::smooth as smooth_step;
 const SURFACE_LIFT: f32 = 0.01;
 
@@ -274,8 +282,8 @@ impl WaterField {
                 if let Some(c) = cells[(j * n + i) as usize].as_mut() { c.1 = [sum[0] / k, sum[1] / k]; }
             }
         }
-        let shown = Field::new(cx, cy, |x, y| shows_water(s, x, y));
-        let wet = Field::new(cx, cy, |x, y| 0.4 * shown.get(x, y) + 0.15 * (shown.get(x - 1, y) + shown.get(x + 1, y) + shown.get(x, y - 1) + shown.get(x, y + 1)));
+        let shown = Field::new(cx, cy, |x, y| s.water.shown(x, y) as i32 as f32);
+        let wet = blur_field(&shown, cx, cy);
         WaterField { x0, y0, n, cells, wet }
     }
 
@@ -306,12 +314,24 @@ fn water_sample(s: &SimState, field: &WaterField, x: f32, y: f32, step: usize) -
         let w = if step == 1 { field.cell(s, ix, iy) } else { vertex_water(s, ix, iy, step as i32) };
         return (w, w.is_some());
     }
+    let c = [
+        field.cell(s, ix, iy),
+        field.cell(s, ix + 1, iy),
+        field.cell(s, ix, iy + 1),
+        field.cell(s, ix + 1, iy + 1),
+    ];
+    let diag_ok = |a: CellWater, b: CellWater, d: f32| match (a, b) {
+        (Some(wa), Some(wb)) => d <= 0.35 && (wa.0 - wb.0).abs() < DIAG_LEVEL_M,
+        _ => false,
+    };
+    let on_diag = diag_ok(c[0], c[3], (u - v).abs()) || diag_ok(c[1], c[2], (u + v - 1.0).abs());
     let (mut level, mut vx, mut vy, mut white, mut ice, mut total) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     let mut all_wet = true;
-    for dy in 0..=1 { for dx in 0..=1 {
+    for (k, w) in c.into_iter().enumerate() {
+        let (dx, dy) = (k & 1, k >> 1);
         let weight = (if dx == 0 { 1.0 - u } else { u }) * (if dy == 0 { 1.0 - v } else { v });
         if weight <= 0.0 { continue; }
-        if let Some(w) = field.cell(s, ix + dx, iy + dy) {
+        if let Some(w) = w {
             level += w.0 * weight;
             vx += w.1[0] * weight;
             vy += w.1[1] * weight;
@@ -321,8 +341,8 @@ fn water_sample(s: &SimState, field: &WaterField, x: f32, y: f32, step: usize) -
         } else {
             all_wet = false;
         }
-    } }
-    ((total > 0.0).then(|| (level / total, [vx / total, vy / total], white / total, ice / total)), total > 0.0 && all_wet)
+    }
+    ((total > 0.0).then(|| (level / total, [vx / total, vy / total], white / total, ice / total)), total > 0.0 && (all_wet || on_diag))
 }
 
 pub fn build_water_mesh(s: &SimState, cx: usize, cy: usize, step: usize) -> Option<Mesh> {
@@ -380,7 +400,8 @@ pub fn build_water_mesh(s: &SimState, cx: usize, cy: usize, step: usize) -> Opti
             let ground = bare + at(&s.water.dam_height, x.round() as i32, y.round() as i32);
             let level = if all_wet { level.max(ground + SHOWN_ABOVE_GROUND_M) } else { level };
             let depth = if level.is_finite() { level - ground } else { -1.0 };
-            let edge = depth.min((field.wet.bilinear(x, y) - WET_EDGE) * EDGE_M);
+            let (wx_s, wy_s) = ground_field.warped(x, y);
+            let edge = depth.min((field.wet.bicubic(wx_s, wy_s).clamp(0.0, 1.0) - WET_EDGE) * EDGE_M);
             let (wx, wz) = ((x + GRID_OFFSET - s.height.width() as f32 / 2.0) * CELL_SIZE, (y + GRID_OFFSET - s.height.height() as f32 / 2.0) * CELL_SIZE);
             let shown = if level.is_finite() { level } else { ground - 1.0 };
             let depth = depth.min(edge.max(0.0) * 6.0);
@@ -490,7 +511,12 @@ fn update_water_chunks(
     let Some(campos) = cam.iter().next().map(|t| t.translation) else { return };
     let (cols, rows) = chunk_dims(&sim.0);
     if water.slots.len() != cols * rows {
-        return;
+        for slot in water.slots.drain(..) {
+            if let Some(e) = slot.entity { commands.entity(e).despawn(); }
+        }
+        water.slots = (0..cols * rows).map(|_| WSlot::default()).collect();
+        *settled = None;
+        *cursor = 0;
     }
     let s = &sim.0;
     let mut budget = if *first { 10 } else { usize::MAX };

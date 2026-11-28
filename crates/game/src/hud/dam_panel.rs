@@ -59,9 +59,8 @@ enum Fix {
 }
 
 fn status(s: &sim::SimState, id: BuildingId, d: &Dam, o: &Offers) -> (&'static str, Color, &'static str, Fix) {
-    let builders = sim::agents::builders_on(s, id);
     let building = sim::dams::has_work_for(s, id, false);
-    if building && builders == 0 {
+    if building && !works::has_builders(s, id) {
         return ("No builders", WARN, "Work is waiting and no builder is on it", Fix::Assign);
     }
     if building {
@@ -135,7 +134,7 @@ fn side_cut(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, state: (&str, Color, &
         _ => None,
     };
     let crest = gate.map_or(ground + sim::dams::built(s, cell), |g| g.top);
-    let pond = d.pond.as_ref();
+    let pond = d.pond.as_ref().filter(|p| p.level.is_finite() && p.bottom.is_finite());
     let level = pond.map(|p| p.level);
     let fall = sim::dams::drop(s, d);
     let below = match (level, fall) {
@@ -284,6 +283,9 @@ fn footer(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, fix: Fix) {
         face_button(c.s, r, id);
         works::pause_button(r, c.s, id);
         r.spacer();
+        if d.pond.is_some() {
+            r.pebble(Icon::Drop, 12.0, HudAction::ManagePond(sim::ponds::PondId::of_dam(id)), Peb::Idle).tip(Tip::name("Pond jobs & leader"));
+        }
         super::costs::page_button(c, r, id);
         works::remove_button(c, r, id);
     });
@@ -294,8 +296,10 @@ fn history(u: &mut Ui, d: &Dam) {
         u.icon(Icon::Hourglass, 14.0, MUTED).tip(Tip::name("No days recorded yet"));
         return;
     }
-    let low = d.history.iter().map(|h| h.level).fold(f32::INFINITY, f32::min);
-    let high = d.history.iter().map(|h| h.level).fold(f32::NEG_INFINITY, f32::max).max(low + 0.05);
+    let low = d.history.iter().map(|h| h.level).filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min);
+    let high = d.history.iter().map(|h| h.level).filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+    if !low.is_finite() || !high.is_finite() { return; }
+    let high = high.max(low + 0.05);
     let flow_top = d.history.iter().map(|h| h.inflow.max(h.outflow)).fold(0.0, f32::max).max(1e-3);
     let (n, max) = (d.history.len(), sim::dams::HISTORY_DAYS);
     works::history_row(u, Icon::Gauge, WATER, "Pond level", n, max, d.history.iter().map(|h| (h.level - low) / (high - low)));

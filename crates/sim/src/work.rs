@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::buildings::{Amount, BuildingId, BuildingKind, Good};
 use crate::colony::BeaverId;
+use crate::inventory::SeedlingSort;
 use crate::jobs::Job;
 use crate::water::Cell;
 
@@ -127,17 +128,46 @@ pub enum WorkError {
     InvalidAmount,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Nursery {
+    pub areas: [Option<Area>; 3],
+    pub priority: SeedlingSort,
+}
+
+impl Default for Nursery {
+    fn default() -> Self {
+        Self { areas: [None; 3], priority: SeedlingSort::Tree }
+    }
+}
+
+impl Nursery {
+    pub fn area(&self, s: SeedlingSort) -> Option<Area> {
+        self.areas[s.index()]
+    }
+    pub fn order(&self) -> [SeedlingSort; 3] {
+        match self.priority {
+            SeedlingSort::Tree => [SeedlingSort::Tree, SeedlingSort::Land, SeedlingSort::Water],
+            SeedlingSort::Land => [SeedlingSort::Land, SeedlingSort::Tree, SeedlingSort::Water],
+            SeedlingSort::Water => [SeedlingSort::Water, SeedlingSort::Tree, SeedlingSort::Land],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Work {
     pub places: Vec<Workplace>,
     pub balanced: BTreeSet<BuildingId>,
     pub fills: BTreeSet<BuildingId>,
+    #[serde(default)]
+    pub nurseries: BTreeMap<BuildingId, Nursery>,
     pub supplies: Option<Cell>,
     pub piles: crate::piles::Piles,
-    pub shore_limits: BTreeMap<crate::jobs::Job, u16>,
 }
 
 impl Work {
+    pub fn nursery(&self, b: BuildingId) -> Nursery {
+        self.nurseries.get(&b).copied().unwrap_or_default()
+    }
     pub fn place(&self, b: BuildingId) -> Option<&Workplace> {
         self.places.iter().find(|p| p.building == b)
     }
@@ -237,7 +267,7 @@ impl Work {
         Ok(())
     }
     fn balance_from_the_start(&mut self, b: BuildingId, kind: BuildingKind) {
-        if kind.balances() {
+        if kind.balances() || kind.balances_rafts() {
             self.balanced.insert(b);
         }
     }

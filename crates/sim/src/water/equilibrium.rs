@@ -65,6 +65,10 @@ pub(super) struct Equilibrium {
     seeding: bool,
     #[serde(skip)]
     lake_orders: Vec<LakeOrder>,
+    #[serde(skip)]
+    row_bits: Vec<u64>,
+    #[serde(skip)]
+    dirty_rows: Vec<u64>,
     pend: Vec<f64>,
     inq: Vec<bool>,
     vstamp: Vec<u64>,
@@ -118,7 +122,7 @@ fn next_build() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-clone_split!(Equilibrium, built, built { zbed, recv, key, slope, own_of, pit_leaf, outlet, lake_cells, deps, dcells, dbeds, dprefix }, moving { version, n, own, slow, full, lvl, dirty, wet_deps, wet_flag, store, wet, pools, pool_of, carry, heap, seeds, seeds_asked, seeds_prev, seeding, pend, inq, vstamp, s0, iacc, oacc, touched, dstamp, dfwd, dcnt, crests, dinq, lake_roots, stamp, dt, last_dt, fresh, written, wmark, fx, fy, cx, cy, faces_x, faces_y, prev_x, prev_y }, scratch { lake_orders });
+clone_split!(Equilibrium, built, built { zbed, recv, key, slope, own_of, pit_leaf, outlet, lake_cells, deps, dcells, dbeds, dprefix }, moving { version, n, own, slow, full, lvl, dirty, wet_deps, wet_flag, store, wet, pools, pool_of, carry, heap, seeds, seeds_asked, seeds_prev, seeding, pend, inq, vstamp, s0, iacc, oacc, touched, dstamp, dfwd, dcnt, crests, dinq, lake_roots, stamp, dt, last_dt, fresh, written, wmark, fx, fy, cx, cy, faces_x, faces_y, prev_x, prev_y }, scratch { lake_orders, row_bits, dirty_rows });
 
 #[derive(Clone, Debug, Default)]
 struct LakeOrder {
@@ -839,13 +843,18 @@ impl Equilibrium {
             if own_of[i] != NONE {
                 continue;
             }
-            let mut roots: Vec<u32> = neighbours8(n, i)
-                .filter(|&j| own_of[j] != NONE)
-                .map(|j| deps[own_of[j] as usize].root)
-                .collect();
-            roots.sort_unstable();
-            roots.dedup();
-            for r in roots {
+            let mut roots = [0u32; 8];
+            let mut nroots = 0usize;
+            for j in neighbours8(n, i) {
+                if own_of[j] != NONE {
+                    let r = deps[own_of[j] as usize].root;
+                    if !roots[..nroots].contains(&r) {
+                        roots[nroots] = r;
+                        nroots += 1;
+                    }
+                }
+            }
+            for &r in &roots[..nroots] {
                 let sp = deps[r as usize].spill;
                 if sp.is_finite() && (zz[i] as f64 - sp).abs() <= RIM_TOL as f64 {
                     rims[r as usize].push((ord(zz[i]), i as u32));
@@ -1230,7 +1239,6 @@ impl Equilibrium {
             }
         }
         self.wet.sort_unstable();
-        self.wet.dedup();
         self.wet_deps.retain(|&d| {
             let keep = self.own[d as usize] > 0.0;
             if !keep {
@@ -1338,7 +1346,8 @@ impl Equilibrium {
         if x < 0.0 {
             if lake.is_finite() && fwd == 0.0 {
                 let l = self.level(d);
-                let q = super::WEIR as f64 * b * (lake - l).max(0.0).powf(1.5);
+                let dh = (lake - l).max(0.0);
+                let q = super::WEIR as f64 * b * dh * dh.sqrt();
                 let v = (q * dt).min(-x);
                 if v > 0.0 {
                     w.books.sources += v;
@@ -1351,8 +1360,9 @@ impl Equilibrium {
         let c = super::WEIR as f64 * b * dt;
         let mut hd = (x / a).min((x / c).powf(2.0 / 3.0));
         for _ in 0..30 {
-            let f = a * hd + c * hd.powf(1.5) - x;
-            let df = a + 1.5 * c * hd.max(1.0e-12).sqrt();
+            let s = hd.max(0.0).sqrt();
+            let f = a * hd + c * hd * s - x;
+            let df = a + 1.5 * c * s.max(1.0e-6);
             let next = (hd - f / df).max(0.0);
             if (next - hd).abs() < 1.0e-12 {
                 hd = next;
@@ -1608,23 +1618,35 @@ impl Equilibrium {
             let dep = &self.deps[t];
             if dep.parent == NONE && dep.spill.is_finite() && l > dep.spill {
                 let q = if self.dstamp[t] == self.stamp { self.dfwd[t] / self.dt_last() } else { 0.0 };
-                let rim = dep.rim.clone();
-                let wet: Vec<u32> = rim.into_iter().filter(|&c| l > w.z[c as usize] as f64).collect();
-                let qc = q / (wet.len() as f64 * w.cell_m as f64);
-                for &c in &wet {
-                    let c = c as usize;
-                    self.write(w, c, l - w.z[c] as f64);
-                    let mut dir = (0.0, 0.0);
-                    let near: Vec<usize> = neighbours8(n, c)
-                        .filter(|&j| self.own_of[j] != NONE && self.deps[self.own_of[j] as usize].root as usize == t)
-                        .collect();
-                    for &j in &near {
-                        let d = self.dir(j, c);
-                        dir.0 += d.0;
-                        dir.1 += d.1;
-                        self.flux(j, qc / near.len() as f64, d);
+                let rim_len = dep.rim.len();
+                let mut wet_n = 0usize;
+                for ri in 0..rim_len {
+                    let c = self.deps[t].rim[ri] as usize;
+                    if l > w.z[c] as f64 { wet_n += 1; }
+                }
+                if wet_n > 0 {
+                    let qc = q / (wet_n as f64 * w.cell_m as f64);
+                    for ri in 0..rim_len {
+                        let c = self.deps[t].rim[ri] as usize;
+                        if l <= w.z[c] as f64 { continue; }
+                        self.write(w, c, l - w.z[c] as f64);
+                        let mut dir = (0.0, 0.0);
+                        let mut near = [0usize; 8];
+                        let mut nnear = 0usize;
+                        for j in neighbours8(n, c) {
+                            if self.own_of[j] != NONE && self.deps[self.own_of[j] as usize].root as usize == t {
+                                near[nnear] = j;
+                                nnear += 1;
+                            }
+                        }
+                        for &j in &near[..nnear] {
+                            let d = self.dir(j, c);
+                            dir.0 += d.0;
+                            dir.1 += d.1;
+                            self.flux(j, qc / nnear as f64, d);
+                        }
+                        self.flux(c, qc, dir);
                     }
-                    self.flux(c, qc, dir);
                 }
             }
         }
@@ -1644,9 +1666,16 @@ impl Equilibrium {
             let exit = pool.exit as usize;
             let to = self.recv[exit];
             if q > 0.0 && to != NONE {
-                let near: Vec<usize> = neighbours8(n, exit).filter(|&j| self.pool_of[j] == k as u32 && l > w.z[j] as f64).collect();
-                for &j in &near {
-                    self.flux(j, q / near.len() as f64, self.dir(j, exit));
+                let mut near = [0usize; 8];
+                let mut nnear = 0usize;
+                for j in neighbours8(n, exit) {
+                    if self.pool_of[j] == k as u32 && l > w.z[j] as f64 {
+                        near[nnear] = j;
+                        nnear += 1;
+                    }
+                }
+                for &j in &near[..nnear] {
+                    self.flux(j, q / nnear as f64, self.dir(j, exit));
                 }
                 self.flux(exit, q, self.dir(exit, to as usize));
             }
@@ -1729,32 +1758,66 @@ impl Equilibrium {
         self.faces_x.clear();
         self.faces_y.clear();
         let _rows = crate::prof::scope("step/water/engine publish/faces and rows/row runs");
-        let mut span = vec![(u32::MAX, 0u32); n];
+        let wpr = n.div_ceil(64);
+        let dwords = n.div_ceil(64);
+        if self.row_bits.len() != n * wpr {
+            self.row_bits = vec![0u64; n * wpr];
+            self.dirty_rows = vec![0u64; dwords];
+        }
         let width = n as u32;
         let shift = width.is_power_of_two().then(|| width.trailing_zeros());
         for &c in &self.written {
-            let y = match shift { Some(s) => c >> s, None => c / width };
-            let x = c - y * width;
-            let row = &mut span[y as usize];
-            row.0 = row.0.min(x);
-            row.1 = row.1.max(x + 1);
+            let y = match shift { Some(s) => c >> s, None => c / width } as usize;
+            let x = c as usize - y * n;
+            self.row_bits[y * wpr + (x >> 6)] |= 1u64 << (x & 63);
+            self.dirty_rows[y >> 6] |= 1u64 << (y & 63);
         }
-        for (y, &(a, b)) in span.iter().enumerate() {
-            let row = &mut w.rows[y];
-            let mut run: Option<u32> = None;
-            for x in a..b.max(a) {
-                let wet = w.h[y * n + x as usize] > 0.0;
-                match (wet, run) {
-                    (true, None) => run = Some(x),
-                    (false, Some(s)) => {
-                        row.push((s, x));
-                        run = None;
+        for dw in 0..dwords {
+            let mut rmask = std::mem::take(&mut self.dirty_rows[dw]);
+            while rmask != 0 {
+                let ry = rmask.trailing_zeros() as usize;
+                rmask &= rmask - 1;
+                let y = (dw << 6) + ry;
+                let row = &mut w.rows[y];
+                let base = y * wpr;
+                let mut run: Option<u32> = None;
+                for kw in 0..wpr {
+                    let mut bits = std::mem::take(&mut self.row_bits[base + kw]);
+                    if bits == 0 {
+                        if let Some(s) = run.take() {
+                            row.push((s, (kw << 6) as u32));
+                        }
+                        continue;
                     }
-                    _ => {}
+                    let xbase = (kw << 6) as u32;
+                    if bits == u64::MAX {
+                        if run.is_none() { run = Some(xbase); }
+                        continue;
+                    }
+                    let mut bit = 0u32;
+                    while bits != 0 {
+                        let z = bits.trailing_zeros();
+                        if z > 0 {
+                            if let Some(s) = run.take() {
+                                row.push((s, xbase + bit));
+                            }
+                            bit += z;
+                            bits >>= z;
+                        }
+                        let o = bits.trailing_ones();
+                        if run.is_none() { run = Some(xbase + bit); }
+                        bit += o;
+                        if o == 64 { bits = 0; } else { bits >>= o; }
+                        if bit < 64 {
+                            if let Some(s) = run.take() {
+                                row.push((s, xbase + bit));
+                            }
+                        }
+                    }
                 }
-            }
-            if let Some(s) = run {
-                row.push((s, b));
+                if let Some(s) = run {
+                    row.push((s, n as u32));
+                }
             }
         }
     }

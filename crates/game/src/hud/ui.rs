@@ -4,7 +4,7 @@ use crate::icons::{icon_node, Icon, Icons};
 pub use crate::skins::Skin;
 use bevy::prelude::*;
 use bevy::sprite::{BorderRect, SliceScaleMode, TextureSlicer};
-use bevy::text::{FontSize, FontWeight};
+use bevy::text::{FontSize, FontSource, FontWeight};
 use bevy::ui::widget::NodeImageMode;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::PrimaryWindow;
@@ -50,8 +50,15 @@ pub mod ts {
     }
 }
 
+pub const BOLD_FONT: Handle<Font> = bevy::asset::uuid_handle!("9f3b1e5a-4b2c-4f88-a7d3-12c9f7e045b1");
+
 pub fn font(size: f32, bold: bool) -> TextFont {
-    TextFont { font_size: FontSize::Px(ts::snap(size)), weight: if bold { FontWeight::BOLD } else { FontWeight::NORMAL }, ..default() }
+    TextFont {
+        font: if bold { FontSource::Handle(BOLD_FONT) } else { FontSource::default() },
+        font_size: FontSize::Px(ts::snap(size)),
+        weight: if bold { FontWeight::BOLD } else { FontWeight::NORMAL },
+        ..default()
+    }
 }
 
 pub fn page_area(mut panel: VNode, fill: bool) -> VNode {

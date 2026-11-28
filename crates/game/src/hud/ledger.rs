@@ -1,42 +1,77 @@
 use super::colony::{doing, token_px};
-use super::panels::{status_line, Ctx};
+use super::panels::{good_tip, stage_icon, status_line, Ctx};
 use super::ui::*;
 use super::words::*;
-use super::{BeaverCol, HudAction, LedgerTab, NoticeAt, Overlay, Span};
+use super::{BeaverCol, BeaverFilter, BeaverStatusFilter, Detail, HudAction, LedgerTab, LedgerView, NoticeAt, Overlay, Span, WorksTab};
 use crate::icons::Icon;
 use bevy::prelude::*;
 use sim::buildings::{BuildingKind, Good};
-use sim::colony::Beaver;
+use sim::colony::{Beaver, Stage};
 
-pub const LEDGER_W: f32 = 640.0;
 const BARS: usize = 60;
 const CHART_W: f32 = 272.0;
 const CHART_H: f32 = 52.0;
 
-pub fn screen(c: &Ctx, tab: LedgerTab) -> Vec<VNode> {
-    let tabs = [
-        (LedgerTab::Charts, Icon::Ledger, "Charts"),
-        (LedgerTab::Dams, building_icon(BuildingKind::dam()), "Dams"),
-        (LedgerTab::Canals, building_icon(BuildingKind::canal()), "Canals"),
-        (LedgerTab::Buildings, Icon::Building, "Buildings"),
+fn tabs() -> [(LedgerTab, Icon, &'static str); 7] {
+    [
+        (LedgerTab::Beavers, Icon::Beaver, "Beavers"),
+        (LedgerTab::Lodges, Icon::Home, "Lodges"),
+        (LedgerTab::Ponds, Icon::Drop, "Ponds"),
+        (LedgerTab::Works, Icon::Building, "Works"),
         (LedgerTab::Stores, building_icon(BuildingKind::store_for(sim::dams::material()).unwrap_or(BuildingKind::home())), "Stores"),
-        (LedgerTab::Upkeep, Icon::Hammer, "Upkeep"),
-    ];
-    Ui::book_shell(
-        LEDGER_W,
+        (LedgerTab::Charts, Icon::Ledger, "Charts"),
+        (LedgerTab::Run, Icon::Hourglass, "Run"),
+    ]
+}
+
+fn tab_label(t: LedgerTab) -> &'static str {
+    tabs().into_iter().find(|x| x.0 == t).map_or("", |x| x.2)
+}
+
+fn back_label(s: &sim::SimState, v: LedgerView) -> String {
+    match v.detail {
+        Some(d) => super::life::detail_name(s, d),
+        None => tab_label(v.tab).into(),
+    }
+}
+
+pub fn screen(c: &Ctx, view: LedgerView) -> Vec<VNode> {
+    let show_span = view.detail.is_none()
+        && (matches!(view.tab, LedgerTab::Charts | LedgerTab::Run)
+            || (view.tab == LedgerTab::Works && matches!(c.hud.works_tab, WorksTab::Dams | WorksTab::Canals)));
+    Ui::full_page_shell(
         |r| {
-            for (t, icon, name) in tabs { r.pebble(icon, 16.0, HudAction::Overlay(Some(Overlay::Ledger(t))), if t == tab { Peb::On } else { Peb::Idle }).tip(Tip::name(name)); }
+            for (t, icon, name) in tabs() {
+                let on = t == view.tab;
+                r.small_button(Some(icon), Some(name), Some(HudAction::Overlay(Some(Overlay::Ledger(LedgerView::tab(t))))), Tip::name(name), if on { Small::On } else { Small::Idle });
+            }
             r.spacer();
-            if matches!(tab, LedgerTab::Charts | LedgerTab::Dams | LedgerTab::Canals) { span_chips(c, r); }
-            r.close_button(HudAction::Overlay(None), true);
+            if show_span {
+                span_chips(c, r);
+            }
+            if let Some(&prev) = c.hud.back.last() {
+                r.back_button(&back_label(c.s, prev));
+            } else if view.detail.is_some() {
+                r.back_button(tab_label(view.tab));
+            }
+            r.close_button(HudAction::Overlay(None), c.hud.back.is_empty());
         },
-        |body| match tab {
-            LedgerTab::Charts => charts(c, body),
-            LedgerTab::Dams => dams(c, body),
-            LedgerTab::Canals => canals(c, body),
-            LedgerTab::Buildings => buildings(c, body),
-            LedgerTab::Stores => super::colony::stores(c, body),
-            LedgerTab::Upkeep => super::costs::upkeep_tab(c, body),
+        |u| match view.detail {
+            Some(Detail::Beaver(id)) => super::life::body(c, u, id),
+            Some(Detail::Candidate(id)) => super::life::candidate_body(c, u, id),
+            Some(Detail::Lodge(id)) => super::family::body(c, u, id),
+            Some(Detail::Works(id)) => super::costs::body(c, u, id),
+            None => {
+                u.node(Node { width: Val::Percent(100.0), flex_grow: 1.0, min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(10.0), ..default() }, |body| match view.tab {
+                    LedgerTab::Beavers => beavers_tab(c, body),
+                    LedgerTab::Lodges => lodges_tab(c, body),
+                    LedgerTab::Ponds => ponds_tab(c, body),
+                    LedgerTab::Works => works_tab(c, body),
+                    LedgerTab::Stores => stores_tab(c, body),
+                    LedgerTab::Charts => charts(c, body),
+                    LedgerTab::Run => run_tab(c, body),
+                }).scroll_y();
+            }
         },
     )
 }
@@ -111,10 +146,80 @@ fn wrap_grid(u: &mut Ui, col_gap: f32, row_gap: f32, f: impl FnOnce(&mut Ui)) {
     u.node(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(col_gap), row_gap: Val::Px(row_gap), ..default() }, f);
 }
 
+fn pond_filter_bar(c: &Ctx, u: &mut Ui) {
+    let ponds = sim::ponds::list(c.s);
+    if ponds.len() <= 1 { return; }
+    u.row(5.0, |r| {
+        chip(r, "All ponds", c.hud.ledger_pond.is_none(), HudAction::LedgerPond(None));
+        for p in &ponds {
+            chip(r, &p.name, c.hud.ledger_pond == Some(p.id), HudAction::LedgerPond(Some(p.id)));
+        }
+    }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(4.0); });
+}
+
+fn ponds_tab(c: &Ctx, u: &mut Ui) {
+    let s = c.s;
+    let ponds = sim::ponds::list(s);
+    if ponds.is_empty() {
+        empty_badge(u, Icon::Drop, Some(Tip::name("No ponds yet").line("Build a dam to form a pond", "")));
+        return;
+    }
+    let staples: Vec<Good> = Good::all().filter(|&g| super::panels::staple(g)).collect();
+    u.row(8.0, |r| {
+        for (lbl, w) in [("Pond", 170.0), ("Water", 72.0), ("Pop / Cap", 110.0), ("Leader", 130.0)] {
+            r.text(lbl, 11.0, MUTED).style(move |n| n.width = Val::Px(w));
+        }
+        for &g in &staples {
+            r.node(Node { width: Val::Px(82.0), flex_shrink: 0.0, ..row_node(4.0) }, |h| {
+                h.icon(good_icon(g), 13.0, good_color(g));
+                h.text(g.name(), 11.0, MUTED);
+            });
+        }
+    });
+    u.rule();
+    u.col(3.0, |rows| {
+        for p in &ponds {
+            let ccol = if p.crowding >= sim::ponds::OVERCROWD_URGENT { BAD } else if p.crowding >= sim::ponds::OVERCROWD_WARN { WARN } else { GOOD };
+            let crowd_lbl = if p.crowding >= sim::ponds::OVERCROWD_WARN {
+                format!("{}/{:.0} (+{:.0}%)", p.population, p.capacity, p.crowding * 100.0)
+            } else {
+                format!("{}/{:.0}", p.population, p.capacity)
+            };
+            let row = rows.row(8.0, |r| {
+                let name = r.node(Node { width: Val::Px(170.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(6.0) }, |x| {
+                    x.icon(Icon::Drop, 14.0, WATER);
+                    x.bold(p.name.clone(), 12.0, INK);
+                });
+                if let Some(dam) = p.id.dam() {
+                    name.action(HudAction::OpenWorks(dam)).tip(Tip::name("Open dam details"));
+                }
+                r.text(format!("{}", p.water_cells), 12.0, MUTED).style(|n| n.width = Val::Px(72.0));
+                r.bold(crowd_lbl, 12.0, ccol).style(|n| n.width = Val::Px(110.0));
+                r.node(Node { width: Val::Px(130.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(4.0) }, |x| {
+                    match p.leader.and_then(|id| s.colony.beaver(id)) {
+                        Some(lb) => {
+                            x.bold(full_name(s, lb.id, &lb.name), 12.0, INK).action(HudAction::ManagePond(p.id)).tip(Tip::name("Change pond leader"));
+                        }
+                        None => { x.text("—", 12.0, MUTED).action(HudAction::ManagePond(p.id)).tip(Tip::name("Appoint pond leader")); }
+                    }
+                });
+                for &g in &staples {
+                    let (have, cap) = sim::ponds::pond_stock(s, p.id, g);
+                    let qty = if cap < 0.5 { format!("{}", have.round() as i64) } else { format!("{}/{}", have.round() as i64, cap.round() as i64) };
+                    r.text(qty, 12.0, if have > 0.5 || cap > 0.5 { INK } else { MUTED }).style(|n| n.width = Val::Px(82.0));
+                }
+                r.spacer();
+                r.pebble(Icon::Focus, 10.0, HudAction::GoTo(NoticeAt::Pond(p.id)), Peb::Idle).tip(Tip::name("Locate pond"));
+            });
+            row.node.height = Val::Px(26.0);
+        }
+    });
+}
+
 fn charts(c: &Ctx, u: &mut Ui) {
     let s = c.s;
     let Some(last) = s.ledger.colony.back() else {
-        u.row(6.0, |r| { r.icon(Icon::Hourglass, 16.0, MUTED); }).tip(Tip::name("The first day is not over yet"));
+        u.row(6.0, |r| { r.icon(Icon::Hourglass, 16.0, MUTED); r.text("The first day is not over yet", 12.0, MUTED); });
         return;
     };
     wrap_grid(u, 16.0, 12.0, |g| {
@@ -152,11 +257,11 @@ fn charts(c: &Ctx, u: &mut Ui) {
 
 fn tile(u: &mut Ui, icon: Icon, col: Color, value: String, name: &str) {
     u.col(3.0, |t| { t.icon(icon, 20.0, col); t.bold(value, 14.0, INK); })
-        .style(|n| { n.width = Val::Px(62.0); n.align_items = AlignItems::Center; })
+        .style(|n| { n.width = Val::Px(74.0); n.align_items = AlignItems::Center; })
         .tip(Tip::titled(Some((icon, col)), name));
 }
 
-pub(super) fn run(c: &Ctx, u: &mut Ui) {
+fn run_tab(c: &Ctx, u: &mut Ui) {
     let s = c.s;
     if !s.ledger.colony.is_empty() {
         wrap_grid(u, 16.0, 12.0, |g| {
@@ -167,30 +272,30 @@ pub(super) fn run(c: &Ctx, u: &mut Ui) {
         u.rule();
     }
     let (st, run) = (&s.colony.stats, &s.run);
-    wrap_grid(u, 8.0, 10.0, |r| {
+    wrap_grid(u, 10.0, 10.0, |r| {
         for (i, col, v, name) in [(Icon::Hourglass, MUTED, span(s.time_days), "Time"), (Icon::Kit, FUR, format!("{}", st.births), "Born in the colony"), (Icon::Walk, FUR, format!("{}", st.immigrants), "Came to join"), (Icon::Beaver, FUR, format!("{}", st.peak_population), "Most beavers at once"), (Icon::MoodBad, BAD, format!("{}", st.deaths), "Died"), (Icon::Back, MUTED, format!("{}", st.departures), "Left")] {
             tile(r, i, col, v, name);
         }
     });
     u.rule();
-    wrap_grid(u, 8.0, 10.0, |r| {
+    wrap_grid(u, 10.0, 10.0, |r| {
         for g in Good::all() { tile(r, good_icon(g), good_color(g), vol(s.buildings.stores.produced_total[g]), &format!("{} gathered", g.name())); }
         tile(r, good_icon(Good::seedling()), GOOD, format!("{}", s.ledger.planted.iter().sum::<u32>()), "Seedlings planted");
     });
     u.rule();
-    wrap_grid(u, 8.0, 10.0, |r| {
+    wrap_grid(u, 10.0, 10.0, |r| {
         tile(r, Icon::Raft, WATER, format!("{}", run.raft_trips), "Raft loads delivered");
         for g in Good::all().filter(|&g| run.raftd[g] > 0.0) { tile(r, good_icon(g), good_color(g), vol(run.raftd[g]), &format!("{} moved by raft", g.name())); }
     });
     u.rule();
-    wrap_grid(u, 8.0, 10.0, |r| {
+    wrap_grid(u, 10.0, 10.0, |r| {
         for k in BuildingKind::all() { tile(r, building_icon(k), INK, format!("{}", run.built_of(k)), &format!("{} built", k.spec().name.as_str())); }
         tile(r, Icon::Lock, INK, format!("{}", run.locks), "Locks built");
         tile(r, Icon::Drop, WATER, vol(run.peak_water), "Most water held behind dams (m³)");
     });
 }
 
-pub(super) fn span_chips(c: &Ctx, r: &mut Ui) {
+fn span_chips(c: &Ctx, r: &mut Ui) {
     for (sp, label, name) in [(Span::Season, "90d", "Last season"), (Span::Year, "1y", "Last year"), (Span::All, "All", "Everything")] {
         chip(r, label, c.hud.span == sp, HudAction::Span(sp)).tip(Tip::name(name));
     }
@@ -207,32 +312,81 @@ fn paced_job(s: &sim::SimState, b: &Beaver) -> Option<sim::colony::Job> {
 pub(super) fn pace(s: &sim::SimState, b: &Beaver) -> Option<(f32, Tip)> {
     let wf = sim::agents::work_factors(b, paced_job(s, b)?);
     let mut tip = Tip::name("Pace").with_value(times(wf.total()));
-    for (name, f) in [("Skill", wf.skill_x), ("Mood", wf.mood_x), ("Health", wf.health_x), ("Rest", wf.rest_x), ("Age", wf.age_x)] {
+    for (name, f) in [("Skill", wf.skill_x), ("Traits & aura", wf.trait_x), ("Mood", wf.mood_x), ("Health", wf.health_x), ("Rest", wf.rest_x), ("Age", wf.age_x)] {
         if (f - 1.0).abs() > 0.005 { tip = tip.line(name, times(f)); }
     }
     Some((wf.total(), tip))
 }
 
-const COLS: [(Option<BeaverCol>, Icon, &str, f32); 12] = [
-    (None, Icon::Beaver, "", 22.0), (Some(BeaverCol::Name), Icon::Beaver, "Name", 140.0), (Some(BeaverCol::Age), Icon::Hourglass, "Age (years)", 34.0),
-    (Some(BeaverCol::Family), Icon::Home, "Family", 120.0), (Some(BeaverCol::Job), Icon::Jobs, "Job", 26.0), (Some(BeaverCol::Doing), Icon::Walk, "Doing now", 26.0),
-    (Some(BeaverCol::Skill), Icon::Hammer, "Skill at this job", 64.0), (None, Icon::MoodGood, "Mood", 42.0), (None, Icon::Health, "Health", 42.0),
-    (None, Icon::Idle, "Rest", 42.0), (None, Icon::Kit, "Age: the young work at a share", 42.0), (Some(BeaverCol::Pace), Icon::Fast2, "Pace: every factor together", 46.0),
-];
+fn matches_filter(s: &sim::SimState, b: &Beaver, f: BeaverFilter) -> bool {
+    let pid = sim::ponds::pond_of_beaver(s, b.id);
+    if f.pond.is_some_and(|p| p != pid) { return false; }
+    match f.status {
+        BeaverStatusFilter::All => true,
+        BeaverStatusFilter::Free => b.can_work() && !b.resting && !sim::jobs::is_busy(s, b.id),
+        BeaverStatusFilter::Unmated => b.stage == Stage::Adult && b.mate.is_none(),
+        BeaverStatusFilter::Leaders => pid.dam().is_some() && s.ponds.leaders.get(&pid) == Some(&b.id),
+        BeaverStatusFilter::Traited => !b.epithets.is_empty(),
+        BeaverStatusFilter::Distress => b.health < 0.65 || b.mood < 0.45 || b.needs.food < 0.25 || b.needs.warmth < 0.25,
+    }
+}
 
-pub(super) fn beavers(c: &Ctx, u: &mut Ui) {
-    let (s, (col, desc)) = (c.s, c.hud.sort);
+fn beavers_tab(c: &Ctx, u: &mut Ui) {
+    let (s, (col, desc), f) = (c.s, c.hud.sort, c.hud.beaver_filter);
+    let ponds = sim::ponds::list(s);
+    let show_pond = !ponds.is_empty();
+
+    let pending = s.society.pending();
+    if !pending.is_empty() {
+        u.row(8.0, |r| {
+            r.icon(Icon::Beaver, 15.0, ACCENT);
+            r.bold("Asking to join:", 12.0, ACCENT);
+            for req in pending {
+                let lbl = format!("{} ({:.0}d)", sim::deeds::beaver_full_name(&req.candidate), sim::society::Society::days_to_answer(req, s.time_days));
+                r.small_button(Some(Icon::Journal), Some(&lbl), Some(HudAction::Overlay(Some(Overlay::Ledger(LedgerView::candidate(req.id))))), Tip::name("Inspect candidate"), Small::On);
+            }
+        }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(4.0); });
+        u.rule();
+    }
+
+    u.row(5.0, |r| {
+        for (sf, lbl) in [
+            (BeaverStatusFilter::All, "All"),
+            (BeaverStatusFilter::Free, "Free"),
+            (BeaverStatusFilter::Unmated, "Unmated"),
+            (BeaverStatusFilter::Leaders, "Leaders"),
+            (BeaverStatusFilter::Traited, "Traited"),
+            (BeaverStatusFilter::Distress, "Distress"),
+        ] {
+            if sf == BeaverStatusFilter::Leaders && !show_pond { continue; }
+            chip(r, lbl, f.status == sf, HudAction::BeaverFilter(BeaverFilter { status: sf, ..f }));
+        }
+        if ponds.len() > 1 {
+            r.add(VNode::new(Node { width: Val::Px(10.0), ..default() }));
+            chip(r, "All ponds", f.pond.is_none(), HudAction::BeaverFilter(BeaverFilter { pond: None, ..f }));
+            for p in &ponds {
+                chip(r, &p.name, f.pond == Some(p.id), HudAction::BeaverFilter(BeaverFilter { pond: Some(p.id), ..f }));
+            }
+        }
+        if f.active() {
+            r.spacer();
+            chip(r, "Clear", false, HudAction::BeaverFilter(BeaverFilter::default()));
+        }
+    }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(4.0); });
+    u.rule();
+
     let family = |b: &Beaver| s.colony.family(b.family).map(|f| f.name.clone()).unwrap_or_default();
+    let pond_name = |b: &Beaver| sim::ponds::pond_name(s, sim::ponds::pond_of_beaver(s, b.id));
     let role_word = |b: &Beaver| super::inspect::job(s, b).2;
     let key_f = |b: &Beaver| match col {
         BeaverCol::Age => b.age_days,
-        BeaverCol::Skill => paced_job(s, b).map_or(-1.0, |j| b.skills[j]),
         BeaverCol::Pace => paced_job(s, b).map_or(-1.0, |j| sim::agents::work_factors(b, j).total()),
         _ => 0.0,
     };
-    let mut list: Vec<&Beaver> = s.colony.beavers.iter().collect();
+    let mut list: Vec<&Beaver> = s.colony.beavers.iter().filter(|b| matches_filter(s, b, f)).collect();
     list.sort_by(|a, b| {
         let o = match col {
+            BeaverCol::Pond => pond_name(a).cmp(&pond_name(b)).then(family(a).cmp(&family(b))).then(b.age_days.total_cmp(&a.age_days)),
             BeaverCol::Name => a.name.cmp(&b.name),
             BeaverCol::Family => family(a).cmp(&family(b)).then(b.age_days.total_cmp(&a.age_days)),
             BeaverCol::Job => role_word(a).cmp(role_word(b)),
@@ -241,10 +395,30 @@ pub(super) fn beavers(c: &Ctx, u: &mut Ui) {
         };
         (if desc { o.reverse() } else { o }).then(a.id.0.cmp(&b.id.0))
     });
-    u.row(4.0, |r| {
-        for (sort, icon, name, w) in COLS {
-            let v = r.node(Node { width: Val::Px(w), flex_shrink: 0.0, ..row_node(2.0) }, |h| {
-                if !name.is_empty() { h.icon(icon, 14.0, if sort == Some(col) { INK } else { MUTED }); }
+
+    let mut cols: Vec<(Option<BeaverCol>, Icon, &str, f32)> = vec![
+        (None, Icon::Beaver, "", 24.0),
+        (Some(BeaverCol::Name), Icon::Beaver, "Name", 160.0),
+    ];
+    if show_pond {
+        cols.push((Some(BeaverCol::Pond), Icon::Drop, "Pond", 130.0));
+    }
+    cols.extend([
+        (Some(BeaverCol::Age), Icon::Hourglass, "Age", 46.0),
+        (Some(BeaverCol::Family), Icon::Home, "Family", 120.0),
+        (Some(BeaverCol::Job), Icon::Jobs, "Job", 96.0),
+        (Some(BeaverCol::Doing), Icon::Walk, "Doing", 32.0),
+        (None, Icon::Check, "Traits", 160.0),
+        (Some(BeaverCol::Pace), Icon::Fast2, "Pace", 56.0),
+    ]);
+
+    u.row(6.0, |r| {
+        for &(sort, icon, name, w) in &cols {
+            let v = r.node(Node { width: Val::Px(w), flex_shrink: 0.0, ..row_node(3.0) }, |h| {
+                if !name.is_empty() {
+                    h.icon(icon, 13.0, if sort == Some(col) { INK } else { MUTED });
+                    if w >= 46.0 { h.text(name, 11.0, if sort == Some(col) { INK } else { MUTED }); }
+                }
                 if sort == Some(col) { h.icon(if desc { Icon::Down } else { Icon::Up }, 9.0, ACCENT); }
             });
             if !name.is_empty() { v.tip(Tip::name(name)); }
@@ -253,40 +427,257 @@ pub(super) fn beavers(c: &Ctx, u: &mut Ui) {
     });
     u.rule();
     u.col(2.0, |rows| {
-        for b in &list { beaver_row(c, rows, b, &family(b)); }
+        for b in &list { beaver_row(c, rows, b, &family(b), show_pond); }
     });
+    if list.is_empty() {
+        u.text("No beavers match.", 12.0, MUTED);
+    }
     u.rule();
-    u.row(8.0, |r| { r.icon(Icon::Beaver, 14.0, MUTED); r.bold(format!("{}", list.len()), 12.0, MUTED); });
+    u.row(8.0, |r| {
+        r.icon(Icon::Beaver, 14.0, MUTED);
+        r.bold(format!("{} / {} beavers", list.len(), s.colony.population()), 12.0, MUTED);
+    });
 }
 
-fn beaver_row(c: &Ctx, u: &mut Ui, b: &Beaver, family: &str) {
+fn trait_summary(b: &Beaver) -> (String, Color) {
+    if !b.epithets.is_empty() {
+        let top = b.epithets.iter().max_by_key(|e| e.tier()).unwrap();
+        let col = if top.tier() >= 4 { ACCENT } else { GOOD };
+        let txt = if b.epithets.len() > 1 { format!("{} (+{})", top.word, b.epithets.len() - 1) } else { top.word.clone() };
+        return (txt, col);
+    }
+    if !b.genetic_traits.is_empty() {
+        let names: Vec<&str> = b.genetic_traits.iter().map(|t| t.name()).collect();
+        return (names.join(", "), MUTED);
+    }
+    ("—".into(), MUTED)
+}
+
+fn beaver_row(c: &Ctx, u: &mut Ui, b: &Beaver, family: &str, show_pond: bool) {
     let s = c.s;
-    let cell = |i: usize| Node { width: Val::Px(COLS[i].3), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(3.0) };
-    let (role, (job_i, job_col, job_name, _), (icon, icon_col, word), paced, wf) = (sim::jobs::role_of(s, b.id), super::inspect::job(s, b), super::inspect::activity(s, b), pace(s, b), paced_job(s, b).map(|j| sim::agents::work_factors(b, j)));
-    let row = u.row(4.0, |r| {
-        r.node(Node { justify_content: JustifyContent::Center, ..cell(0) }, |t| { t.token(Icon::Beaver, token_px(b.stage) * 0.75, Some(doing(s, b))); });
-        r.node(cell(1), |x| { x.bold(full_name(s, b.id, &b.name), 12.0, INK); });
-        r.node(cell(2), |x| { x.text(format!("{:.1}", b.age_years()), 12.0, INK); });
-        r.node(cell(3), |x| { x.text(family, 12.0, MUTED); });
-        r.node(cell(4), |x| { x.icon(job_i, 15.0, job_col); }).tip(Tip::name("Job").line(job_name, ""));
-        r.node(cell(5), |x| { x.icon(icon, 15.0, icon_col); }).tip(Tip::name("Doing now").line(word, ""));
-        let mut skills = Tip::name("Skills");
-        for j in sim::colony::Job::all() { skills.push(TipLine::new(j.row().skill.as_str(), format!("{:.0}%", b.skills[j] * 100.0)).color(if Some(j) == role { ACCENT } else { INK })); }
-        r.node(cell(6), |x| match wf {
-            Some(wf) => { x.ticks(wf.skill, 5, 34.0, 8.0, ACCENT); x.text(format!("{:.0}", wf.skill * 100.0), 11.0, INK); }
-            None => { x.text("-", 12.0, MUTED); }
-        }).tip(skills);
-        let factors = wf.map(|wf| [wf.mood_x, wf.health_x, wf.rest_x, wf.age_x]);
-        for (k, name) in ["Mood", "Health", "Rest", "Age"].into_iter().enumerate() {
-            let f = factors.map(|f| f[k]);
-            let v = r.node(cell(7 + k), |x| match f { Some(f) => { x.text(times(f), 11.0, factor_col(f)); } None => { x.text("-", 12.0, MUTED); } });
-            if let Some(f) = f { v.tip(Tip::name(name).with_value(times(f))); }
+    let cell = |w: f32| Node { width: Val::Px(w), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(4.0) };
+    let pid = sim::ponds::pond_of_beaver(s, b.id);
+    let is_leader = pid.dam().is_some() && s.ponds.leaders.get(&pid) == Some(&b.id);
+    let (role, (job_i, job_col, job_name, _), (icon, icon_col, word), paced) = (
+        sim::jobs::role_of(s, b.id),
+        super::inspect::job(s, b),
+        super::inspect::activity(s, b),
+        pace(s, b),
+    );
+    let (traits_lbl, traits_col) = trait_summary(b);
+    let mut skills = Tip::name(job_name);
+    for j in sim::colony::Job::all() {
+        skills.push(TipLine::new(j.row().skill.as_str(), format!("{:.0}%", b.skills[j] * 100.0)).color(if Some(j) == role { ACCENT } else { INK }));
+    }
+    let row = u.row(6.0, |r| {
+        r.node(Node { justify_content: JustifyContent::Center, ..cell(24.0) }, |t| { t.token(Icon::Beaver, token_px(b.stage) * 0.75, Some(doing(s, b))); });
+        r.node(cell(160.0), |x| {
+            x.bold(full_name(s, b.id, &b.name), 12.0, INK);
+            if is_leader { x.icon(Icon::Adult, 12.0, ACCENT).tip(Tip::name("Pond leader")); }
+        });
+        if show_pond {
+            r.node(cell(130.0), |x| {
+                x.text(sim::ponds::pond_name(s, pid), 11.0, if is_leader { ACCENT } else if pid.dam().is_some() { WATER } else { MUTED });
+            });
         }
-        let v = r.node(cell(11), |x| match &paced { Some((p, _)) => { x.bold(times(*p), 12.0, factor_col(*p)); } None => { x.text("-", 12.0, MUTED); } });
+        r.node(cell(46.0), |x| { x.text(format!("{:.1}", b.age_years()), 12.0, INK); });
+        r.node(cell(120.0), |x| { x.text(family, 11.0, MUTED); });
+        r.node(cell(96.0), |x| { x.icon(job_i, 14.0, job_col); x.text(job_name, 11.0, INK); }).tip(skills);
+        r.node(cell(32.0), |x| { x.icon(icon, 14.0, icon_col); }).tip(Tip::name(word));
+        r.node(cell(160.0), |x| { x.text(traits_lbl, 11.0, traits_col); });
+        let v = r.node(cell(56.0), |x| match &paced { Some((p, _)) => { x.bold(times(*p), 12.0, factor_col(*p)); } None => { x.text("—", 12.0, MUTED); } });
         if let Some((_, tip)) = paced { v.tip(tip); }
+        r.spacer();
+        r.pebble(Icon::Focus, 10.0, HudAction::GoTo(NoticeAt::Beaver(b.id)), Peb::Idle).tip(Tip::name("Locate"));
     });
-    row.node.height = Val::Px(22.0);
-    row.peek(b.id).action(HudAction::GoTo(NoticeAt::Beaver(b.id)));
+    row.node.height = Val::Px(24.0);
+    row.action(HudAction::Overlay(Some(Overlay::Ledger(LedgerView::beaver(b.id)))));
+}
+
+fn lodges_tab(c: &Ctx, u: &mut Ui) {
+    let s = c.s;
+    let show_pond = !sim::ponds::list(s).is_empty();
+    u.row(6.0, |r| {
+        pond_filter_bar(c, r);
+        chip(r, "Empty only", c.hud.only_empty_lodges, HudAction::ToggleEmptyLodges);
+    }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(4.0); });
+    u.rule();
+    let mut lodges: Vec<_> = s.buildings.buildings.iter()
+        .filter(|b| b.is_home_ready())
+        .filter(|b| c.hud.ledger_pond.is_none_or(|p| sim::ponds::pond_of_building(s, b.id) == p))
+        .filter(|b| !c.hud.only_empty_lodges || !s.colony.beavers.iter().any(|x| x.lodge == Some(b.id)))
+        .collect();
+    lodges.sort_by_key(|b| (sim::ponds::pond_of_building(s, b.id), b.id));
+    if lodges.is_empty() {
+        empty_badge(u, Icon::Home, Some(Tip::name("No lodges yet")));
+        return;
+    }
+    u.row(8.0, |r| {
+        r.text("Family / Lodge", 11.0, MUTED).style(|n| n.width = Val::Px(190.0));
+        if show_pond { r.text("Pond", 11.0, MUTED).style(|n| n.width = Val::Px(140.0)); }
+        r.text("Residents", 11.0, MUTED).style(|n| n.width = Val::Px(100.0));
+        r.text("Status", 11.0, MUTED).style(|n| n.width = Val::Px(140.0));
+        r.text("Condition", 11.0, MUTED).style(|n| n.width = Val::Px(90.0));
+    });
+    u.rule();
+    u.col(3.0, |rows| {
+        for b in &lodges {
+            let pid = sim::ponds::pond_of_building(s, b.id);
+            let mems: Vec<_> = s.colony.beavers.iter().filter(|x| x.lodge == Some(b.id)).collect();
+            let title = s.colony.lodge_family(b.id).and_then(|f| s.colony.family(f))
+                .map_or_else(|| format!("Empty lodge #{}", b.id.0), |f| format!("{} family", f.name));
+            let adults = mems.iter().filter(|x| x.stage == Stage::Adult).count();
+            let young = mems.len() - adults;
+            let preg = mems.iter().any(|x| x.pregnancy.is_some());
+            let cond = b.home_condition(&s.water.depth);
+            let row = rows.row(8.0, |r| {
+                r.node(Node { width: Val::Px(190.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(6.0) }, |x| {
+                    x.icon(Icon::Home, 15.0, if mems.is_empty() { MUTED } else { MUD });
+                    x.bold(title, 12.0, if mems.is_empty() { MUTED } else { INK });
+                });
+                if show_pond {
+                    r.text(sim::ponds::pond_name(s, pid), 12.0, if pid.dam().is_some() { WATER } else { MUTED }).style(|n| n.width = Val::Px(140.0));
+                }
+                r.bold(format!("{} / {}", mems.len(), sim::colony::LODGE_CAPACITY), 12.0, if mems.is_empty() { MUTED } else { INK }).style(|n| n.width = Val::Px(100.0));
+                let comp = if mems.is_empty() { "Available".into() } else if preg { format!("{adults}A · {young}Y · expecting") } else { format!("{adults}A · {young}Y") };
+                r.text(comp, 11.0, if preg { GOOD } else { MUTED }).style(|n| n.width = Val::Px(140.0));
+                r.node(Node { width: Val::Px(90.0), flex_shrink: 0.0, ..row_node(2.0) }, |x| { x.pips(cond, level_color(cond)); });
+                r.spacer();
+                r.pebble(Icon::Focus, 10.0, HudAction::GoTo(NoticeAt::Building(b.id)), Peb::Idle).tip(Tip::name("Locate"));
+            });
+            row.node.height = Val::Px(26.0);
+            row.action(HudAction::Overlay(Some(Overlay::Ledger(LedgerView::lodge(b.id)))));
+        }
+    });
+}
+
+fn works_tab(c: &Ctx, u: &mut Ui) {
+    u.row(5.0, |r| {
+        for (wt, lbl) in [(WorksTab::Dams, "Dams"), (WorksTab::Canals, "Canals"), (WorksTab::Rafts, "Rafts"), (WorksTab::Buildings, "Buildings"), (WorksTab::Upkeep, "Upkeep")] {
+            chip(r, lbl, c.hud.works_tab == wt, HudAction::WorksTab(wt));
+        }
+    });
+    u.rule();
+    match c.hud.works_tab {
+        WorksTab::Dams => dams_view(c, u),
+        WorksTab::Canals => canals_view(c, u),
+        WorksTab::Rafts => rafts_view(c, u),
+        WorksTab::Buildings => buildings_view(c, u),
+        WorksTab::Upkeep => super::costs::upkeep_tab(c, u),
+    }
+}
+
+fn rafts_view(c: &Ctx, u: &mut Ui) {
+    let s = c.s;
+    let landings: Vec<_> = s.buildings.buildings.iter().filter(|b| b.kind.docks_rafts()).collect();
+    let active_rafts = s.fleet.rafts.iter().filter(|r| r.hauler.is_some()).count();
+    let routes = sim::raft_landing::potential_routes(s);
+    u.row(10.0, |r| {
+        r.icon(Icon::Raft, 16.0, WATER);
+        r.bold(format!("{} landings · {}/{} rafts sailing · {} trips", landings.len(), active_rafts, s.fleet.rafts.len(), s.run.raft_trips), 14.0, INK);
+        r.spacer();
+        r.small_button(Some(Icon::Raft), Some("Rafts map (F6)"), Some(HudAction::SetLens(super::MapLens::Rafts)), Tip::name("Show raft routes and water depth on the map").key("F6"), Small::On);
+    });
+    if landings.is_empty() {
+        empty_badge(u, Icon::Raft, Some(Tip::name("No raft landings yet").key("P")));
+        return;
+    }
+    let moved: Vec<_> = Good::all().filter(|&g| s.run.raftd[g] > 0.5).collect();
+    if !moved.is_empty() {
+        u.row(10.0, |r| {
+            r.text("Moved:", 11.0, MUTED);
+            for g in moved {
+                r.row(4.0, |x| { x.icon(good_icon(g), 14.0, good_color(g)); x.bold(vol(s.run.raftd[g]), 12.0, INK); }).tip(Tip::name(format!("{} moved by raft", g.name())));
+            }
+        });
+    }
+    u.col(8.0, |cards| {
+        for (i, b) in landings.iter().enumerate() {
+            let pid = sim::ponds::pond_of_building(s, b.id);
+            let docks = if b.is_complete() { sim::raft_landing::docks(s, b) } else { Vec::new() };
+            let rafts: Vec<_> = s.fleet.rafts.iter().filter(|r| r.raft_landing == b.id).collect();
+            let linked: Vec<_> = landings.iter()
+                .filter(|o| o.id != b.id && o.is_complete() && b.is_complete() && sim::raft_landing::joined(s, b.id, o.id))
+                .collect();
+            let blocked: Vec<_> = routes.iter().filter(|rt| rt.from == b.id || rt.to == b.id).collect();
+            let bal = s.work.balanced.contains(&b.id);
+            let fill = s.work.fills.contains(&b.id);
+            cards.col(6.0, |k| {
+                k.row(8.0, |r| {
+                    r.icon(building_icon(b.kind), 18.0, WATER);
+                    r.bold(format!("Landing {} · {}", i + 1, sim::ponds::pond_name(s, pid)), 14.0, INK)
+                        .action(HudAction::GoTo(NoticeAt::Building(b.id))).tip(Tip::name("Inspect landing"));
+                    if !b.is_complete() {
+                        r.text("Under construction", 11.0, WARN);
+                    } else if docks.is_empty() {
+                        r.bold("No deep water", 11.0, WARN);
+                    } else {
+                        r.text(format!("{} linked", linked.len()), 11.0, if linked.is_empty() { MUTED } else { GOOD });
+                    }
+                    r.spacer();
+                    if b.is_complete() {
+                        r.pebble(Icon::Raft, 11.0, HudAction::Cmd(sim::Command::SetBalance { building: b.id, on: !bal }), if bal { Peb::Good } else { Peb::Idle })
+                            .tip(Tip::name(if bal { "Balancing ponds" } else { "Not balancing ponds" }).line(if bal { "Stop" } else { "Balance" }, ""));
+                        r.pebble(Icon::Up, 11.0, HudAction::Cmd(sim::Command::FillStore { store: b.id, on: !fill }), if fill { Peb::Good } else { Peb::Idle })
+                            .tip(Tip::name(if fill { "Filling from pond stores" } else { "Not filling" }).line(if fill { "Stop" } else { "Fill" }, ""));
+                    }
+                    r.pebble(Icon::Focus, 11.0, HudAction::GoTo(NoticeAt::Building(b.id)), Peb::Idle).tip(Tip::name("Locate"));
+                });
+                if b.is_complete() {
+                    if let Some(pl) = s.work.place(b.id).filter(|p| !p.slots.is_empty() && p.site.is_none()) {
+                        k.row(6.0, |r| {
+                            r.text("Rafters", 11.0, MUTED);
+                            for sl in &pl.slots {
+                                match sl.beaver.and_then(|w| s.colony.beaver(w)) {
+                                    Some(bv) => { r.token(Icon::Beaver, 18.0, Some(GOOD)).action(HudAction::GoTo(NoticeAt::Beaver(bv.id))).tip(Tip::titled(Some((stage_icon(bv.stage), INK)), bv.name.clone()).line(sl.role.name(), "")); }
+                                    None => { r.empty_token(18.0).tip(Tip::name("Nobody yet")); }
+                                }
+                            }
+                            r.pebble(Icon::Minus, 10.0, HudAction::Cmd(sim::Command::StaffBuilding { building: b.id, delta: -1 }), if pl.filled() > 0 { Peb::Idle } else { Peb::Faded }).tip(Tip::name("Free a beaver"));
+                            r.pebble(Icon::Plus, 10.0, HudAction::Cmd(sim::Command::StaffBuilding { building: b.id, delta: 1 }), if sim::jobs::add_beaver_check(s, b.id).is_ok() { Peb::Idle } else { Peb::Faded }).tip(super::add_beaver_tip(s, b.id));
+                            r.spacer();
+                            for g in Good::all().filter(|&g| sim::agents::accepts(b.kind, g)) {
+                                let amt = s.buildings.stores.stock_of(b.id, g);
+                                if amt >= 0.5 {
+                                    r.row(3.0, |x| { x.icon(good_icon(g), 13.0, good_color(g)); x.text(format!("{}", amt.round() as i64), 11.0, INK); }).tip(Tip::name(g.name()));
+                                }
+                            }
+                        });
+                    }
+                    for rf in &rafts {
+                        k.row(6.0, |r| {
+                            r.icon(Icon::Raft, 13.0, if rf.hauler.is_some() { GOOD } else { MUTED });
+                            match rf.hauler {
+                                Some(who) => {
+                                    let name = s.colony.beaver(who).map_or_else(|| "Rafter".into(), |x| x.name.clone());
+                                    r.bold(name, 11.0, INK).action(HudAction::GoTo(NoticeAt::Beaver(who)));
+                                    if let Some(sim::agents::Task::Raft { from, to, good, leg, .. }) = s.agents.get(who).map(|a| &a.task) {
+                                        let phase = match leg { 0..=2 => "Fetching", 3..=4 => "Delivering", _ => "Returning" };
+                                        r.icon(good_icon(*good), 13.0, good_color(*good));
+                                        r.text(format!("{phase} {} → {}", sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, *from)), sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, *to))), 11.0, MUTED);
+                                    }
+                                }
+                                None => { r.text(format!("Raft #{} · Docked", rf.id + 1), 11.0, MUTED); }
+                            }
+                        });
+                    }
+                    for rt in blocked {
+                        let other = if rt.from == b.id { rt.to } else { rt.from };
+                        let mut parts = Vec::new();
+                        if rt.shallow > 0 { parts.push(format!("{} shallow", rt.shallow)); }
+                        if rt.land > 0 { parts.push(format!("{} land", rt.land)); }
+                        if rt.locks > 0 { parts.push(format!("{} dam/lock", rt.locks)); }
+                        let why = if parts.is_empty() { "Blocked".into() } else { parts.join(", ") };
+                        k.row(6.0, |r| {
+                            r.icon(Icon::Blocked, 12.0, WARN);
+                            r.text(format!("To {}:", sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, other))), 11.0, MUTED);
+                            r.text(why, 11.0, WARN);
+                        });
+                    }
+                }
+            }).style(|n| n.padding = UiRect::all(Val::Px(10.0))).bg(Color::srgba(0.0, 0.0, 0.0, 0.16));
+        }
+    });
 }
 
 fn stat(r: &mut Ui, icon: Icon, col: Color, value: String, value_col: Color, tip: Tip) {
@@ -298,12 +689,12 @@ fn empty_badge(u: &mut Ui, icon: Icon, tip: Option<Tip>) {
     if let Some(t) = tip { r.tip(t); }
 }
 
-fn dams(c: &Ctx, u: &mut Ui) {
+fn dams_view(c: &Ctx, u: &mut Ui) {
     let (s, cell_area) = (c.s, c.s.water.cell_m * c.s.water.cell_m);
     let list: Vec<_> = s.buildings.buildings.iter().filter(|b| b.kind.is_dam() && b.dam.is_some()).collect();
     if list.is_empty() { empty_badge(u, building_icon(BuildingKind::dam()), Some(Tip::name("No dams yet").key("Z"))); return; }
     let total: f32 = list.iter().filter_map(|b| b.dam.as_deref()?.pond.as_ref()).map(|p| p.volume * cell_area).sum();
-    u.row(10.0, |r| { r.icon(Icon::Drop, 16.0, WATER); r.bold(format!("{} m³", vol(total)), 14.0, INK); }).tip(Tip::name("Water held behind every dam"));
+    u.row(10.0, |r| { r.icon(Icon::Drop, 16.0, WATER); r.bold(format!("{} m³ held across {} dams", vol(total), list.len()), 14.0, INK); }).tip(Tip::name("Water held behind every dam"));
     u.col(8.0, |cards| {
         for (i, b) in list.iter().enumerate() {
             let d = b.dam.as_deref().expect("dam");
@@ -315,14 +706,15 @@ fn dams(c: &Ctx, u: &mut Ui) {
             cards.col(6.0, |k| {
                 k.row(10.0, |r| {
                     r.icon(building_icon(BuildingKind::dam()), 18.0, MUD);
-                    r.bold(sim::names::pond_name(s, b.id).map_or_else(|| format!("Dam {}", i + 1), |n| n.to_string()), 14.0, INK);
+                    r.bold(sim::names::pond_name(s, b.id).map_or_else(|| format!("Dam {}", i + 1), |n| n.to_string()), 14.0, INK)
+                        .action(HudAction::OpenWorks(b.id)).tip(Tip::name("Open dam details"));
                     r.pips(health, level_color(health)).tip(Tip::name("Condition").with_value(format!("{:.0}%", health * 100.0)).line("Weakest cell", format!("{:.0}%", lowest * 100.0)).line("Cells to repair", format!("{weak}")));
                     r.spacer();
                     let left = sim::dams::loads_left(s, b.id);
                     if left > 0 { stat(r, good_icon(sim::dams::material()), good_color(sim::dams::material()), format!("{left}"), INK, Tip::name("Loads still to carry")); }
                     r.pebble(Icon::Hammer, 11.0, HudAction::Cmd(sim::Command::SetUpkeep { building: b.id, on: !d.upkeep }), if d.upkeep { Peb::Good } else { Peb::Idle }).tip(Tip::name(if d.upkeep { "Kept in repair" } else { "Not kept in repair" }).line(if d.upkeep { "Stop" } else { "Keep in repair" }, ""));
                     super::costs::page_button(c, r, b.id);
-                    r.pebble(Icon::Focus, 11.0, HudAction::GoTo(NoticeAt::Building(b.id)), Peb::Idle).tip(Tip::name("Open"));
+                    r.pebble(Icon::Focus, 11.0, HudAction::GoTo(NoticeAt::Building(b.id)), Peb::Idle).tip(Tip::name("Locate"));
                 });
                 super::costs::upkeep_over(c, k, b.id, c.hud.span);
                 k.row(8.0, |r| {
@@ -356,15 +748,15 @@ fn dams(c: &Ctx, u: &mut Ui) {
                     let lo = d.history.iter().map(|x| x.level).fold(f32::INFINITY, f32::min);
                     let hi = d.history.iter().map(|x| x.level).fold(f32::NEG_INFINITY, f32::max);
                     let span = (hi - lo).max(0.05);
-                    k.sparkline(d.history.iter().map(|x| (x.level - lo) / span), ((LEDGER_W - 28.0) / d.history.len() as f32 - 1.0).max(1.0), 18.0, WATER.with_alpha(0.6))
+                    k.sparkline(d.history.iter().map(|x| (x.level - lo) / span), (720.0 / d.history.len() as f32 - 1.0).max(1.0), 18.0, WATER.with_alpha(0.6))
                         .tip(Tip::name("Pond level").line("Days", format!("{}", d.history.len())).line("Range", format!("{:.2} m", hi - lo)));
                 }
-            }).style(|n| n.padding = UiRect::all(Val::Px(8.0))).bg(Color::srgba(0.0, 0.0, 0.0, 0.16));
+            }).style(|n| n.padding = UiRect::all(Val::Px(10.0))).bg(Color::srgba(0.0, 0.0, 0.0, 0.16));
         }
     });
 }
 
-fn canals(c: &Ctx, u: &mut Ui) {
+fn canals_view(c: &Ctx, u: &mut Ui) {
     let s = c.s;
     let list: Vec<_> = s.buildings.buildings.iter().filter(|b| b.canal.is_some()).collect();
     if list.is_empty() { empty_badge(u, building_icon(BuildingKind::canal()), Some(Tip::name("No canals yet"))); return; }
@@ -372,15 +764,17 @@ fn canals(c: &Ctx, u: &mut Ui) {
         for (i, b) in list.iter().enumerate() {
             let k = b.canal.as_ref().expect("canal");
             let (health, st) = (sim::canals::health(s, k), k.status.as_ref());
+            let pid = sim::ponds::pond_of_building(s, b.id);
             cards.col(6.0, |card| {
                 card.row(10.0, |r| {
                     r.icon(building_icon(BuildingKind::canal()), 18.0, MUD);
-                    r.bold(format!("Canal {}", i + 1), 14.0, INK);
+                    r.bold(format!("Canal {}", i + 1), 14.0, INK).action(HudAction::OpenWorks(b.id)).tip(Tip::name("Open canal details"));
+                    if pid.dam().is_some() { r.text(sim::ponds::pond_name(s, pid), 11.0, WATER); }
                     r.pips(health, level_color(health)).tip(Tip::name("Condition").with_value(format!("{:.0}%", health * 100.0)).line("Silted cells", format!("{}", st.map_or(0, |x| x.silted))));
                     r.spacer();
                     r.pebble(Icon::Hammer, 11.0, HudAction::Cmd(sim::Command::SetUpkeep { building: b.id, on: !k.upkeep }), if k.upkeep { Peb::Good } else { Peb::Idle }).tip(Tip::name(if k.upkeep { "Kept in repair" } else { "Not kept in repair" }).line(if k.upkeep { "Stop" } else { "Keep in repair" }, ""));
                     super::costs::page_button(c, r, b.id);
-                    r.pebble(Icon::Focus, 11.0, HudAction::GoTo(NoticeAt::Building(b.id)), Peb::Idle).tip(Tip::name("Open"));
+                    r.pebble(Icon::Focus, 11.0, HudAction::GoTo(NoticeAt::Building(b.id)), Peb::Idle).tip(Tip::name("Locate"));
                 });
                 super::costs::upkeep_over(c, card, b.id, c.hud.span);
                 if let Some(st) = st {
@@ -391,20 +785,29 @@ fn canals(c: &Ctx, u: &mut Ui) {
                         stat(r, Icon::Push, WARN, format!("{}/d", num(st.outflow)), INK, Tip::name("Water out (m³ a day)"));
                     });
                 }
-            }).style(|n| n.padding = UiRect::all(Val::Px(8.0))).bg(Color::srgba(0.0, 0.0, 0.0, 0.16));
+            }).style(|n| n.padding = UiRect::all(Val::Px(10.0))).bg(Color::srgba(0.0, 0.0, 0.0, 0.16));
         }
     });
 }
 
-fn buildings(c: &Ctx, u: &mut Ui) {
+fn buildings_view(c: &Ctx, u: &mut Ui) {
     let s = c.s;
-    let mut list: Vec<_> = s.buildings.buildings.iter().filter(|b| !b.kind.is_waterworks()).collect();
-    list.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.id.cmp(&b.id)));
+    let show_pond = !sim::ponds::list(s).is_empty();
+    pond_filter_bar(c, u);
+    let mut list: Vec<_> = s.buildings.buildings.iter()
+        .filter(|b| !b.kind.is_waterworks())
+        .filter(|b| c.hud.ledger_pond.is_none_or(|p| sim::ponds::pond_of_building(s, b.id) == p))
+        .collect();
+    list.sort_by(|a, b| sim::ponds::pond_of_building(s, a.id).cmp(&sim::ponds::pond_of_building(s, b.id)).then(a.kind.cmp(&b.kind)).then(a.id.cmp(&b.id)));
     if list.is_empty() { empty_badge(u, Icon::Building, None); return; }
     let max = sim::buildings::MAX_BUILDING_DEPTH;
     u.row(8.0, |r| {
-        for (icon, name, w) in [(Icon::Building, "Building", 150.0), (Icon::Check, "State", 110.0), (Icon::Health, "Condition", 80.0), (Icon::Drop, "Water it stands in, of the most it can", 140.0), (Icon::Beaver, "Beavers", 60.0)] {
-            r.node(Node { width: Val::Px(w), flex_shrink: 0.0, ..row_node(2.0) }, |h| { h.icon(icon, 14.0, MUTED); }).tip(Tip::name(name));
+        r.node(Node { width: Val::Px(160.0), flex_shrink: 0.0, ..row_node(3.0) }, |h| { h.icon(Icon::Building, 13.0, MUTED); h.text("Building", 11.0, MUTED); });
+        if show_pond {
+            r.node(Node { width: Val::Px(130.0), flex_shrink: 0.0, ..row_node(3.0) }, |h| { h.icon(Icon::Drop, 13.0, MUTED); h.text("Pond", 11.0, MUTED); });
+        }
+        for (icon, name, w) in [(Icon::Check, "State", 120.0), (Icon::Health, "Condition", 86.0), (Icon::Drop, "Water depth", 140.0), (Icon::Beaver, "Beavers", 64.0)] {
+            r.node(Node { width: Val::Px(w), flex_shrink: 0.0, ..row_node(3.0) }, |h| { h.icon(icon, 13.0, MUTED); h.text(name, 11.0, MUTED); });
         }
     });
     u.rule();
@@ -412,28 +815,63 @@ fn buildings(c: &Ctx, u: &mut Ui) {
         for b in &list {
             let (depth, flooded) = (sim::buildings::flood_depth(b, &s.water.depth), sim::buildings::flooded(b, &s.water.depth));
             let dcol = if flooded { BAD } else if depth > 0.75 * max { WARN } else { WATER };
+            let pid = sim::ponds::pond_of_building(s, b.id);
             let row = rows.row(8.0, |r| {
-                r.node(Node { width: Val::Px(150.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(6.0) }, |x| { x.icon(building_icon(b.kind), 16.0, INK); x.text(b.kind.spec().name.as_str(), 12.0, INK); });
-                r.node(Node { width: Val::Px(110.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(4.0) }, |x| {
+                r.node(Node { width: Val::Px(160.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(6.0) }, |x| { x.icon(building_icon(b.kind), 16.0, INK); x.bold(b.kind.spec().name.as_str(), 12.0, INK); });
+                if show_pond {
+                    r.text(sim::ponds::pond_name(s, pid), 11.0, if pid.dam().is_some() { WATER } else { MUTED }).style(|n| n.width = Val::Px(130.0));
+                }
+                r.node(Node { width: Val::Px(120.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(4.0) }, |x| {
                     if let Some((icon, word, goods, col)) = status_line(s, b.id) {
                         if let Some(i) = icon { x.icon(i, 13.0, col); }
                         x.text(word, 11.0, col);
                         for g in goods { x.icon(good_icon(g), 12.0, good_color(g)); }
                     }
                 });
-                r.node(Node { width: Val::Px(80.0), flex_shrink: 0.0, ..row_node(2.0) }, |x| { if b.is_complete() { x.pips(b.condition, level_color(b.condition)); } })
+                r.node(Node { width: Val::Px(86.0), flex_shrink: 0.0, ..row_node(2.0) }, |x| { if b.is_complete() { x.pips(b.condition, level_color(b.condition)); } })
                     .tip(Tip::name("Condition").with_value(format!("{:.0}%", b.condition * 100.0)));
                 r.node(Node { width: Val::Px(140.0), flex_shrink: 0.0, ..row_node(4.0) }, |x| { x.ticks(depth / max, 8, 80.0, 8.0, dcol); x.text(format!("{depth:.2} m"), 11.0, dcol); })
                     .tip(Tip::name(if flooded { "Flooded: out of use, wearing fast" } else { "Water" }).line("Here", format!("{depth:.2} m")).line("At most", format!("{max:.1} m")));
-                r.node(Node { width: Val::Px(60.0), flex_shrink: 0.0, ..row_node(3.0) }, |x| {
+                r.node(Node { width: Val::Px(64.0), flex_shrink: 0.0, ..row_node(3.0) }, |x| {
                     if let Some(pl) = s.work.place(b.id).filter(|p| !p.slots.is_empty() && p.site.is_none()) {
                         x.icon(Icon::Beaver, 13.0, MUTED);
                         x.text(format!("{}/{}", pl.filled(), pl.slots.len()), 11.0, if pl.filled() == 0 { WARN } else { INK });
                     }
                 });
+                r.spacer();
+                r.pebble(Icon::Focus, 10.0, HudAction::GoTo(NoticeAt::Building(b.id)), Peb::Idle).tip(Tip::name("Locate"));
             });
-            row.node.height = Val::Px(22.0);
-            row.action(HudAction::GoTo(NoticeAt::Building(b.id)));
+            row.node.height = Val::Px(24.0);
+            let open = if b.kind.is_home() && b.is_complete() {
+                HudAction::Overlay(Some(Overlay::Ledger(LedgerView::lodge(b.id))))
+            } else {
+                HudAction::OpenWorks(b.id)
+            };
+            row.action(open);
         }
     });
+}
+
+fn stores_tab(c: &Ctx, u: &mut Ui) {
+    let s = c.s;
+    let st = &s.buildings.stores;
+    for g in Good::all() {
+        let (have, cap) = (sim::hud::available_good(s, g), st.capacity(g));
+        u.row(10.0, |r| {
+            r.icon(good_icon(g), 20.0, good_color(g));
+            r.text(g.name(), 12.0, INK).style(|n| n.width = Val::Px(90.0));
+            r.ticks(if cap > 0.0 { have / cap } else { 0.0 }, 12, 200.0, 12.0, ACCENT);
+            let qty = if cap < 0.5 { format!("{}", have.round() as i64) } else { format!("{} / {}", have.round() as i64, cap.round() as i64) };
+            r.bold(qty, 13.0, INK).style(|n| n.width = Val::Px(100.0));
+            r.spacer();
+            let hist: Vec<f32> = s.ledger.colony.iter().rev().take(60).rev().map(|d| d.stock[g]).collect();
+            let top = hist.iter().copied().fold(1.0f32, f32::max);
+            r.node(Node { height: Val::Px(20.0), align_items: AlignItems::FlexEnd, ..row_node(1.0) }, |sp| {
+                for v in &hist {
+                    sp.add(VNode::new(Node { width: Val::Px(2.0), height: Val::Px((v / top * 20.0).max(1.0)), ..default() })).bg(good_color(g).with_alpha(0.7));
+                }
+            });
+        })
+        .tip(good_tip(s, g));
+    }
 }

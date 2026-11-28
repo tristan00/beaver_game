@@ -207,101 +207,116 @@ fn chip(u: &mut Ui, s: &sim::SimState, id: BeaverId, at: Vec2, home: &[BeaverId]
         (true, false) => v.bg(Color::srgba(1.0, 1.0, 1.0, 0.08)).border(BorderColor::all(LINE)),
         (false, _) => v.border(BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.1))),
     };
-    v.action(HudAction::Overlay(Some(super::Overlay::Page(super::Page::Beaver(id))))).tip(Tip::name(name_of(s, id)).line(about(s, id), "").line("Open their page", ""));
+    v.action(HudAction::Overlay(Some(super::Overlay::Ledger(super::LedgerView::beaver(id))))).tip(Tip::name(name_of(s, id)).line(about(s, id), "").line("Open their page", ""));
 }
 
-pub fn screen(c: &Ctx, lodge: BuildingId) -> Vec<VNode> {
+pub fn body(c: &Ctx, u: &mut Ui, lodge: BuildingId) {
     let s = c.s;
     let l = s.buildings.building(lodge);
-    let title = s.colony.lodge_family(lodge).and_then(|f| s.colony.family(f))
+    let fam_id = s.colony.lodge_family(lodge);
+    let title = fam_id.and_then(|f| s.colony.family(f))
         .map_or_else(|| sim::buildings::BuildingKind::home().name().to_string(), |f| format!("{} family", f.name));
+    let pid = sim::ponds::pond_of_building(s, lodge);
+    let pname = sim::ponds::pond_name(s, pid);
     let home = residents(s, lodge);
     let tree = draw(s, &home);
-    Ui::full_page_shell(
-        |r| {
-            r.portrait(crate::hud::words::building_icon(sim::buildings::BuildingKind::home()), MUD);
-            r.col(6.0, |x| {
-                x.bold(title, 20.0, INK);
+    let empty = super::colony::empty_lodges(s);
+    u.row(12.0, |r| {
+        r.portrait(crate::hud::words::building_icon(sim::buildings::BuildingKind::home()), MUD);
+        r.col(5.0, |x| {
+            x.bold(title, 20.0, INK);
+            x.row(10.0, |y| {
+                if pid.dam().is_some() {
+                    y.icon(Icon::Drop, 13.0, WATER);
+                    y.text(pname, 12.0, WATER).action(HudAction::ManagePond(pid)).tip(Tip::name("Open pond"));
+                }
                 if let Some(l) = l {
                     let cond = l.home_condition(&s.water.depth);
-                    x.pips(cond, level_color(cond));
+                    y.pips(cond, level_color(cond));
                 }
             });
-            r.spacer();
-            super::life::page_controls(c, r, HudAction::Overlay(None));
-        },
-        |u| {
-            u.row(28.0, |cols| {
-                cols.node(Node { width: Val::Px(300.0), height: Val::Percent(100.0), min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(7.0), flex_shrink: 0.0, ..default() }, |u| {
-                    u.row(8.0, |r| {
-                        r.icon(crate::hud::words::building_icon(sim::buildings::BuildingKind::home()), 16.0, MUD);
-                        r.bold(format!("Living here · {} / {}", home.len(), sim::colony::LODGE_CAPACITY), 14.0, INK);
-                    });
-                    for &id in &home {
-                        let Some(b) = s.colony.beaver(id) else { continue };
-                        u.row(8.0, |r| {
-                            r.icon(stage_icon(b.stage), 15.0, INK);
-                            r.bold(b.name.clone(), 12.0, INK);
-                            r.text(about(s, id), 11.0, MUTED);
-                            r.spacer();
-                            if let Some(j) = sim::jobs::role_of(s, id) {
-                                r.icon(job_icon(j), 13.0, INK).tip(Tip::name(j.name()));
-                            }
-                            r.icon(Icon::Next, 10.0, MUTED);
-                        })
-                        .action(HudAction::Overlay(Some(super::Overlay::Page(super::Page::Beaver(id)))))
-                        .tip(Tip::name(b.name.clone()).line("Open their page", ""));
-                    }
-                    if home.is_empty() {
-                        u.text("Nobody lives here".to_string(), 12.0, MUTED);
-                    }
-                })
-                .scroll_y();
-                cols.node(Node { flex_grow: 1.0, align_self: AlignSelf::Stretch, flex_direction: FlexDirection::Column, row_gap: Val::Px(12.0), overflow: Overflow::clip(), ..default() }, |u| {
-                    u.row(8.0, |r| {
-                        r.icon(Icon::Beaver, 16.0, FUR);
-                        r.bold("Family tree".to_string(), 14.0, INK);
-                    });
-                    if tree.chips.is_empty() {
-                        u.text("No family known".to_string(), 12.0, MUTED);
-                        return;
-                    }
-                    let canvas = Node {
-                        width: Val::Px(tree.size.x),
-                        height: Val::Px(tree.size.y),
-                        align_self: AlignSelf::Center,
-                        flex_shrink: 0.0,
-                        ..default()
-                    };
-                    u.node(
-                        Node { width: Val::Percent(100.0), flex_grow: 1.0, min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, ..default() },
-                        |wrap| {
-                            wrap.node(canvas, |t| {
-                                for w in &tree.wires {
-                                    t.add(VNode::new(Node {
-                                        position_type: PositionType::Absolute,
-                                        left: Val::Px(w.min.x),
-                                        top: Val::Px(w.min.y),
-                                        width: Val::Px(w.width()),
-                                        height: Val::Px(w.height()),
-                                        ..default()
-                                    }))
-                                    .bg(WIRE_COL);
-                                }
-                                for &(id, at) in &tree.chips {
-                                    chip(t, s, id, at, &home);
-                                }
-                            });
-                        },
-                    )
-                    .scroll_y();
-                });
-            })
-            .style(|n| {
-                n.align_items = AlignItems::FlexStart;
-                n.flex_grow = 1.0;
-                n.min_height = Val::Px(0.0);
+        });
+        r.spacer();
+        if let Some(fid) = fam_id && !empty.is_empty() {
+            let picking = c.hud.migrate_pick == Some(fid);
+            r.small_button(Some(Icon::Walk), Some(if picking { "Cancel move" } else { "Move family" }), Some(HudAction::PickMigrate(Some(fid))), Tip::name("Migrate family to an empty lodge"), if picking { Small::On } else { Small::Idle });
+        }
+        r.small_button(Some(Icon::Hammer), Some("Costs"), Some(HudAction::OpenWorks(lodge)), Tip::name("View building cost & upkeep history"), Small::Idle);
+        r.small_button(Some(Icon::Focus), Some("Locate"), Some(HudAction::GoTo(super::NoticeAt::Building(lodge))), Tip::name("Show lodge on map"), Small::Idle);
+    });
+    if let Some(fid) = fam_id && c.hud.migrate_pick == Some(fid) && !empty.is_empty() {
+        super::colony::migrate_chips(u, fid, &empty);
+    }
+    u.rule();
+    u.row(28.0, |cols| {
+        cols.node(Node { width: Val::Px(320.0), height: Val::Percent(100.0), min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(7.0), flex_shrink: 0.0, ..default() }, |u| {
+            u.row(8.0, |r| {
+                r.icon(crate::hud::words::building_icon(sim::buildings::BuildingKind::home()), 16.0, MUD);
+                r.bold(format!("Living here · {} / {}", home.len(), sim::colony::LODGE_CAPACITY), 14.0, INK);
             });
-        },
-    )
+            for &id in &home {
+                let Some(b) = s.colony.beaver(id) else { continue };
+                u.row(8.0, |r| {
+                    r.icon(stage_icon(b.stage), 15.0, INK);
+                    r.bold(b.name.clone(), 12.0, INK);
+                    r.text(about(s, id), 11.0, MUTED);
+                    r.spacer();
+                    if let Some(j) = sim::jobs::role_of(s, id) {
+                        r.icon(job_icon(j), 13.0, INK).tip(Tip::name(j.name()));
+                    }
+                    r.icon(Icon::Next, 10.0, MUTED);
+                })
+                .action(HudAction::Overlay(Some(super::Overlay::Ledger(super::LedgerView::beaver(id)))))
+                .tip(Tip::name(b.name.clone()).line("Open their page", ""));
+            }
+            if home.is_empty() {
+                u.text("Nobody lives here".to_string(), 12.0, MUTED);
+            }
+        })
+        .scroll_y();
+        cols.node(Node { flex_grow: 1.0, align_self: AlignSelf::Stretch, flex_direction: FlexDirection::Column, row_gap: Val::Px(12.0), overflow: Overflow::clip(), ..default() }, |u| {
+            u.row(8.0, |r| {
+                r.icon(Icon::Beaver, 16.0, FUR);
+                r.bold("Family tree".to_string(), 14.0, INK);
+            });
+            if tree.chips.is_empty() {
+                u.text("No family known".to_string(), 12.0, MUTED);
+                return;
+            }
+            let canvas = Node {
+                width: Val::Px(tree.size.x),
+                height: Val::Px(tree.size.y),
+                align_self: AlignSelf::Center,
+                flex_shrink: 0.0,
+                ..default()
+            };
+            u.node(
+                Node { width: Val::Percent(100.0), flex_grow: 1.0, min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, ..default() },
+                |wrap| {
+                    wrap.node(canvas, |t| {
+                        for w in &tree.wires {
+                            t.add(VNode::new(Node {
+                                position_type: PositionType::Absolute,
+                                left: Val::Px(w.min.x),
+                                top: Val::Px(w.min.y),
+                                width: Val::Px(w.width()),
+                                height: Val::Px(w.height()),
+                                ..default()
+                            }))
+                            .bg(WIRE_COL);
+                        }
+                        for &(id, at) in &tree.chips {
+                            chip(t, s, id, at, &home);
+                        }
+                    });
+                },
+            )
+            .scroll_y();
+        });
+    })
+    .style(|n| {
+        n.align_items = AlignItems::FlexStart;
+        n.flex_grow = 1.0;
+        n.min_height = Val::Px(0.0);
+    });
 }

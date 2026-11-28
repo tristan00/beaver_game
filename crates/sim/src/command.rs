@@ -1,4 +1,4 @@
-use crate::{SimError, SimState, agents, buildings, canals, colony, dams, gates, invalid, jobs, maintenance, sandbox, society, starts, water};
+use crate::{SimError, SimState, agents, buildings, canals, colony, dams, gates, invalid, jobs, maintenance, ponds, sandbox, society, starts, water};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DamGrowth {
@@ -21,6 +21,8 @@ pub enum Command {
     DigCanal { cells: Vec<water::Cell>, depth: f32 },
     PlaceCanal { cells: Vec<water::Cell> },
     GrowCanal { canal: buildings::BuildingId, growth: canals::CanalGrowth, cells: Vec<water::Cell> },
+    PlaceBasin { area: crate::work::Area },
+    DeepenBasin { basin: buildings::BuildingId },
     AddDamGate { dam: buildings::BuildingId, cell: water::Cell },
     SetGate { building: buildings::BuildingId, cell: water::Cell, setting: gates::GateSetting },
     UpgradeLock { building: buildings::BuildingId, cell: water::Cell },
@@ -29,12 +31,18 @@ pub enum Command {
     PlaceSite { kind: buildings::BuildingKind, pos: (usize, usize) },
     StaffBuilding { building: buildings::BuildingId, delta: i32 },
     SetPaused { building: buildings::BuildingId, paused: bool },
-    AdjustRole { role: jobs::Job, delta: i32 },
+    AdjustRole { #[serde(default)] pond: ponds::PondId, role: jobs::Job, delta: i32 },
     SetBalance { building: buildings::BuildingId, on: bool },
     FillStore { store: buildings::BuildingId, on: bool },
-    AnswerJoin { id: society::RequestId, answer: society::Answer },
+    SetPlantArea { building: buildings::BuildingId, sort: crate::inventory::SeedlingSort, area: Option<crate::work::Area> },
+    SetPlantPriority { building: buildings::BuildingId, priority: crate::inventory::SeedlingSort },
+    AnswerJoin { id: society::RequestId, answer: society::Answer, #[serde(default)] pond: Option<ponds::PondId> },
     CancelSite { building: buildings::BuildingId },
-    SetShoreLimit { role: jobs::Job, cells: Option<u16> },
+    SetShoreLimit { #[serde(default)] pond: ponds::PondId, role: jobs::Job, cells: Option<u16> },
+    SetPondLeader { pond: ponds::PondId, beaver: Option<colony::BeaverId> },
+    PairBeavers { a: colony::BeaverId, b: colony::BeaverId, lodge: buildings::BuildingId },
+    MigrateFamily { family: colony::FamilyId, lodge: buildings::BuildingId },
+    ExileBeaver { beaver: colony::BeaverId },
 }
 
 impl Command {
@@ -93,18 +101,25 @@ impl SimState {
                     .ok_or_else(|| SimError::InvalidCommand("no such building".into()))?;
                 if let Some(d) = b.dam.as_deref_mut() { d.upkeep = on; Ok(()) }
                 else if let Some(k) = b.canal.as_deref_mut() { k.upkeep = on; Ok(()) }
-                else { Err(SimError::InvalidCommand("not a dam or canal".into())) }
+                else if let Some(k) = b.basin.as_deref_mut() { k.upkeep = on; Ok(()) }
+                else { Err(SimError::InvalidCommand("not a dam, canal, or dug pond".into())) }
             }
             Command::Refit { building, refit: Some(refit) } => maintenance::order(self, building, refit),
             Command::Refit { building, refit: None } => maintenance::cancel(self, building).map(|_| ()),
             Command::SetSlotOff { building, slot, off } => jobs::set_slot_off(self, building, slot, off),
-            Command::Settle { cell } => starts::settle(self, cell),
+            Command::Settle { cell } => {
+                let r = starts::settle(self, cell);
+                if r.is_ok() { ponds::invalidate(self); ponds::step(self); }
+                r
+            }
             Command::BreachDam { x, y } => self.water.breach(x, y).map_err(invalid),
             Command::DigCanal { cells, depth } => {
                 self.water.dig_canal(&mut self.height, &cells, depth).map_err(invalid)
             }
             Command::PlaceCanal { cells } => canals::place(self, &cells).map(|_| ()),
             Command::GrowCanal { canal, growth, cells } => canals::grow(self, canal, growth, &cells),
+            Command::PlaceBasin { area } => crate::basins::place(self, area).map(|_| ()),
+            Command::DeepenBasin { basin } => crate::basins::deepen(self, basin),
             Command::AddDamGate { dam, cell } => dams::add_gate(self, dam, cell),
             Command::SetGate { building, cell, setting } => gates::set_gate(self, building, cell, setting),
             Command::UpgradeLock { building, cell } => crate::locks::order(self, building, cell),
@@ -113,19 +128,17 @@ impl SimState {
             Command::PlaceSite { kind, pos } => self.place_site(kind, pos).map(|_| ()),
             Command::StaffBuilding { building, delta } => jobs::staff_building(self, building, delta),
             Command::SetPaused { building, paused } => jobs::set_paused(self, building, paused),
-            Command::AdjustRole { role, delta } => jobs::adjust_role(self, role, delta),
-            Command::SetShoreLimit { role, cells } => {
-                match cells {
-                    Some(n) => self.work.shore_limits.insert(role, n),
-                    None => self.work.shore_limits.remove(&role),
-                };
-                Ok(())
+            Command::AdjustRole { pond, role, delta } => jobs::adjust_role(self, pond, role, delta),
+            Command::SetShoreLimit { pond, role, cells } => { ponds::set_shore_limit(self, pond, role, cells); Ok(()) }
+            Command::CancelSite { building } => {
+                let r = self.cancel_site(building).map(|_| ());
+                if r.is_ok() { ponds::invalidate(self); }
+                r
             }
-            Command::CancelSite { building } => self.cancel_site(building).map(|_| ()),
             Command::SetBalance { building, on } => {
-                let haul_mound = self.buildings.building(building).is_some_and(|b| b.is_complete() && b.kind.balances());
-                if !haul_mound {
-                    return Err(SimError::InvalidCommand(format!("building {} is not a finished haul mound", building.0)));
+                let ok = self.buildings.building(building).is_some_and(|b| b.is_complete() && (b.kind.balances() || b.kind.balances_rafts()));
+                if !ok {
+                    return Err(SimError::InvalidCommand(format!("building {} cannot balance stores", building.0)));
                 }
                 if on { self.work.balanced.insert(building); } else { self.work.balanced.remove(&building); }
                 Ok(())
@@ -138,12 +151,95 @@ impl SimState {
                 if on { self.work.fills.insert(store); } else { self.work.fills.remove(&store); }
                 Ok(())
             }
-            Command::AnswerJoin { id, answer } => {
-                self.society.answer(id, answer, &mut self.colony, &self.buildings.buildings).map_err(|e| SimError::InvalidCommand(format!("{e:?}")))
+            Command::SetPlantArea { building, sort, area } => {
+                let ok = self.buildings.building(building).is_some_and(|b| b.is_complete() && b.kind.seats(crate::content::Duty::Forest));
+                if !ok {
+                    return Err(SimError::InvalidCommand(format!("building {} is not a finished seedling bed", building.0)));
+                }
+                let max = self.world.size.saturating_sub(1);
+                let norm = area.map(|a| crate::work::Area {
+                    min: (a.min.0.min(a.max.0).min(max), a.min.1.min(a.max.1).min(max)),
+                    max: (a.min.0.max(a.max.0).min(max), a.min.1.max(a.max.1).min(max)),
+                });
+                self.work.nurseries.entry(building).or_default().areas[sort.index()] = norm;
+                Ok(())
+            }
+            Command::SetPlantPriority { building, priority } => {
+                let ok = self.buildings.building(building).is_some_and(|b| b.is_complete() && b.kind.seats(crate::content::Duty::Forest));
+                if !ok {
+                    return Err(SimError::InvalidCommand(format!("building {} is not a finished seedling bed", building.0)));
+                }
+                self.work.nurseries.entry(building).or_default().priority = priority;
+                Ok(())
+            }
+            Command::AnswerJoin { id, answer, pond } => {
+                let pref: Option<Vec<buildings::BuildingId>> = pond.map(|pid| {
+                    self.buildings.buildings.iter()
+                        .filter(|b| b.is_home_ready() && ponds::pond_of_building(self, b.id) == pid)
+                        .map(|b| b.id).collect()
+                });
+                let r = self.society.answer(id, answer, &mut self.colony, &self.buildings.buildings, pref.as_deref())
+                    .map_err(|e| SimError::InvalidCommand(format!("{e:?}")));
+                if r.is_ok() { ponds::invalidate(self); ponds::step(self); }
+                r
+            }
+            Command::SetPondLeader { pond, beaver } => ponds::set_leader(self, pond, beaver),
+            Command::PairBeavers { a, b, lodge } => {
+                self.colony.pair_beavers(a, b, lodge, &self.buildings.buildings)
+                    .map_err(|e| SimError::InvalidCommand(format!("{e:?}")))?;
+                relocate_agents(self, &[a, b], lodge);
+                ponds::invalidate(self);
+                ponds::step(self);
+                Ok(())
+            }
+            Command::MigrateFamily { family, lodge } => {
+                let members = self.colony.migrate_family(family, lodge, &self.buildings.buildings)
+                    .map_err(|e| SimError::InvalidCommand(format!("{e:?}")))?;
+                relocate_agents(self, &members, lodge);
+                ponds::invalidate(self);
+                ponds::step(self);
+                Ok(())
+            }
+            Command::ExileBeaver { beaver } => {
+                self.work.vacate(beaver);
+                self.colony.exile_beaver(beaver)
+                    .map_err(|e| SimError::InvalidCommand(format!("{e:?}")))?;
+                ponds::invalidate(self);
+                ponds::step(self);
+                Ok(())
             }
         };
         if res.is_ok() { agents::wake_idle(self); }
         res
+    }
+}
+
+fn relocate_agents(sim: &mut SimState, members: &[colony::BeaverId], lodge: buildings::BuildingId) {
+    let target = sim.buildings.building(lodge).map(|b| b.pos);
+    let mut taken = std::collections::BTreeSet::new();
+    for &id in members {
+        sim.work.vacate(id);
+        let goal = target.and_then(|t| {
+            let from = sim.agents.get(id)?.cell;
+            let c = agents::go_cell(sim, from, t, (taken.len() + 1).min(8), &taken)?;
+            taken.insert(c);
+            Some(agents::Assignment::Go(c))
+        });
+        sim.agents.assign(id, goal);
+        if let Some(ag) = sim.agents.by_id.get_mut(&id) {
+            ag.queue.clear();
+            ag.path = None;
+        }
+    }
+}
+
+fn order_in_range(sim: &SimState, id: colony::BeaverId, order: agents::Assignment) -> bool {
+    match order {
+        agents::Assignment::Go(c) => agents::in_lodge_range(sim, id, c),
+        agents::Assignment::Resource(rid, _) => sim.resources.get(rid).is_some_and(|r| agents::in_lodge_range(sim, id, r.cell)),
+        agents::Assignment::Area(_, a) => agents::in_lodge_range(sim, id, a.centre()),
+        agents::Assignment::Work(b) | agents::Assignment::Build(Some(b)) | agents::Assignment::Mend(Some(b)) => agents::place_in_lodge_range(sim, id, b),
+        agents::Assignment::Build(None) | agents::Assignment::Mend(None) => true,
     }
 }
 
@@ -167,7 +263,12 @@ fn apply_assign(sim: &mut SimState, who: Vec<colony::BeaverId>, to: Option<agent
     let mut destinations = std::collections::BTreeSet::new();
     let mut start_now = Vec::new();
     let mut to_queue = Vec::new();
+    let mut last_err = None;
     for id in who {
+        if !order_in_range(sim, id, order) {
+            last_err = Some("Outside lodge range".into());
+            continue;
+        }
         if queue && (jobs::is_busy(sim, id) || sim.agents.get(id).is_some_and(|a| !a.queue.is_empty())) {
             to_queue.push(id);
             continue;
@@ -176,8 +277,13 @@ fn apply_assign(sim: &mut SimState, who: Vec<colony::BeaverId>, to: Option<agent
             agents::Assignment::Go(target) => {
                 let from = sim.agents.get(id).unwrap().cell;
                 let Some(cell) = agents::go_cell(sim, from, target, (destinations.len() + 1).min(8), &destinations) else {
-                    return Err(SimError::InvalidCommand(format!("No reachable destination for beaver {}", id.0)));
+                    last_err = Some(format!("No reachable destination for beaver {}", id.0));
+                    continue;
                 };
+                if !agents::in_lodge_range(sim, id, cell) {
+                    last_err = Some("Outside lodge range".into());
+                    continue;
+                }
                 destinations.insert(cell);
                 agents::Assignment::Go(cell)
             }
@@ -189,7 +295,6 @@ fn apply_assign(sim: &mut SimState, who: Vec<colony::BeaverId>, to: Option<agent
         sim.agents.by_id.get_mut(&id).expect("checked above").queue.push_back(order);
     }
     let mut placed = to_queue.len();
-    let mut last_err = None;
     for (id, a) in start_now {
         let mut ag = sim.agents.by_id.remove(&id).expect("checked above");
         let ok = agents::start_order(sim, &mut ag, a);

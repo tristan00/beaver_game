@@ -1,7 +1,7 @@
 use super::ui::*;
 use super::words::num;
-use crate::palette::Rgb;
 use crate::icons::Icon;
+use crate::palette::Rgb;
 use crate::terrain_render as tr;
 use bevy::prelude::*;
 
@@ -14,6 +14,9 @@ fn swatch(u: &mut Ui, c: Color) {
 }
 
 pub fn legend(active: super::MapLens, node: Node) -> Option<VNode> {
+    if active == super::MapLens::Rafts {
+        return raft_legend(node);
+    }
     if active != super::MapLens::Water {
         return None;
     }
@@ -65,6 +68,30 @@ pub fn legend(active: super::MapLens, node: Node) -> Option<VNode> {
             "Current".into(),
             Some("Slow, steady, fast"),
         );
+    });
+    let mut v = ui.nodes.pop()?;
+    panel(&mut v);
+    Some(v)
+}
+
+fn raft_legend(node: Node) -> Option<VNode> {
+    let mut ui = Ui::default();
+    ui.node(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(12.0), padding: UiRect::axes(Val::Px(10.0), Val::Px(5.0)), ..node }, |u| {
+        u.icon(Icon::Raft, 14.0, WATER).tip(Tip::name("Rafts").key("F6"));
+        for (c, label, tip) in [
+            (rgb(tr::RAFT_OK_COL), "Raftable", "Deep open water or lock"),
+            (rgb(tr::RAFT_SHALLOW_COL), "Shallow", "Needs deeper water or canal"),
+            (rgb(tr::RAFT_FROZEN_COL), "Frozen", "Blocked by ice"),
+            (GOOD, "Clear route", "0 cells blocked"),
+            (Color::srgb(0.88, 0.90, 0.28), "1-5 blocked", "Cheap to shore up"),
+            (WARN, "6-15 blocked", "Moderate work"),
+            (BAD, "16+ blocked", "Heavy work"),
+        ] {
+            u.row(4.0, |x| {
+                swatch(x, c);
+                x.text(label, 11.0, INK);
+            }).tip(Tip::name(tip));
+        }
     });
     let mut v = ui.nodes.pop()?;
     panel(&mut v);

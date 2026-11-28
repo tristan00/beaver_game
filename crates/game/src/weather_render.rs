@@ -21,11 +21,11 @@ struct Precip {
 }
 
 fn spawn_precip(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let streak = meshes.add(Cuboid::new(0.025, 1.0, 0.025));
+    let streak = meshes.add(Cuboid::new(0.032, 1.35, 0.032));
     let flake = meshes.add(Sphere::new(0.5).mesh().ico(1).unwrap());
     let unlit = |c: Color| StandardMaterial { base_color: c, unlit: true, alpha_mode: AlphaMode::Blend, ..default() };
-    let rain = materials.add(unlit(Color::srgba(0.8, 0.88, 0.97, 0.45)));
-    let snow = materials.add(unlit(Color::srgba(1.0, 1.0, 1.0, 0.85)));
+    let rain = materials.add(unlit(Color::srgba(0.78, 0.88, 0.98, 0.38)));
+    let snow = materials.add(unlit(Color::srgba(1.0, 1.0, 1.0, 0.82)));
     for (n, is_snow, mesh, mat) in [(RAIN, false, &streak, &rain), (SNOW, true, &flake, &snow)] {
         for i in 0..n {
             commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), Transform::default(), Visibility::Hidden, NotShadowCaster, Precip { snow: is_snow, i: i as u32 }));
@@ -44,14 +44,17 @@ fn wrap(x: f32, centre: f32, width: f32) -> f32 {
     centre + (x - centre + width * 0.5).rem_euclid(width) - width * 0.5
 }
 
-fn fall(time: Res<Time>, sim: Res<Sim>, orbit: Option<Res<OrbitCamera>>, mut q: Query<(&Precip, &mut Transform, &mut Visibility)>) {
+fn fall(time: Res<Time>, clock: Option<Res<crate::sim_driver::SimClock>>, sim: Res<Sim>, orbit: Option<Res<OrbitCamera>>, mut anim_t: Local<f32>, mut q: Query<(&Precip, &mut Transform, &mut Visibility)>) {
     let Some(orbit) = orbit else { return };
+    if !clock.as_ref().is_some_and(|c| c.paused) {
+        *anim_t = (*anim_t + time.delta_secs()).rem_euclid(10_000.0);
+    }
     let s = &sim.0;
     let now = s.water.sky.at(s.time_days);
     let (rain_mm, snow_mm) = (now.rain * 1000.0, now.snow * 1000.0);
-    let amount = |mm: f32| if mm < 0.4 { 0.0 } else { (0.2 + mm / 35.0).min(1.0) };
+    let amount = |mm: f32| if mm < 0.4 { 0.0 } else { (0.35 + mm / 22.0).min(1.0) };
     let (rain_on, snow_on) = (amount(rain_mm), amount(snow_mm));
-    let t = time.elapsed_secs();
+    let t = *anim_t;
     let d = orbit.distance;
     let (w, h) = ((d * 1.3).clamp(12.0, 260.0), (d * 0.7).clamp(8.0, 140.0));
     let c = orbit.target;

@@ -33,18 +33,18 @@ pub(super) fn hotkeys(
         return;
     }
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    for (k, l) in [(KeyCode::F1, MapLens::Water), (KeyCode::F2, MapLens::Forest), (KeyCode::F3, MapLens::Elevation), (KeyCode::F4, MapLens::Deposits), (KeyCode::F5, MapLens::Paths)] {
+    for (k, l) in [(KeyCode::F1, MapLens::Water), (KeyCode::F2, MapLens::Forest), (KeyCode::F3, MapLens::Elevation), (KeyCode::F4, MapLens::Deposits), (KeyCode::F5, MapLens::Paths), (KeyCode::F6, MapLens::Rafts)] {
         if keys.just_pressed(k) {
             *lens = if *lens == l { MapLens::World } else { l };
         }
     }
     if keys.just_pressed(KeyCode::Tab) {
         let open = hud.colony().is_some();
-        hud.set_overlay(if open { None } else { Some(Overlay::Colony(ColonyTab::Jobs)) });
+        hud.set_overlay(if open { None } else { Some(Overlay::Colony(ColonyTab::Work)) });
     }
     if keys.just_pressed(KeyCode::KeyL) && !ctrl {
         let open = hud.ledger().is_some();
-        hud.set_overlay(if open { None } else { Some(Overlay::Ledger(LedgerTab::Charts)) });
+        hud.set_overlay(if open { None } else { Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Beavers))) });
     }
     if keys.just_pressed(KeyCode::KeyJ) {
         hud.journal_open = !hud.journal_open;
@@ -53,18 +53,12 @@ pub(super) fn hotkeys(
         next_idle(&sim.0, &mut hud, &mut sel, &mut flow);
     }
     if !ctrl {
-        let mut tools: Vec<(KeyCode, Tool)> = BuildingKind::all().filter_map(|k| Some((letter(k.row().hotkey.as_deref()?)?, Tool::of(k)))).collect();
-        tools.extend([(KeyCode::KeyG, Tool::Harvest(Harvest::Gather)), (KeyCode::KeyT, Tool::Harvest(Harvest::Cut))]);
-        for (k, t) in tools {
-            let locked = match t {
-                Tool::Dam => sim.0.unlocked(BuildingKind::dam()).is_err(),
-                Tool::Canal => sim.0.unlocked(BuildingKind::canal()).is_err(),
-                Tool::Building(b) => sim.0.unlocked(b).is_err(),
-                Tool::Harvest(_) | Tool::Opening(_, _) | Tool::None => false,
-            };
-            if keys.just_pressed(k) && !locked {
+        let tools: Vec<(KeyCode, BuildingKind, Tool)> = BuildingKind::all().filter_map(|k| Some((letter(k.row().hotkey.as_deref()?)?, k, Tool::of(k)))).collect();
+        for (k, kind, t) in tools {
+            if keys.just_pressed(k) && sim.0.unlocked(kind).is_ok() {
                 let next = if hud.tool == t { Tool::None } else { t };
                 hud.set_tool(next);
+                if next != Tool::None { hud.build_cat = kind.category(); }
                 hud.select(&mut sel, Selection::None);
             }
         }
@@ -256,17 +250,46 @@ pub(super) fn world_input(
             }
         }
         Tool::Opening(_, _) => {}
-        Tool::Harvest(h) => {
+        Tool::PlantArea(id, sort) => {
             if mouse.just_pressed(MouseButton::Left) {
                 hud.drag_from = Some(cell);
-            } else if mouse.just_released(MouseButton::Left) {
-                if let Some(from) = hud.drag_from.take() {
-                    harvest(&mut sim.0, &mut hud, h, from, cell);
+            } else if mouse.just_released(MouseButton::Left)
+                && let Some(a) = hud.drag_from.take()
+            {
+                let area = sim::work::Area {
+                    min: (a.0.min(cell.0), a.1.min(cell.1)),
+                    max: (a.0.max(cell.0), a.1.max(cell.1)),
+                };
+                match sim.0.apply(sim::Command::SetPlantArea { building: id, sort, area: Some(area) }) {
+                    Ok(()) => hud.set_tool(Tool::None),
+                    Err(e) => hud.refuse(sim_error(&e.to_string())),
                 }
             }
         }
-        Tool::Building(_) | Tool::Dam | Tool::Canal if mouse.just_pressed(MouseButton::Left) && !sim.0.fog.explored(cell) => {
+        Tool::Building(_) | Tool::Dam | Tool::Canal | Tool::Basin if mouse.just_pressed(MouseButton::Left) && !sim.0.fog.explored(cell) => {
             hud.refuse("Unexplored");
+        }
+        Tool::Basin => {
+            if mouse.just_pressed(MouseButton::Left) {
+                hud.drag_from = Some(cell);
+            } else if mouse.just_released(MouseButton::Left)
+                && let Some(a) = hud.drag_from.take()
+            {
+                let area = sim::work::Area {
+                    min: (a.0.min(cell.0), a.1.min(cell.1)),
+                    max: (a.0.max(cell.0), a.1.max(cell.1)),
+                };
+                match sim.0.apply(sim::Command::PlaceBasin { area }) {
+                    Ok(()) => {
+                        if let Some(id) = sim.0.buildings.buildings.last().map(|b| b.id) {
+                            hud.undo.push(id);
+                            hud.select(&mut sel, Selection::Site(id));
+                        }
+                        hud.finish_placement();
+                    }
+                    Err(e) => hud.refuse(sim_error(&e.to_string())),
+                }
+            }
         }
         Tool::Building(kind) => {
             if mouse.just_pressed(MouseButton::Left) {
@@ -421,39 +444,6 @@ fn dam_end_near(s: &sim::SimState, sel: Selection, thing: Selection, cell: Cell)
             .min_by_key(|e| e.0.abs_diff(cell.0) + e.1.abs_diff(cell.1))
             .map(|e| (id, e))
     })
-}
-
-fn harvest(s: &mut sim::SimState, hud: &mut HudState, h: Harvest, a: Cell, b: Cell) {
-    use sim::resources::ResourceKind as R;
-    let who = panels::order_crew(s, hud);
-    if who.is_empty() {
-        hud.say(Some((Icon::Beaver, BAD)), Some((Icon::Cross, BAD)), "0");
-        return;
-    }
-    let max = s.world.size - 1;
-    let area = if a == b {
-        let r = 6;
-        sim::work::Area { min: (a.0.saturating_sub(r), a.1.saturating_sub(r)), max: ((a.0 + r).min(max), (a.1 + r).min(max)) }
-    } else {
-        sim::work::Area { min: (a.0.min(b.0), a.1.min(b.1)), max: (a.0.max(b.0), a.1.max(b.1)) }
-    };
-    let wanted: Vec<R> = R::all().filter(|k| match h {
-        Harvest::Cut => k.is_tree(),
-        Harvest::Gather => !k.is_tree() && !k.is_felled() && !k.aquatic() && k.row().needs.is_none(),
-    }).collect();
-    let here = |k: R| s.resources.items().iter().any(|r| r.kind == k && area.contains(r.cell) && (r.amount > 0.0 || k.flowing()));
-    let at_click = s.resources.at(a).find(|r| wanted.contains(&r.kind)).map(|r| r.kind);
-    let Some(kind) = at_click.or_else(|| wanted.iter().copied().find(|k| here(*k))) else {
-        hud.say(Some((if h == Harvest::Cut { crate::hud::words::resource_icon(sim::resources::ResourceKind::tree()) } else { crate::hud::words::resource_icon(sim::resources::ResourceKind::food_plant(false)) }, BAD)), Some((Icon::Cross, BAD)), "");
-        return;
-    };
-    match s.apply(sim::Command::Assign { who: who.clone(), to: Some(sim::agents::Assignment::Area(kind, area)), queue: false }) {
-        Ok(_) => {
-            hud.say(Some((resource_icon(kind), GOOD)), Some((Icon::Beaver, ui::FUR)), format!("{}", who.len()));
-            hud.set_tool(Tool::None);
-        }
-        Err(e) => hud.refuse(sim_error(&e.to_string())),
-    }
 }
 
 fn letter(s: &str) -> Option<KeyCode> {

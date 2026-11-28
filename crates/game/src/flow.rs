@@ -202,12 +202,9 @@ fn watch_collapse(mut sim: ResMut<Sim>, mut notices: ResMut<crate::hud::Notices>
             E::Immigrated { id } => notices.push_at(vec![(Icon::Beaver, GOOD), (Icon::Plus, GOOD)], format!("{} joined", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
             E::LeftHome { id, .. } => notices.push_at(vec![(Icon::Adult, INK), (Icon::Home, INK)], format!("{} moved out", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
             E::Epithet { id } => {
-                if let (Some(b), Some(e)) = (s.colony.beaver(*id), s.deeds.get(*id).and_then(|r| r.epithet.as_ref())) {
-                    let (icons, text) = match &e.was {
-                        Some(was) => (vec![(crate::hud::job_icon(e.job), GOOD), (Icon::Up, GOOD)], format!("{} {was} → {}", b.name, e.word)),
-                        None => (vec![(crate::hud::job_icon(e.job), GOOD)], format!("{} {}", b.name, e.word)),
-                    };
-                    notices.push_at(icons, text, now, Some(NoticeAt::Beaver(*id)));
+                if let (Some(b), Some(e)) = (s.colony.beaver(*id), sim::deeds::top_epithet(s, *id)) {
+                    let col = if e.tier() >= 4 { crate::hud::ACCENT } else { GOOD };
+                    notices.push_at(vec![(Icon::Adult, col)], format!("{} {}", b.name, e.word), now, Some(NoticeAt::Beaver(*id)));
                 }
             }
             E::NewFamily { family, a, .. } => {

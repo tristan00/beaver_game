@@ -422,10 +422,11 @@ fn sync_wolf(
     for (e, id, mut tr, mut track, mut vis) in &mut q {
         let Some(wolf) = (!fresh).then(|| s.predators.wolf(id.0)).flatten() else { commands.entity(e).despawn(); continue; };
         shown.push(id.0);
-        vis.set_if_neq(Visibility::Inherited);
+        let hidden = crate::fog_render::unexplored(s, wolf.cell());
+        vis.set_if_neq(if hidden { Visibility::Hidden } else { Visibility::Inherited });
         let (xz, going) = track.advance(s, &wolf.track, wolf.pos, 8.0, 4.0, now, dt, smoothing);
         tr.translation = ground_pt(s, xz);
-        if wolf.seen { drawn.0.push((id.0, tr.translation)); }
+        if !hidden { drawn.0.push((id.0, tr.translation)); }
         let want = Quat::from_rotation_y(going.map_or(wolf.heading, |d| d.x.atan2(d.y)));
         tr.rotation = tr.rotation.slerp(want, crate::sim_driver::ease_k(dt, 8.0, smoothing));
     }
@@ -459,7 +460,8 @@ fn spawn_rig(commands: &mut Commands, wm: &WolfMeshes, m: &Models, at: Transform
 
 pub(super) fn spawn_gallery_wolves(commands: &mut Commands, wm: &WolfMeshes, m: &Models, centre: Vec3, ground: impl Fn(f32, f32) -> f32) {
     let (yaw, only) = gallery_env();
-    for (i, (pace, kill)) in [(0.0, false), (25.0, false), (60.0, false), (200.0, false), (0.0, true)].into_iter().enumerate() {
+    let (roam, charge) = (sim::predators::WOLF_ROAM_PER_DAY, sim::predators::WOLF_CHARGE_PER_DAY);
+    for (i, (pace, kill)) in [(0.0, false), (roam * 0.4, false), (roam, false), (charge, false), (0.0, true)].into_iter().enumerate() {
         if only.is_some_and(|o| o != i) { continue; }
         let x = if only.is_some() { centre.x } else { centre.x + (i as f32 - 2.0) * 2.2 };
         let root = spawn_rig(commands, wm, m, Transform::from_xyz(x, ground(x, centre.z), centre.z).with_rotation(Quat::from_rotation_y(yaw)));

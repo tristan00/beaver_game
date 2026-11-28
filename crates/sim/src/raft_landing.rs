@@ -17,6 +17,25 @@ pub struct Raft {
     pub hauler: Option<BeaverId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaterClass {
+    Dry,
+    Shallow,
+    Frozen,
+    Raftable,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PotentialRoute {
+    pub from: BuildingId,
+    pub to: BuildingId,
+    pub cells: Vec<Cell>,
+    pub blocked: Vec<Cell>,
+    pub shallow: usize,
+    pub land: usize,
+    pub locks: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Fleet {
     pub rafts: Vec<Raft>,
@@ -24,7 +43,11 @@ pub struct Fleet {
     #[serde(skip)]
     regions: Vec<u32>,
     #[serde(skip)]
-    regions_key: Option<(u64, u64, u64, u64, usize, u64)>,
+    wet: Vec<bool>,
+    #[serde(skip)]
+    regions_key: Option<(u64, u64, u64)>,
+    #[serde(skip)]
+    pub recent_routes: Vec<(f64, Vec<Cell>)>,
 }
 
 impl Fleet {
@@ -37,9 +60,30 @@ impl Fleet {
     pub fn of(&self, who: BeaverId) -> Option<&Raft> {
         self.rafts.iter().find(|b| b.hauler == Some(who))
     }
+    pub fn record_route(&mut self, day: f64, cells: Vec<Cell>) {
+        if cells.len() < 2 { return; }
+        self.recent_routes.push((day, cells));
+        if self.recent_routes.len() > 24 {
+            self.recent_routes.remove(0);
+        }
+    }
 }
 
 pub const RAFT_ICE_M: f32 = crate::tuning::water::ICE_WALK_M;
+
+pub fn water_class(sim: &SimState, c: Cell) -> WaterClass {
+    if raft_water(sim, c) {
+        return WaterClass::Raftable;
+    }
+    let d = sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
+    if d >= RAFT_DEPTH && sim.water.ice.get(c.0, c.1).is_some_and(|&t| t >= RAFT_ICE_M) {
+        WaterClass::Frozen
+    } else if d >= crate::buildings::WET_DEPTH {
+        WaterClass::Shallow
+    } else {
+        WaterClass::Dry
+    }
+}
 
 pub fn raft_water(sim: &SimState, c: Cell) -> bool {
     match sim.nav.surface_at(c) {
@@ -69,16 +113,25 @@ pub fn route(sim: &SimState, from: Cell, to: &[Cell]) -> Option<Path> {
         return Some(Path { steps: Vec::new(), cost: 0.0 });
     }
     let (w, h) = (sim.nav.surface.width(), sim.nav.surface.height());
+    let (x0, x1) = (to.iter().map(|t| t.0).min()?, to.iter().map(|t| t.0).max()?);
+    let (y0, y1) = (to.iter().map(|t| t.1).min()?, to.iter().map(|t| t.1).max()?);
+    let min_step = sim.nav.minimum_cost(1) / RAFT_PACE.max(1.0);
+    let heur = |c: Cell| {
+        let dx = if c.0 < x0 { x0 - c.0 } else { c.0.saturating_sub(x1) } as f32;
+        let dy = if c.1 < y0 { y0 - c.1 } else { c.1.saturating_sub(y1) } as f32;
+        let (a, b) = (dx.max(dy), dx.min(dy));
+        (a + (std::f32::consts::SQRT_2 - 1.0) * b) * min_step
+    };
     let idx = |c: Cell| c.1 * w + c.0;
     let mut best: HashMap<usize, (f32, Option<Cell>)> = HashMap::new();
     let mut heap = BinaryHeap::new();
     best.insert(idx(from), (0.0, None));
-    heap.push((Reverse((0.0f32 * 1e4) as u64), from));
+    heap.push((Reverse((heur(from) * 1e4) as u64), from));
     let mut done = None;
     let mut seen = 0usize;
     while let Some((Reverse(k), c)) = heap.pop() {
-        let cost = k as f32 / 1e4;
-        if best.get(&idx(c)).is_some_and(|b| b.0 + 1e-4 < cost) {
+        let cost = best[&idx(c)].0;
+        if (k as f32 / 1e4) > cost + heur(c) + 1e-3 {
             continue;
         }
         if to.contains(&c) {
@@ -105,7 +158,7 @@ pub fn route(sim: &SimState, from: Cell, to: &[Cell]) -> Option<Path> {
             let next = cost + step;
             if best.get(&idx(n)).is_none_or(|b| next + 1e-4 < b.0) {
                 best.insert(idx(n), (next, Some(c)));
-                heap.push((Reverse((next * 1e4) as u64), n));
+                heap.push((Reverse(((next + heur(n)) * 1e4) as u64), n));
             }
         }
     }
@@ -136,8 +189,11 @@ fn corner_ok(sim: &SimState, a: Cell, b: Cell) -> bool {
 
 fn label_regions(sim: &mut SimState) {
     let (w, h) = (sim.nav.surface.width(), sim.nav.surface.height());
-    let mut regions = vec![0u32; w * h];
     let wet: Vec<bool> = (0..w * h).map(|i| raft_water(sim, (i % w, i / w))).collect();
+    if !sim.fleet.regions.is_empty() && sim.fleet.wet == wet {
+        return;
+    }
+    let mut regions = vec![0u32; w * h];
     let mut next = 0u32;
     let mut queue = std::collections::VecDeque::new();
     for start in 0..w * h {
@@ -163,11 +219,13 @@ fn label_regions(sim: &mut SimState) {
             }
         }
     }
+    sim.fleet.wet = wet;
     sim.fleet.regions = regions;
 }
 
 pub fn step(sim: &mut SimState) {
-    let key = sim.nav.refresh_key();
+    let slot = if sim.water.ice_any { (sim.time_days * 4.0).floor() as u64 } else { sim.time_days.floor() as u64 };
+    let key = sim.nav.refresh_key().map(|k| (k.1, k.2, slot));
     let any = sim.buildings.buildings.iter().any(|b| b.kind.docks_rafts());
     if any && (sim.fleet.regions.is_empty() || sim.fleet.regions_key != key) {
         label_regions(sim);
@@ -201,11 +259,120 @@ pub fn step(sim: &mut SimState) {
     }
 }
 
-pub fn free_raft(sim: &SimState, at: Cell) -> Option<u32> {
+pub fn free_raft_at(sim: &SimState, dock: BuildingId, at: Cell) -> Option<u32> {
     sim.fleet
         .rafts
         .iter()
-        .filter(|b| b.hauler.is_none())
-        .min_by_key(|b| (b.cell.0.abs_diff(at.0) + b.cell.1.abs_diff(at.1), b.id))
-        .map(|b| b.id)
+        .filter(|r| r.hauler.is_none() && (r.raft_landing == dock || joined(sim, r.raft_landing, dock)))
+        .min_by_key(|r| (r.raft_landing != dock, r.cell.0.abs_diff(at.0) + r.cell.1.abs_diff(at.1), r.id))
+        .map(|r| r.id)
+}
+
+pub fn potential_routes(sim: &SimState) -> Vec<PotentialRoute> {
+    let nodes: Vec<(BuildingId, Cell, Vec<u32>, crate::ponds::PondId)> = sim.buildings.buildings.iter()
+        .filter(|b| b.is_complete() && b.kind.docks_rafts())
+        .map(|b| {
+            let (w, h) = b.kind.spec().footprint;
+            let ctr = (b.pos.0 + w / 2, b.pos.1 + h / 2);
+            let nw = sim.nav.surface.width();
+            let mut regs: Vec<u32> = docks(sim, b).into_iter()
+                .filter_map(|c| sim.fleet.regions.get(c.1 * nw + c.0).copied().filter(|&r| r != 0))
+                .collect();
+            regs.sort_unstable();
+            regs.dedup();
+            (b.id, ctr, regs, crate::ponds::pond_of_building(sim, b.id))
+        })
+        .collect();
+    let max_d = crate::colony::LODGE_RADIUS + 40;
+    let max_d2 = max_d * max_d;
+    let mut pairs: Vec<(usize, BuildingId, BuildingId, Cell, Cell)> = Vec::new();
+    for i in 0..nodes.len() {
+        let (a_id, a_pos, ref a_regs, a_pond) = nodes[i];
+        let mut cands: Vec<(usize, BuildingId, Cell)> = Vec::new();
+        for j in (i + 1)..nodes.len() {
+            let (b_id, b_pos, ref b_regs, b_pond) = nodes[j];
+            if a_pond == b_pond { continue; }
+            let d2 = a_pos.0.abs_diff(b_pos.0).pow(2) + a_pos.1.abs_diff(b_pos.1).pow(2);
+            if d2 > max_d2 || d2 < 25 { continue; }
+            if !a_regs.is_empty() && a_regs.iter().any(|r| b_regs.contains(r)) { continue; }
+            cands.push((d2, b_id, b_pos));
+        }
+        cands.sort_by_key(|x| x.0);
+        for (d2, b_id, b_pos) in cands.into_iter().take(2) {
+            pairs.push((d2, a_id, b_id, a_pos, b_pos));
+        }
+    }
+    pairs.sort_by_key(|x| x.0);
+    pairs.into_iter().take(12).filter_map(|(_, from, to, a, b)| feasible_route(sim, from, to, a, b)).collect()
+}
+
+fn feasible_route(sim: &SimState, from: BuildingId, to: BuildingId, start: Cell, goal: Cell) -> Option<PotentialRoute> {
+    let (w, h) = (sim.nav.surface.width(), sim.nav.surface.height());
+    let idx = |c: Cell| c.1 * w + c.0;
+    let water_level = |c: Cell| sim.height.get(c.0, c.1).copied().unwrap_or(0.0) + sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
+    let ref_lvl = water_level(start).max(water_level(goal));
+    let cell_cost = |c: Cell| -> Option<(f32, u8)> {
+        if !sim.fog.explored(c) { return None; }
+        if raft_water(sim, c) { return Some((1.0, 0)); }
+        if sim.water.dam_height.get(c.0, c.1).copied().unwrap_or(0.0) > 0.0 { return Some((12.0, 3)); }
+        if sim.resources.boulder_at(c) { return None; }
+        match water_class(sim, c) {
+            WaterClass::Raftable => Some((1.0, 0)),
+            WaterClass::Frozen => Some((2.0, 0)),
+            WaterClass::Shallow => Some((7.0, 1)),
+            WaterClass::Dry => {
+                let g = sim.height.get(c.0, c.1).copied().unwrap_or(1e6);
+                (g <= ref_lvl + crate::canals::MAX_CUT).then_some((22.0, 2))
+            }
+        }
+    };
+    let mut best: HashMap<usize, (f32, Option<Cell>)> = HashMap::new();
+    let mut heap = BinaryHeap::new();
+    best.insert(idx(start), (0.0, None));
+    heap.push((Reverse(0u64), start));
+    let mut done = None;
+    let mut pops = 0usize;
+    while let Some((Reverse(k), c)) = heap.pop() {
+        let g = best[&idx(c)].0;
+        let h_est = ((c.0.abs_diff(goal.0).pow(2) + c.1.abs_diff(goal.1).pow(2)) as f32).sqrt();
+        if (k as f32 / 100.0) > g + h_est + 0.1 { continue; }
+        if c.0.abs_diff(goal.0) <= 2 && c.1.abs_diff(goal.1) <= 2 {
+            done = Some(c);
+            break;
+        }
+        pops += 1;
+        if pops > 18_000 { return None; }
+        for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let (nx, ny) = (c.0 as i32 + dx, c.1 as i32 + dy);
+            if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h { continue; }
+            let nc = (nx as usize, ny as usize);
+            let Some((step, _)) = cell_cost(nc) else { continue };
+            let ng = g + step;
+            let ni = idx(nc);
+            if best.get(&ni).is_none_or(|b| ng + 1e-3 < b.0) {
+                best.insert(ni, (ng, Some(c)));
+                let nh = ((nc.0.abs_diff(goal.0).pow(2) + nc.1.abs_diff(goal.1).pow(2)) as f32).sqrt();
+                heap.push((Reverse(((ng + nh) * 100.0) as u64), nc));
+            }
+        }
+    }
+    let end = done?;
+    let mut cells = Vec::new();
+    let mut c = end;
+    while let Some(&(_, Some(prev))) = best.get(&idx(c)) {
+        cells.push(c);
+        c = prev;
+    }
+    cells.push(start);
+    cells.reverse();
+    let (mut blocked, mut shallow, mut land, mut locks) = (Vec::new(), 0, 0, 0);
+    for &p in &cells {
+        match cell_cost(p).map_or(0, |x| x.1) {
+            1 => { shallow += 1; blocked.push(p); }
+            2 => { land += 1; blocked.push(p); }
+            3 => { locks += 1; blocked.push(p); }
+            _ => {}
+        }
+    }
+    Some(PotentialRoute { from, to, cells, blocked, shallow, land, locks })
 }

@@ -4,10 +4,12 @@ use sim::buildings::BuildingKind;
 use bevy::prelude::*;
 use std::f32::consts::TAU;
 
-pub const HEAD_PIVOT: Vec3 = Vec3::new(0.0, 0.85, 0.62);
+pub const HEAD_PIVOT: Vec3 = Vec3::new(0.0, 0.84, 0.6);
 pub const TAIL_PIVOT: Vec3 = Vec3::new(0.0, 0.36, -0.6);
-pub const LEG_PIVOTS: [Vec3; 4] = [Vec3::new(-0.3, 0.34, 0.4), Vec3::new(0.3, 0.34, 0.4), Vec3::new(-0.3, 0.36, -0.28), Vec3::new(0.3, 0.36, -0.28)];
-pub const CHEST_HOLD: Vec3 = Vec3::new(0.0, 0.45, 0.85);
+pub const LEG_PIVOTS: [Vec3; 4] = [Vec3::new(-0.29, 0.36, 0.38), Vec3::new(0.29, 0.36, 0.38), Vec3::new(-0.31, 0.38, -0.28), Vec3::new(0.31, 0.38, -0.28)];
+pub const FRONT_BONES: (f32, f32) = (0.18, 0.21);
+pub const HIND_BONES: (f32, f32) = (0.20, 0.23);
+pub const CHEST_HOLD: Vec3 = Vec3::new(0.0, 0.36, 0.90);
 pub const MOUTH: Vec3 = Vec3::new(0.0, -0.28, 0.72);
 
 use crate::palette::{self, pack};
@@ -21,65 +23,66 @@ const INK: u32 = pack(palette::INK);
 fn skin() -> [f32; 3] { mix(hex(FUR_DARK), hex(INK), 0.7) }
 fn skin_light() -> [f32; 3] { mix(hex(FUR_DARK), hex(INK), 0.35) }
 
-fn fur_paint(n: Vec3, old: [f32; 3]) -> [f32; 3] {
-    let back = mix(hex(FUR_DARK), hex(INK), 0.6);
-    let (side, belly) = (hex(FUR), hex(FUR_LIGHT));
-    let up = n.y;
-    let c = if up > 0.0 { mix(side, back, smooth01(0.1, 0.8, up)) } else { mix(side, belly, smooth01(0.05, 0.6, -up)) };
-    mix(old, c, 0.85)
+fn fur_paint(p: Vec3, n: Vec3, old: [f32; 3]) -> [f32; 3] {
+    let back = mix(hex(FUR_DARK), hex(INK), 0.55);
+    let c = super::wolf::coat(p, n, back, hex(FUR), hex(FUR_LIGHT), (33.0, 29.0, 25.0), 0.045);
+    let ao = 1.0 - 0.14 * (1.0 - smooth01(0.18, 0.45, p.y));
+    let c = [c[0] * ao, c[1] * ao, c[2] * ao];
+    mix(old, c, 0.9)
 }
 
-pub fn beaver_body(mb: &mut Mb, o: Vec3) { beaver_body_d(mb, o, true) }
-
-fn beaver_body_d(mb: &mut Mb, o: Vec3, detail: bool) {
+pub fn beaver_body(mb: &mut Mb) {
     let (fd, f, fl) = (hex(FUR_DARK), hex(FUR), hex(FUR_LIGHT));
     let start = mb.len();
-    mb.ellipsoid_g(o + v(0.0, 0.57, -0.14), v(0.54, 0.5, 0.62), fd, f, 14, 9);
-    mb.ellipsoid_g(o + v(0.0, 0.6, 0.3), v(0.43, 0.43, 0.46), fd, f, 12, 8);
-    mb.ellipsoid_g(o + v(0.0, 0.43, 0.16), v(0.37, 0.29, 0.55), mix(f, fl, 0.55), fl, 10, 6);
+    let rings = [
+        (v(0.0, 0.42, -0.74), 0.04, 0.04),
+        (v(0.0, 0.46, -0.66), 0.26, 0.24),
+        (v(0.0, 0.54, -0.48), 0.49, 0.43),
+        (v(0.0, 0.58, -0.22), 0.57, 0.51),
+        (v(0.0, 0.56, 0.06), 0.53, 0.47),
+        (v(0.0, 0.58, 0.32), 0.46, 0.43),
+        (v(0.0, 0.66, 0.54), 0.37, 0.35),
+        (v(0.0, 0.74, 0.67), 0.24, 0.24),
+        (v(0.0, 0.78, 0.72), 0.04, 0.04),
+    ];
+    mb.loft(&rings, 16, f);
     for s in [-1.0, 1.0] {
-        mb.ellipsoid_g(o + v(0.3 * s, 0.47, -0.32), v(0.24, 0.31, 0.36), fd, f, 10, 6);
+        mb.ellipsoid_g(v(0.30 * s, 0.48, -0.32), v(0.24, 0.30, 0.34), fd, f, 10, 6);
     }
-    if detail {
-        mb.ellipsoid_g(o + v(0.0, 0.72, 0.56), v(0.36, 0.3, 0.16), f, fl, 10, 5);
-        for (i, z) in [0.12f32, -0.16, -0.42].into_iter().enumerate() {
-            let y = 1.03 - 0.06 * i as f32 - z.abs() * 0.12;
-            mb.ellipsoid_r(o + v(0.0, y, z), v(0.11, 0.06, 0.16), Quat::from_rotation_x(0.35), mix(f, fd, 0.35));
-        }
+    mb.ellipsoid_g(v(0.0, 0.72, 0.56), v(0.35, 0.28, 0.16), f, fl, 10, 5);
+    for (i, z) in [0.12f32, -0.16, -0.42].into_iter().enumerate() {
+        let y = 0.98 - 0.04 * i as f32 - z.abs() * 0.12;
+        mb.ellipsoid_r(v(0.0, y, z), v(0.11, 0.045, 0.15), Quat::from_rotation_x(0.35), mix(f, fd, 0.35));
     }
-    mb.paint(start, |_, n, c| fur_paint(n, c));
+    mb.paint(start, fur_paint);
 }
 
-pub fn beaver_head(mb: &mut Mb, o: Vec3) { beaver_head_d(mb, o, true) }
-
-fn beaver_head_d(mb: &mut Mb, o: Vec3, detail: bool) {
+pub fn beaver_head(mb: &mut Mb) {
     let (f, fd, fl) = (hex(FUR), hex(FUR_DARK), hex(FUR_LIGHT));
     let start = mb.len();
-    mb.ellipsoid_g(o + v(0.0, 0.05, 0.26), v(0.41, 0.37, 0.39), f, fl, 12, 8);
-    mb.ellipsoid_g(o + v(0.0, 0.26, 0.2), v(0.3, 0.14, 0.26), f, mix(f, fd, 0.3), 10, 5);
-    mb.paint(start, |p, n, c| if p.z - o.z < 0.45 { fur_paint(n, c) } else { c });
+    mb.ellipsoid_g(v(0.0, 0.05, 0.26), v(0.41, 0.37, 0.39), f, fl, 12, 8);
+    mb.ellipsoid_g(v(0.0, 0.26, 0.2), v(0.3, 0.14, 0.26), f, mix(f, fd, 0.3), 10, 5);
+    mb.paint(start, |p, n, c| if p.z < 0.45 { fur_paint(p + HEAD_PIVOT, n, c) } else { c });
     for s in [-1.0, 1.0] {
-        mb.ellipsoid(o + v(0.1 * s, -0.11, 0.58), v(0.15, 0.13, 0.15), fl);
+        mb.ellipsoid_g(v(0.1 * s, -0.11, 0.58), v(0.15, 0.13, 0.15), fl, fl, 8, 5);
     }
-    mb.ellipsoid(o + v(0.0, -0.24, 0.5), v(0.13, 0.08, 0.12), mix(fl, hex(0xffffff), 0.25));
-    mb.ellipsoid_g(o + v(0.0, 0.0, 0.73), v(0.1, 0.07, 0.07), hex(INK), mix(hex(INK), hex(0x8a6a58), 0.5), 10, 6);
+    mb.ellipsoid_g(v(0.0, -0.24, 0.5), v(0.13, 0.08, 0.12), mix(fl, hex(0xffffff), 0.25), mix(fl, hex(0xffffff), 0.25), 8, 5);
+    mb.ellipsoid_g(v(0.0, 0.0, 0.73), v(0.1, 0.07, 0.07), hex(INK), mix(hex(INK), hex(0x8a6a58), 0.5), 8, 5);
     for s in [-1.0, 1.0] {
-        mb.ellipsoid(o + v(0.21 * s, 0.14, 0.5), v(0.095, 0.105, 0.075), hex(INK));
-        mb.ellipsoid(o + v(0.185 * s, 0.185, 0.565), v(0.032, 0.036, 0.03), hex(0xffffff));
-        mb.ellipsoid(o + v(0.23 * s, 0.1, 0.565), v(0.014, 0.016, 0.014), hex(0xffffff));
-        mb.ellipsoid(o + v(0.27 * s, 0.37, 0.1), v(0.12, 0.11, 0.07), mix(fd, hex(INK), 0.3));
-        mb.ellipsoid(o + v(0.27 * s, 0.37, 0.12), v(0.07, 0.06, 0.05), hex(0xd89a8a));
-        mb.ellipsoid(o + v(0.3 * s, -0.05, 0.42), v(0.1, 0.09, 0.09), fl);
-        mb.ellipsoid(o + v(0.3 * s, 0.02, 0.47), v(0.06, 0.035, 0.03), mix(fl, hex(0xe89a8a), 0.55));
-        mb.cuboid(o + v(0.045 * s, -0.27, 0.685), v(0.04, 0.062, 0.026), Quat::IDENTITY, hex(0xE9A55C), hex(0xFFE6BC));
-        if detail {
-            mb.ellipsoid(o + v(0.03 * s, 0.025, 0.79), v(0.022, 0.014, 0.012), hex(0xd8c4b8));
-            for k in 0..3 {
-                let a = (k as f32 - 1.0) * 0.22;
-                let root = o + v(0.15 * s, -0.09 + 0.04 * (1.0 - k as f32), 0.66);
-                let tip = root + v(0.36 * s, 0.03 + a * 0.4, -0.08 + a * 0.3);
-                mb.cyl(root, tip, 0.011, 0.006, hex(0xfff6e4), hex(0xfff6e4), 3);
-            }
+        mb.ellipsoid_g(v(0.21 * s, 0.14, 0.5), v(0.095, 0.105, 0.075), hex(INK), hex(INK), 8, 6);
+        mb.ellipsoid_g(v(0.185 * s, 0.185, 0.565), v(0.032, 0.036, 0.03), hex(0xffffff), hex(0xffffff), 5, 4);
+        mb.ellipsoid_g(v(0.23 * s, 0.1, 0.565), v(0.014, 0.016, 0.014), hex(0xffffff), hex(0xffffff), 4, 3);
+        mb.ellipsoid_g(v(0.27 * s, 0.37, 0.1), v(0.12, 0.11, 0.07), mix(fd, hex(INK), 0.3), mix(fd, hex(INK), 0.3), 8, 5);
+        mb.ellipsoid_g(v(0.27 * s, 0.37, 0.12), v(0.07, 0.06, 0.05), hex(0xd89a8a), hex(0xd89a8a), 6, 4);
+        mb.ellipsoid_g(v(0.3 * s, -0.05, 0.42), v(0.1, 0.09, 0.09), fl, fl, 7, 5);
+        mb.ellipsoid_g(v(0.3 * s, 0.02, 0.47), v(0.06, 0.035, 0.03), mix(fl, hex(0xe89a8a), 0.55), mix(fl, hex(0xe89a8a), 0.55), 6, 4);
+        mb.cuboid(v(0.045 * s, -0.27, 0.685), v(0.04, 0.062, 0.026), Quat::IDENTITY, hex(0xE9A55C), hex(0xFFE6BC));
+        mb.ellipsoid_g(v(0.03 * s, 0.025, 0.79), v(0.022, 0.014, 0.012), hex(0xd8c4b8), hex(0xd8c4b8), 4, 3);
+        for k in 0..3 {
+            let a = (k as f32 - 1.0) * 0.22;
+            let root = v(0.15 * s, -0.09 + 0.04 * (1.0 - k as f32), 0.66);
+            let tip = root + v(0.36 * s, 0.03 + a * 0.4, -0.08 + a * 0.3);
+            mb.cyl(root, tip, 0.011, 0.006, hex(0xfff6e4), hex(0xfff6e4), 3);
         }
     }
 }
@@ -87,36 +90,63 @@ fn beaver_head_d(mb: &mut Mb, o: Vec3, detail: bool) {
 pub fn beaver_lids(mb: &mut Mb) {
     let f = hex(FUR);
     for s in [-1.0, 1.0] {
-        mb.ellipsoid_g(v(0.21 * s, 0.145, 0.512), v(0.106, 0.115, 0.08), f, hex(FUR_LIGHT), 10, 6);
-        mb.ellipsoid_r(v(0.21 * s, 0.12, 0.588), v(0.075, 0.014, 0.018), Quat::from_rotation_z(0.12 * s), hex(INK));
+        mb.ellipsoid_g(v(0.21 * s, 0.145, 0.512), v(0.106, 0.115, 0.08), f, hex(FUR_LIGHT), 8, 5);
+        mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_z(0.12 * s), v(0.21 * s, 0.12, 0.588)) * Mat4::from_scale(v(0.075, 0.014, 0.018)), 6, 3, hex(INK), hex(INK));
     }
 }
 
 pub fn beaver_grey(mb: &mut Mb) {
     let g = hex(0xb8b3ab);
-    mb.ellipsoid(v(0.0, -0.14, 0.66), v(0.2, 0.1, 0.12), g);
+    mb.ellipsoid_g(v(0.0, -0.14, 0.66), v(0.2, 0.1, 0.12), g, g, 8, 5);
     for s in [-1.0, 1.0] {
-        mb.ellipsoid(v(0.17 * s, 0.22, 0.5), v(0.09, 0.03, 0.06), g);
+        mb.ellipsoid_g(v(0.17 * s, 0.22, 0.5), v(0.09, 0.03, 0.06), g, g, 6, 4);
     }
 }
 
 pub fn gnaw_chips(mb: &mut Mb) {
-    let cut = hex(0xf2d9a8);
-    for (p, r) in [(v(0.0, 0.0, 0.0), 0.0f32), (v(0.12, 0.1, -0.05), 0.9), (v(-0.06, 0.16, 0.06), 1.8), (v(0.18, -0.04, 0.08), 2.6)] {
-        mb.cuboid(p, v(0.05, 0.016, 0.035), Quat::from_rotation_y(r) * Quat::from_rotation_x(r * 0.7), cut, mix(cut, hex(0xc9a066), 0.5));
+    let (cut, bark) = (hex(0xf6dfb0), hex(0xc99c5e));
+    for (p, r, s) in [
+        (v(0.0, 0.0, 0.0), 0.0f32, 1.1f32),
+        (v(0.22, 0.16, -0.08), 0.9, 1.0),
+        (v(-0.18, 0.24, 0.10), 1.8, 0.95),
+        (v(0.28, -0.06, 0.14), 2.6, 0.9),
+        (v(-0.24, 0.04, -0.10), 1.3, 0.85),
+    ] {
+        mb.cuboid(p, v(0.10 * s, 0.036 * s, 0.068 * s), Quat::from_rotation_y(r) * Quat::from_rotation_x(r * 0.7), cut, bark);
     }
 }
 
-pub fn beaver_tail(mb: &mut Mb, o: Vec3) { beaver_tail_d(mb, o, true) }
-
-fn beaver_tail_d(mb: &mut Mb, o: Vec3, detail: bool) {
-    let (rx, rz, cz) = (0.46f32, 0.66f32, -0.7f32);
-    mb.ellipsoid(o + v(0.0, 0.0, -0.08), v(0.17, 0.12, 0.22), mix(hex(FUR_DARK), hex(INK), 0.3));
-    let (a, b) = (skin(), skin_light());
-    mb.ellipsoid_g(o + v(0.0, 0.0, cz), v(rx, 0.06, rz), a, b, 14, 6);
-    if !detail {
-        return;
+pub fn dig_clods(mb: &mut Mb) {
+    let (a, b, c) = (hex(0x6b4f35), hex(0x9c805e), hex(0xb8afa6));
+    for (p, col, s) in [
+        (v(0.0, 0.0, 0.0), a, 0.11f32),
+        (v(0.24, 0.18, -0.10), b, 0.095),
+        (v(-0.22, 0.22, 0.08), a, 0.09),
+        (v(0.14, -0.08, 0.18), c, 0.085),
+        (v(-0.18, 0.04, -0.16), b, 0.08),
+    ] {
+        mb.ellipsoid_g(p, v(s, s * 0.78, s * 0.92), col, col, 6, 4);
     }
+}
+
+pub fn forage_bits(mb: &mut Mb) {
+    let (leaf, light, berry) = (hex(0x65b84c), hex(0x9cd86a), hex(0xf05650));
+    for (p, col, s) in [
+        (v(0.0, 0.0, 0.0), leaf, 0.10f32),
+        (v(0.22, 0.16, 0.06), berry, 0.085),
+        (v(-0.20, 0.22, -0.06), light, 0.095),
+        (v(0.10, 0.26, 0.14), berry, 0.075),
+        (v(-0.14, 0.06, 0.16), leaf, 0.085),
+    ] {
+        mb.ellipsoid_g(p, v(s, s * 0.7, s * 0.9), col, col, 6, 4);
+    }
+}
+
+pub fn beaver_tail(mb: &mut Mb) {
+    let (rx, rz, cz) = (0.46f32, 0.66f32, -0.7f32);
+    mb.ellipsoid_g(v(0.0, 0.0, -0.08), v(0.17, 0.12, 0.22), mix(hex(FUR_DARK), hex(INK), 0.3), mix(hex(FUR_DARK), hex(INK), 0.3), 8, 5);
+    let (a, b) = (skin(), skin_light());
+    mb.ellipsoid_g(v(0.0, 0.0, cz), v(rx, 0.06, rz), a, b, 14, 6);
     let scale = mix(skin_light(), hex(INK), 0.45);
     for row in 0..8 {
         let z = -0.2 - row as f32 * 0.13;
@@ -129,45 +159,76 @@ fn beaver_tail_d(mb: &mut Mb, o: Vec3, detail: bool) {
                 continue;
             }
             let y = 0.06 * inside.sqrt();
-            mb.ellipsoid_g(o + v(x, y, z), v(0.05, 0.012, 0.045), scale, scale, 4, 2);
+            mb.ellipsoid_g(v(x, y, z), v(0.05, 0.012, 0.045), scale, scale, 4, 2);
         }
     }
 }
 
-pub fn beaver_leg(mb: &mut Mb, front: bool) {
-    let (fd, f) = (hex(FUR_DARK), hex(FUR));
+pub fn beaver_upper(mb: &mut Mb, front: bool) {
+    let len = if front { FRONT_BONES.0 } else { HIND_BONES.0 };
     let start = mb.len();
+    let (r0, r1) = if front { (0.125, 0.095) } else { (0.16, 0.115) };
+    mb.loft(&[
+        (v(0.0, 0.08, 0.0), 0.03, 0.03),
+        (v(0.0, 0.03, 0.0), r0, r0 * 1.1),
+        (v(0.0, -len * 0.5, 0.0), r0 * 0.9, r0),
+        (v(0.0, -len, 0.0), r1, r1),
+        (v(0.0, -len - 0.04, 0.0), 0.03, 0.03),
+    ], 10, hex(FUR));
+    mb.paint(start, |p, n, c| fur_paint(p + v(0.0, 0.36, 0.0), n, c));
+}
+
+pub fn beaver_lower(mb: &mut Mb, front: bool) {
+    let len = if front { FRONT_BONES.1 } else { HIND_BONES.1 };
+    let start = mb.len();
+    let (r0, r1) = if front { (0.09, 0.065) } else { (0.11, 0.075) };
+    mb.loft(&[
+        (v(0.0, 0.04, 0.0), 0.025, 0.025),
+        (v(0.0, 0.0, 0.0), r0, r0),
+        (v(0.0, -len * 0.65, 0.01), r1, r1),
+        (v(0.0, -len + 0.03, 0.02), r1 * 0.8, r1 * 0.8),
+        (v(0.0, -len, 0.02), 0.02, 0.02),
+    ], 8, hex(FUR));
+    mb.paint(start, |p, n, c| mix(fur_paint(p + v(0.0, 0.25, 0.0), n, c), skin_light(), smooth01(-len * 0.35, -len * 0.85, p.y)));
     if front {
-        mb.ellipsoid_g(v(0.0, -0.15, 0.02), v(0.13, 0.21, 0.14), fd, f, 8, 5);
-        mb.paint(start, |_, n, c| fur_paint(n, c));
-        mb.ellipsoid(v(0.0, -0.3, 0.07), v(0.11, 0.06, 0.13), skin_light());
+        mb.ellipsoid_g(v(0.0, -len + 0.03, 0.07), v(0.105, 0.052, 0.125), skin_light(), skin_light(), 7, 4);
         for k in 0..3 {
-            let x = (k as f32 - 1.0) * 0.06;
-            mb.ellipsoid(v(x, -0.31, 0.19), v(0.032, 0.03, 0.045), skin());
+            let x = (k as f32 - 1.0) * 0.055;
+            mb.ellipsoid_g(v(x, -len + 0.02, 0.18), v(0.03, 0.026, 0.042), skin(), skin(), 5, 3);
         }
     } else {
-        mb.ellipsoid_g(v(0.0, -0.15, 0.04), v(0.16, 0.22, 0.2), fd, f, 8, 5);
-        mb.paint(start, |_, n, c| fur_paint(n, c));
-        mb.ellipsoid_g(v(0.0, -0.335, 0.16), v(0.15, 0.045, 0.26), skin(), skin_light(), 10, 4);
-        mb.ellipsoid(v(0.0, -0.33, 0.32), v(0.2, 0.03, 0.12), skin_light());
+        mb.ellipsoid_g(v(0.0, -len + 0.028, 0.14), v(0.145, 0.042, 0.25), skin(), skin_light(), 8, 4);
+        mb.ellipsoid_g(v(0.0, -len + 0.025, 0.29), v(0.19, 0.028, 0.11), skin_light(), skin_light(), 7, 3);
         for k in 0..5 {
             let a = (k as f32 - 2.0) * 0.22;
-            mb.ellipsoid(v(a.sin() * 0.24, -0.325, 0.18 + a.cos() * 0.24), v(0.035, 0.032, 0.05), skin());
+            mb.ellipsoid_g(v(a.sin() * 0.23, -len + 0.024, 0.16 + a.cos() * 0.23), v(0.034, 0.028, 0.046), skin(), skin(), 5, 3);
         }
     }
 }
 
 pub fn beaver_static(mb: &mut Mb) {
-    beaver_body_d(mb, Vec3::ZERO, false);
-    beaver_head_d(mb, HEAD_PIVOT, false);
-    let mut tail = Mb::new();
-    beaver_tail_d(&mut tail, Vec3::ZERO, false);
-    tail.displace(0, |p| Quat::from_rotation_x(-0.26) * p);
-    mb.append(tail, TAIL_PIVOT);
-    for (i, p) in LEG_PIVOTS.iter().enumerate() {
-        let mut leg = Mb::new();
-        beaver_leg(&mut leg, i < 2);
-        mb.append(leg, *p);
+    let (fd, f, fl) = (hex(FUR_DARK), hex(FUR), hex(FUR_LIGHT));
+    let start = mb.len();
+    mb.loft(&[
+        (v(0.0, 0.42, -0.72), 0.04, 0.04),
+        (v(0.0, 0.56, -0.25), 0.56, 0.50),
+        (v(0.0, 0.58, 0.32), 0.45, 0.42),
+        (v(0.0, 0.76, 0.70), 0.18, 0.18),
+    ], 8, f);
+    mb.ellipsoid_g(HEAD_PIVOT + v(0.0, 0.05, 0.26), v(0.41, 0.37, 0.39), f, fl, 8, 5);
+    mb.paint(start, |p, n, c| fur_paint(p, n, c));
+    for s in [-1.0, 1.0] {
+        mb.ellipsoid_g(HEAD_PIVOT + v(0.27 * s, 0.37, 0.1), v(0.12, 0.11, 0.07), mix(fd, hex(INK), 0.3), mix(fd, hex(INK), 0.3), 5, 3);
+        mb.ellipsoid_g(HEAD_PIVOT + v(0.21 * s, 0.14, 0.5), v(0.095, 0.105, 0.075), hex(INK), hex(INK), 5, 3);
+    }
+    mb.ellipsoid_g(HEAD_PIVOT + v(0.0, 0.0, 0.73), v(0.1, 0.07, 0.07), hex(INK), hex(INK), 5, 3);
+    mb.cuboid(HEAD_PIVOT + v(0.0, -0.27, 0.685), v(0.085, 0.062, 0.026), Quat::IDENTITY, hex(0xE9A55C), hex(0xFFE6BC));
+    let t_start = mb.len();
+    mb.ellipsoid_g(v(0.0, 0.0, -0.7), v(0.46, 0.06, 0.66), skin(), skin_light(), 8, 3);
+    mb.place(t_start, Mat4::from_rotation_translation(Quat::from_rotation_x(-0.26), TAIL_PIVOT));
+    for (k, &p) in LEG_PIVOTS.iter().enumerate() {
+        let r = if k < 2 { 0.12 } else { 0.15 };
+        mb.ellipsoid_g(p + v(0.0, -0.18, 0.05), v(r, 0.2, r * 1.2), fd, f, 6, 4);
     }
 }
 
@@ -286,45 +347,72 @@ pub(super) fn branch(mb: &mut Mb, a: Vec3, b: Vec3, r: f32, leaf: [f32; 3], seed
     }
 }
 
+pub fn season_band(phase: f32) -> u8 {
+    if crate::seasonal::snow(phase) > 0.35 { 2 } else if crate::seasonal::autumn(phase) > 0.35 { 1 } else { 0 }
+}
+
+pub(super) fn leaf_palette(season: u8) -> ([f32; 3], [f32; 3]) {
+    match season {
+        1 => (col(palette::AUTUMN_RUST), hex(0xE0B44E)),
+        2 => (hex(0x6E7866), hex(0xB8C6CC)),
+        _ => (col(palette::LEAF), col(palette::LEAF_LIGHT)),
+    }
+}
+
+fn snow_cap(mb: &mut Mb, from: usize) {
+    let snow = hex(0xDCE8EE);
+    mb.paint(from, |p, n, c| {
+        if p.y > 0.08 && n.y > 0.42 {
+            mix(c, snow, smooth01(0.42, 0.80, n.y) * 0.88)
+        } else {
+            c
+        }
+    });
+}
+
 pub fn footing_of(kind: BuildingKind) -> Option<structures::Footing> {
     use structures::Footing::*;
     let row = kind.row();
     let (x, z) = row.footing_size;
     Some(match row.footing.as_deref()? {
-        "mound" => Mound(x),
-        "ring" => Ring(x),
+        "mound" => Mound(x, z),
+        "ring" => Ring(x, z),
         "piles" => Piles(x, z),
         f => panic!("building {}: no footing {f}", kind.key()),
     })
 }
 
-pub fn struct_mesh(kind: BuildingKind, stage: u8) -> Mesh {
+pub fn struct_mesh(kind: BuildingKind, stage: u8, look_bits: u8, far: bool) -> Mesh {
     let mut mb = Mb::new();
     let dry = stage == DRY_STAGE;
     let f = if dry { 1.0 } else { stage.min(STAGES) as f32 / STAGES as f32 };
+    let season = look_bits & 3;
+    let fill = if stage == STAGES { (look_bits >> 2).min(2) } else { 0 };
     match kind.row().model.as_str() {
-        "lodge" => lodge(&mut mb, f),
-        "cache_island" => islands::cache_island(&mut mb, f),
-        "feed_pile" => islands::feed_pile(&mut mb, f),
-        "stone_cache" => islands::stone_cache(&mut mb, f),
-        "willow_shallows" => islands::willow_shallows(&mut mb, f),
-        "haul_island" => islands::haul_island(&mut mb, f),
-        "watch_mound" => islands::watch_mound(&mut mb, f),
-        "raft_landing" => structures::raft_landing(&mut mb, f),
+        "lodge" => lodge(&mut mb, f, season, far),
+        "cache_island" => islands::cache_island(&mut mb, f, fill, far),
+        "feed_pile" => islands::feed_pile(&mut mb, f, fill, season, far),
+        "stone_cache" => islands::stone_cache(&mut mb, f, fill, far),
+        "willow_shallows" => islands::willow_shallows(&mut mb, f, fill, season, far),
+        "haul_island" => islands::haul_island(&mut mb, f, far),
+        "watch_mound" => islands::watch_mound(&mut mb, f, far),
+        "raft_landing" => structures::raft_landing(&mut mb, f, fill, season, far),
         m => panic!("building {}: no model {m}", kind.key()),
     }
     if let Some(fo) = footing_of(kind) {
         let (hx, hz) = match fo {
-            structures::Footing::Mound(r) | structures::Footing::Ring(r) => (r, r),
-            structures::Footing::Piles(x, z) => (x, z),
+            structures::Footing::Mound(x, z) | structures::Footing::Ring(x, z) | structures::Footing::Piles(x, z) => (x, z),
         };
         if dry {
-            structures::decay(&mut mb, hx, hz);
+            structures::decay(&mut mb, hx, hz, far);
         }
-        structures::footing(&mut mb, fo, dry);
+        structures::footing(&mut mb, fo, dry, far);
         if dry {
             mb.weather(col(palette::DECAY), 0.15);
         }
+    }
+    if season == 2 && !dry {
+        snow_cap(&mut mb, 0);
     }
     mb.build()
 }
@@ -334,10 +422,10 @@ pub fn reinforcement_mesh(kind: BuildingKind) -> Mesh {
     let (dark, light) = (col(palette::MUD_DARK), col(palette::DAM_MUD));
     let stone = (hex(0x77777c), hex(0xb7b5b2));
     match footing_of(kind).unwrap_or(structures::Footing::Piles(2.5, 1.4)) {
-        structures::Footing::Mound(radius) | structures::Footing::Ring(radius) => {
+        structures::Footing::Mound(rx, rz) | structures::Footing::Ring(rx, rz) => {
             for k in 0..16 {
                 let angle = k as f32 * TAU / 16.0;
-                let p = v(angle.cos() * (radius + 0.10), 0.08, angle.sin() * (radius + 0.10));
+                let p = v(angle.cos() * (rx + 0.10), 0.08, angle.sin() * (rz + 0.10));
                 if k % 3 == 0 {
                     mb.ellipsoid_g(p, v(0.4, 0.28, 0.34), stone.0, stone.1, 7, 4);
                 } else {
@@ -368,7 +456,7 @@ pub fn pebble_facing_mesh(kind: BuildingKind) -> Mesh {
     let (dark, light) = (hex(0x6e6e74), hex(0xc2c0bc));
     let mut r = Rng(77);
     let (rx, rz, n) = match footing_of(kind).unwrap_or(structures::Footing::Piles(2.5, 1.4)) {
-        structures::Footing::Mound(radius) | structures::Footing::Ring(radius) => (radius + 0.45, radius + 0.45, 22),
+        structures::Footing::Mound(x, z) | structures::Footing::Ring(x, z) => (x + 0.42, z + 0.42, 22),
         structures::Footing::Piles(x, z) => (x + 0.55, z + 0.55, 20),
     };
     for k in 0..n {
@@ -390,12 +478,12 @@ fn seedling_sprig(mb: &mut Mb, a: Vec3, b: Vec3) {
     mb.ellipsoid_g(a, v(0.11, 0.08, 0.11), col(palette::MUD_DARK), hex(0x77573a), 6, 4);
 }
 
-fn lodge(mb: &mut Mb, f: f32) {
+fn lodge(mb: &mut Mb, f: f32, season: u8, far: bool) {
     let (rad, hgt) = (3.3f32, 3.0f32);
     let done = f >= 1.0;
     let built = if done { 1.0 } else { 0.22 + 0.7 * f };
     let shape = |t: f32| rad * (1.0 - t.powf(1.5)).max(0.0).powf(0.75);
-    let n = 9;
+    let n = if far { 6 } else { 9 };
     let top_t = built.min(0.97);
     let mut prof: Vec<(f32, f32)> = (0..=n).map(|k| {
         let t = top_t * k as f32 / n as f32;
@@ -405,10 +493,10 @@ fn lodge(mb: &mut Mb, f: f32) {
         prof.push((0.0, hgt * 0.99));
     }
     let start = mb.len();
-    mb.lathe(Mat4::IDENTITY, &prof, 20, col(palette::MUD_DARK), col(palette::DAM_MUD), true);
+    mb.lathe(Mat4::IDENTITY, &prof, if far { 10 } else { 20 }, col(palette::MUD_DARK), col(palette::DAM_MUD), true);
     if !done {
         let y = hgt * top_t;
-        mb.lathe(Mat4::from_translation(v(0.0, y - 0.04, 0.0)), &[(shape(top_t) * 0.92, 0.0), (0.0, -0.3)], 18, hex(0x24170e), hex(0x24170e), false);
+        mb.lathe(Mat4::from_translation(v(0.0, y - 0.04, 0.0)), &[(shape(top_t) * 0.92, 0.0), (0.0, -0.3)], if far { 10 } else { 18 }, hex(0x24170e), hex(0x24170e), false);
     }
     let wob = |p: Vec3| {
         let a = p.z.atan2(p.x);
@@ -416,9 +504,10 @@ fn lodge(mb: &mut Mb, f: f32) {
         v(p.x * k, p.y * (1.0 + 0.03 * (5.0 * a).sin()), p.z * k)
     };
     mb.displace(start, wob);
+    mb.renormal(start);
     let surface = |t: f32, a: f32| wob(v(shape(t) * a.cos(), hgt * t, shape(t) * a.sin()));
     let mut r = Rng(1234);
-    let count = (150.0 * built) as usize;
+    let count = ((if far { 28.0 } else { 140.0 }) * built) as usize;
     for i in 0..count {
         let t = r.range(0.02, (top_t - 0.04).max(0.05));
         let a = r.range(0.0, TAU);
@@ -433,7 +522,7 @@ fn lodge(mb: &mut Mb, f: f32) {
         let rr = r.range(0.06, 0.095);
         let c = p + out * rr * 0.7;
         let k = r.next();
-        if k < 0.12 {
+        if k < 0.14 {
             stick_c(mb, c - dir * l * 0.5, c + dir * l * 0.5, rr, mix(col(palette::PEELED), col(palette::BARK_LIGHT), 0.3));
         } else {
             stick(mb, c - dir * l * 0.5, c + dir * l * 0.5, rr, k);
@@ -441,24 +530,30 @@ fn lodge(mb: &mut Mb, f: f32) {
     }
     if done {
         let mut m = Rng(4321);
-        for _ in 0..16 {
-            let (t, a) = (m.range(0.05, 0.7), m.range(0.0, TAU));
-            let p = surface(t, a);
-            let up = (p - v(0.0, p.y * 0.3, 0.0)).normalize_or_zero();
-            let s = m.range(0.4, 0.65);
-            mb.ellipsoid_r(p, v(s, 0.06, s * 0.8), Quat::from_rotation_arc(Vec3::Y, up), mix(col(palette::MUD_DARK), col(palette::DAM_MUD), 0.4 + 0.4 * m.next()));
+        mb.disc(v(0.0, hgt * 0.99, 0.0), 0.52, 0.52, hex(0x281B12), if far { 8 } else { 12 });
+        if !far {
+            for _ in 0..16 {
+                let (t, a) = (m.range(0.05, 0.7), m.range(0.0, TAU));
+                let p = surface(t, a);
+                let up = (p - v(0.0, p.y * 0.3, 0.0)).normalize_or_zero();
+                let s = m.range(0.4, 0.65);
+                mb.ellipsoid_r(p, v(s, 0.06, s * 0.8), Quat::from_rotation_arc(Vec3::Y, up), mix(col(palette::MUD_DARK), col(palette::DAM_MUD), 0.4 + 0.4 * m.next()));
+            }
         }
-        for k in 0..7 {
-            let a = k as f32 * TAU / 7.0 + m.range(-0.2, 0.2);
-            let base = v(a.cos() * 0.35, hgt * 0.9, a.sin() * 0.35);
-            stick_c(mb, base, base + v(a.cos() * 0.25, m.range(0.5, 0.8), a.sin() * 0.25), 0.06, col(palette::BARK_DARK));
+        for k in 0..(if far { 4 } else { 7 }) {
+            let a = k as f32 * TAU / (if far { 4.0 } else { 7.0 }) + m.range(-0.2, 0.2);
+            let base = v(a.cos() * 0.42, hgt * 0.9, a.sin() * 0.42);
+            stick_c(mb, base, base + v(a.cos() * 0.28, m.range(0.55, 0.85), a.sin() * 0.28), 0.065, col(palette::BARK_DARK));
         }
-        for _ in 0..5 {
-            let (t, a) = (m.range(0.15, 0.55), m.range(0.0, TAU));
-            let s = m.range(0.3, 0.5);
-            mb.ellipsoid_g(surface(t, a), v(s, s * 0.35, s), col(palette::LEAF), col(palette::LEAF_LIGHT), 8, 4);
+        if !far {
+            let (la, lb) = leaf_palette(season);
+            for _ in 0..5 {
+                let (t, a) = (m.range(0.15, 0.55), m.range(0.0, TAU));
+                let s = m.range(0.3, 0.5);
+                mb.ellipsoid_g(surface(t, a), v(s, s * 0.35, s), la, lb, 7, 4);
+            }
         }
-    } else {
+    } else if !far {
         site_markers(mb, rad + 1.3, rad + 1.3, 0.0);
         stick_pile(mb, v(-3.2, 0.0, 3.9), 0.8, 9, 17);
         mud_lump(mb, v(3.9, 0.15, 2.9), 1.4);
@@ -515,45 +610,15 @@ pub fn paw_load_mesh(good: sim::buildings::Good) -> Mesh {
         "seedlings" => seedling_sprig(&mut mb, v(-0.12, -0.12, 0.02), v(0.42, 0.3, 0.2)),
         "food" => {
             for k in 0..3 {
-                let a = (k as f32 - 1.0) * 0.35;
-                let d = v(a.sin(), 0.25, a.cos() * 0.3).normalize() * 0.4;
-                stick_c(&mut mb, -d * 0.3, d, 0.025, hex(0x6f8a3a));
-                mb.ellipsoid_g(d * 0.85, v(0.16, 0.1, 0.14), col(palette::LEAF), col(palette::LEAF_LIGHT), 7, 4);
+                let a = (k as f32 - 1.0) * 0.45;
+                let d = v(a.sin() * 0.24, 0.14, 0.12 + a.cos() * 0.1);
+                stick_c(&mut mb, v(-a.sin() * 0.12, -0.08, -0.04), d, 0.022, hex(0x6f8a3a));
+                mb.ellipsoid_g(d * 0.9, v(0.11, 0.075, 0.095), col(palette::LEAF), col(palette::LEAF_LIGHT), 6, 4);
             }
         }
         m => panic!("good {}: no model {m}", good.key()),
     }
     mb.build()
-}
-
-pub fn felled_mesh(logs: u8, branches: bool) -> Mesh {
-    let mut mb = Mb::new();
-    let (bark, cut) = (hex(0x7a5230), hex(0xeed3a0));
-    mb.append(stump_low(), Vec3::ZERO);
-    for i in 0..logs as usize {
-        let x = 0.9 + i as f32 * 1.7;
-        let z = 0.12 * (i as f32 * 2.1).sin();
-        mb.log(v(x, 0.34, z), v(x + 1.6, 0.34, z + 0.05), 0.32 - 0.03 * i as f32, bark, cut, 9);
-        mb.ellipsoid(v(x + 0.8, 0.0, z), v(0.8, 0.09, 0.3), hex(0x2f6a2a));
-    }
-    if branches {
-        let x0 = 0.9 + logs as f32 * 1.7 + 0.2;
-        for k in 0..5 {
-            let a = (k as f32 - 2.0) * 0.38;
-            stick(&mut mb, v(x0, 0.3, 0.0), v(x0 + 1.5 * a.cos(), 0.55 + 0.12 * (k % 3) as f32, 1.5 * a.sin()), 0.07, 0.4);
-        }
-        mb.ellipsoid_g(v(x0 + 1.0, 0.7, 0.0), v(1.1, 0.55, 0.9), hex(0x3f7f2f), hex(0x7bb04a), 8, 5);
-        mb.ellipsoid(v(x0 + 1.5, 0.85, 0.4), v(0.6, 0.35, 0.5), hex(0x5fae3c));
-    }
-    mb.build()
-}
-
-fn stump_low() -> Mb {
-    let mut mb = Mb::new();
-    let bark = hex(0x7a5230);
-    mb.lathe(Mat4::IDENTITY, &[(0.0, -0.1), (0.55, -0.1), (0.4, 0.12), (0.34, 0.3)], 10, bark, bark, true);
-    mb.lathe(Mat4::IDENTITY, &[(0.34, 0.3), (0.0, 0.32)], 10, hex(0xeed3a0), hex(0xf6e2b8), false);
-    mb
 }
 
 pub fn heap_mesh(good: sim::buildings::Good) -> Mesh {

@@ -1,5 +1,20 @@
 include!(concat!(env!("OUT_DIR"), "/starts_constants.rs"));
+use crate::water::Cell;
 use crate::SimState;
+
+const MAP_STARTS: [(&str, Cell); 11] = [
+    ("algonquin", (198, 192)),
+    ("voyageurs", (96, 203)),
+    ("bavarian", (360, 52)),
+    ("telemark", (155, 389)),
+    ("voyageurs_forks", (244, 424)),
+    ("adirondacks_fork", (84, 384)),
+    ("adirondacks_huntington", (168, 332)),
+    ("agder_tarn", (128, 428)),
+    ("voyageurs_twin", (54, 291)),
+    ("algonquin_mizzy", (212, 208)),
+    ("bavarian_lusen", (108, 353)),
+];
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum StartError {
@@ -21,216 +36,10 @@ pub(crate) fn dist2(a: Cell, b: Cell) -> usize {
     a.0.abs_diff(b.0).pow(2) + a.1.abs_diff(b.1).pow(2)
 }
 
-struct RiverPlan {
-    camp: Cell,
-    dam: Vec<Cell>,
-    height: f32,
-}
-
-fn dam_candidates(sim: &SimState, around: Option<(Cell, usize)>, limit: usize) -> Vec<(f32, Vec<Cell>, f32)> {
-    let size = sim.world.size;
-    let is_river = |x: usize, y: usize| sim.world.river.get(x, y).copied().unwrap_or(false);
-    let up = upstream_map(sim);
-    let bed = |c: Cell| sim.height.get(c.0, c.1).copied().unwrap_or(0.0);
-    let mut out = Vec::new();
-    'search: for y in EDGE_MARGIN..size - EDGE_MARGIN {
-        for x in EDGE_MARGIN..size - EDGE_MARGIN {
-            if !is_river(x, y) || (x + y) % CANDIDATE_STRIDE != 0
-                || around.is_some_and(|(camp, radius)| dist2((x,y),camp)>radius*radius) {
-                continue;
-            }
-            if reach_drop(sim, &up, (x, y), bed) < MIN_DROP {
-                continue;
-            }
-            for (dx, dy) in [(1isize, 0isize), (0, 1), (1, 1), (1, -1)] {
-                let at = |t: isize| ((x as isize + dx * t) as usize, (y as isize + dy * t) as usize);
-                let reach = |dir: isize| (1..12).find(|&k| !is_river(at(dir * k).0, at(dir * k).1)).unwrap_or(12);
-                let (left, right) = (-reach(-1), reach(1));
-                let low = (left + 1..right).map(|t| bed(at(t))).fold(f32::INFINITY, f32::min);
-                for height in DAM_HEIGHTS {
-                    let head = crate::water::spill_head(SPILL_FLOW_MARGIN * sim.world.river_flow.get(x, y).copied().unwrap_or(0.0), sim.water.cell_m);
-                    let ties_in = |t: isize| bed(at(t)) >= low + height + head;
-                    let (Some(l), Some(r)) = ((0..MAX_DAM_CELLS as isize).map(|k| left - k).find(|&t| ties_in(t - 1)), (0..MAX_DAM_CELLS as isize).map(|k| right + k).find(|&t| ties_in(t + 1))) else { continue };
-                    let cells: Vec<Cell> = (l..=r).map(at).collect();
-                    if cells.len() > MAX_DAM_CELLS {
-                        continue;
-                    }
-                    let Some(p) = crate::dam_preview::preview(sim, &cells, height) else { continue };
-                    if p.spill_at.is_some() {
-                        continue;
-                    }
-                    let area = p.flooded.len();
-                    if p.rise >= START_RISE && POND_AREA_RANGE.contains(&area) && holds(sim, &cells, &p.flooded) {
-                        let score = area.abs_diff(POND_AREA) as f32 + cells.len() as f32 * 20.0;
-                        out.push((score, cells.clone(), height));
-                        if out.len() >= limit { break 'search; }
-                    }
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    out
-}
-
-fn holds(sim: &SimState, dam: &[Cell], flooded: &[Cell]) -> bool {
-    let size = sim.world.size;
-    let pond: std::collections::HashSet<Cell> = flooded.iter().copied().collect();
-    if flooded.iter().any(|&(x, y)| x == 0 || y == 0 || x + 1 == size || y + 1 == size) {
-        return false;
-    }
-    let Some(mut at) = dam_river_cell(sim, dam) else { return false };
-    for _ in 0..2 * REACH {
-        match sim.world.downstream(at.0, at.1) {
-            Some(d) if !dam.contains(&d) => {
-                if pond.contains(&d) {
-                    return false;
-                }
-                at = d;
-            }
-            Some(d) => at = d,
-            None => break,
-        }
-    }
-    true
-}
-
-fn upstream_map(sim: &SimState) -> Vec<Option<Cell>> {
-    let size = sim.world.size;
-    let is_river = |(x, y): Cell| sim.world.river.get(x, y).copied().unwrap_or(false);
-    let acc = |(x, y): Cell| sim.world.flow_acc.get(x, y).copied().unwrap_or(0);
-    let mut up: Vec<Option<Cell>> = vec![None; size * size];
-    for c in (0..size * size).map(|i| (i % size, i / size)).filter(|&c| is_river(c)) {
-        if let Some(d) = sim.world.downstream(c.0, c.1).filter(|&d| is_river(d)) {
-            let slot = &mut up[d.1 * size + d.0];
-            if slot.is_none_or(|u| (acc(c), c) > (acc(u), u)) {
-                *slot = Some(c);
-            }
-        }
-    }
-    up
-}
-
-fn reach_drop(sim: &SimState, up: &[Option<Cell>], at: Cell, level: impl Fn(Cell) -> f32) -> f32 {
-    let size = sim.world.size;
-    let (mut top, mut bottom) = (at, at);
-    for _ in 0..REACH {
-        if let Some(u) = up[top.1 * size + top.0] {
-            top = u;
-        }
-        if let Some(d) = sim.world.downstream(bottom.0, bottom.1) {
-            bottom = d;
-        }
-    }
-    level(top) - level(bottom)
-}
-
-fn dam_river_cell(sim: &SimState, dam: &[Cell]) -> Option<Cell> {
-    let bed = |c: &Cell| sim.height.get(c.0, c.1).copied().unwrap_or(f32::INFINITY);
-    dam.iter().copied().filter(|&(x, y)| sim.world.river.get(x, y) == Some(&true)).min_by(|a, b| bed(a).total_cmp(&bed(b)))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct DamEffect {
-    pub rise: f32,
-    pub flooded: usize,
-    pub newly_flooded: usize,
-    pub drop: f32,
-    pub fills: bool,
-}
-
-impl DamEffect {
-    fn closeness(&self) -> f32 {
-        (self.rise / START_RISE).min(self.newly_flooded as f32 / START_NEW.max(self.flooded / 4) as f32)
-    }
-
-    pub fn is_visible(&self) -> bool {
-        self.rise >= START_RISE && self.newly_flooded >= START_NEW.max(self.flooded / 4) && self.drop >= MIN_DROP
-    }
-}
-
-pub fn dam_effect(sim: &SimState, dam: &[Cell], height: f32) -> Option<DamEffect> {
-    let p = crate::dam_preview::preview(sim, dam, height)?;
-    let wet = |&&(x, y): &&Cell| {
-        sim.water.depth.get(x, y).is_some_and(|d| *d >= crate::buildings::WET_DEPTH)
-            || sim.world.river.get(x, y).copied().unwrap_or(false)
-            || sim.world.lake.get(x, y).copied().unwrap_or(false)
-    };
-    let surface = |(x, y): Cell| sim.height.get(x, y).copied().unwrap_or(0.0) + sim.water.depth.get(x, y).copied().unwrap_or(0.0);
-    let drop = reach_drop(sim, &upstream_map(sim), dam_river_cell(sim, dam)?, surface);
-    Some(DamEffect { rise: p.rise, flooded: p.flooded.len(), newly_flooded: p.flooded.iter().filter(|c| !wet(c)).count(), drop, fills: p.fills(START_INFLOW_MARGIN) })
-}
-
 fn settle_water(sim: &mut SimState) {
     sim.water.refresh(&sim.height);
     sim.water.time_days = 0.0;
     sim.water.reset_books();
-}
-
-fn river_spots(sim: &SimState) -> Vec<(usize, Cell)> {
-    const STRIDE: usize = 4;
-    const BANK: usize = 10;
-    let (n, r) = (sim.world.size, RIVERS_RADIUS);
-    let is_river = |(x, y): Cell| sim.world.river.get(x, y).copied().unwrap_or(false);
-    let river: Vec<Cell> = (0..n * n).map(|i| (i % n, i / n)).filter(|&c| is_river(c)).collect();
-    let mut fed: std::collections::HashMap<Cell, Vec<Cell>> = std::collections::HashMap::new();
-    for &c in &river {
-        if let Some(d) = sim.world.downstream(c.0, c.1) {
-            fed.entry(d).or_default().push(c);
-        }
-    }
-    let dry = |(x, y): Cell| !is_river((x, y)) && !sim.world.lake.get(x, y).copied().unwrap_or(false)
-        && sim.water.depth.get(x, y).is_none_or(|d| *d <= crate::buildings::WET_DEPTH);
-    let mut scored = Vec::new();
-    for y in (r..n.saturating_sub(r)).step_by(STRIDE) {
-        for x in (r..n.saturating_sub(r)).step_by(STRIDE) {
-            if !dry((x, y)) || !river.iter().any(|&c| dist2(c, (x, y)) <= BANK * BANK) {
-                continue;
-            }
-            let near: std::collections::HashSet<Cell> = river.iter().copied().filter(|&c| dist2(c, (x, y)) <= r * r).collect();
-            let entries: Vec<Cell> = near.iter().copied()
-                .filter(|c| !fed.get(c).is_some_and(|ups| ups.iter().any(|u| near.contains(u))))
-                .collect();
-            let mut below = std::collections::HashSet::new();
-            for &e in &entries {
-                let mut at = sim.world.downstream(e.0, e.1);
-                for _ in 0..6 * r {
-                    let Some(c) = at else { break };
-                    below.insert(c);
-                    at = sim.world.downstream(c.0, c.1);
-                }
-            }
-            let branches = entries.iter().filter(|e| !below.contains(e)).count();
-            scored.push(((branches, near.len()), (x, y)));
-        }
-    }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.1.cmp(&b.1.1)).then(a.1.0.cmp(&b.1.0)));
-    let mut spots: Vec<(usize, Cell)> = Vec::new();
-    for ((branches, _), c) in scored {
-        if spots.iter().all(|&(_, s)| dist2(s, c) > r * r) {
-            spots.push((branches, c));
-        }
-    }
-    spots
-}
-
-fn camp_fits(sim: &SimState, c: Cell, pond: &std::collections::HashSet<Cell>, trees: &[Cell]) -> bool {
-    let size = sim.world.size;
-    let wet = |(x, y): Cell| {
-        sim.water.depth.get(x, y).is_some_and(|d| *d > crate::buildings::WET_DEPTH)
-            || sim.world.river.get(x, y).copied().unwrap_or(false)
-            || sim.world.lake.get(x, y).copied().unwrap_or(false)
-            || pond.contains(&(x, y))
-    };
-    let near = |r: usize| (c.1.saturating_sub(r)..=(c.1 + r).min(size - 1)).flat_map(move |y| (c.0.saturating_sub(r)..=(c.0 + r).min(size - 1)).map(move |x| (x, y)));
-    c.0 >= 3 && c.1 >= 3 && c.0 + 3 < size && c.1 + 3 < size
-        && near(2).all(|n| !wet(n))
-        && near(BANK_MAX).any(|(x, y)| sim.world.river.get(x, y).copied().unwrap_or(false))
-        && trees.iter().filter(|&&t| dist2(c, t) <= TREE_RADIUS * TREE_RADIUS && dist2(c, t) > 9).take(TREES_WANTED).count() >= TREES_WANTED
-}
-
-fn trees(sim: &SimState) -> Vec<Cell> {
-    sim.resources.items().iter().filter(|r| r.kind.is_tree()).map(|r| r.cell).collect()
 }
 
 fn cells_by_distance(sim: &SimState, from: Cell, r: usize) -> Vec<Cell> {
@@ -243,65 +52,22 @@ fn cells_by_distance(sim: &SimState, from: Cell, r: usize) -> Vec<Cell> {
     cells
 }
 
-fn camp_near(sim: &SimState, dam: &[Cell], height: f32) -> Option<Cell> {
-    let pond = crate::dam_preview::preview(sim, dam, height)?.flooded.into_iter().collect();
-    let mid = dam[dam.len() / 2];
-    let trees = trees(sim);
-    cells_by_distance(sim, mid, 60).into_iter()
-        .filter(|&c| CAMP_DAM_DIST.contains(&(dist2(c, mid).isqrt())))
-        .find(|&c| camp_fits(sim, c, &pond, &trees))
-}
-
-fn river_plan(sim: &mut SimState) -> Option<RiverPlan> {
-    settle_water(sim);
-    let reach = RIVERS_RADIUS;
-    let trees = trees(sim);
-    let dry = std::collections::HashSet::new();
-    for (_, spot) in river_spots(sim).into_iter().take(SPOTS_TRIED) {
-        let Some(camp) = cells_by_distance(sim, spot, reach).into_iter().find(|&c| camp_fits(sim, c, &dry, &trees)) else { continue };
-        for radius in [2 * reach, 4 * reach, 8 * reach] {
-            if let Some((dam, height)) = best_dam(sim, dam_candidates(sim, Some((camp, radius)), 32), camp) {
-                return Some(RiverPlan { camp, dam, height });
+fn fallback_camp(sim: &SimState) -> Option<Cell> {
+    let n = sim.world.size;
+    let mid = (n / 2, n / 2);
+    let mut best: Option<(usize, Cell)> = None;
+    for y in (4..n.saturating_sub(4)).step_by(2) {
+        for x in (4..n.saturating_sub(4)).step_by(2) {
+            let c = (x, y);
+            if crate::resources::is_bank(&sim.world, c) && crate::site::can_settle(sim, c).is_ok() {
+                let d = dist2(c, mid);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, c));
+                }
             }
         }
     }
-    let mut best: Option<(DamKey, RiverPlan)> = None;
-    for (_, dam, height) in dam_candidates(sim, None, 32) {
-        let Some(key) = dam_key(sim, &dam, height) else { continue };
-        if best.as_ref().is_some_and(|(b, _)| *b >= key) {
-            continue;
-        }
-        let Some(camp) = camp_near(sim, &dam, height) else { continue };
-        best = Some((key, RiverPlan { camp, dam, height }));
-    }
-    best.map(|(_, plan)| plan)
-}
-
-const SPOTS_TRIED: usize = 6;
-
-type DamKey = (u8, bool, f32);
-
-fn dam_key(sim: &SimState, dam: &[Cell], height: f32) -> Option<DamKey> {
-    let effect = dam_effect(sim, dam, height)?;
-    crate::dams::check_line(sim, dam).ok()?;
-    Some((effect.fills as u8 + effect.is_visible() as u8, effect.drop >= MIN_DROP, effect.closeness()))
-}
-
-fn best_dam(sim: &SimState, candidates: Vec<(f32, Vec<Cell>, f32)>, camp: Cell) -> Option<(Vec<Cell>, f32)> {
-    let trees = trees(sim);
-    let mut fit: Vec<(DamKey, usize, Vec<Cell>, f32)> = candidates.into_iter()
-        .filter_map(|(_, dam, height)| {
-            let away = dist2(dam[dam.len() / 2], camp).isqrt();
-            if away < *CAMP_DAM_DIST.start() {
-                return None;
-            }
-            let key = dam_key(sim, &dam, height)?;
-            let pond = crate::dam_preview::preview(sim, &dam, height)?.flooded.into_iter().collect();
-            camp_fits(sim, camp, &pond, &trees).then_some((key, away, dam, height))
-        })
-        .collect();
-    fit.sort_by(|a, b| (b.0.0, b.0.1).cmp(&(a.0.0, a.0.1)).then(a.1.cmp(&b.1)).then(b.0.2.total_cmp(&a.0.2)));
-    fit.into_iter().next().map(|(_, _, dam, height)| (dam, height))
+    best.map(|(_, c)| c)
 }
 
 fn swim_cells(sim: &SimState, landing: Cell, n: usize) -> Vec<Cell> {
@@ -384,34 +150,13 @@ pub(crate) fn settle(sim: &mut SimState, cell: Cell) -> Result<(), crate::SimErr
     Ok(())
 }
 
-fn build_river(seed: u64) -> Result<(SimState, DamSite), StartError> {
-    build_river_on(SimState::new(seed))
-}
-
-fn build_river_on(mut sim: SimState) -> Result<(SimState, DamSite), StartError> {
-    let mut plan = river_plan(&mut sim).ok_or(StartError::NoSite)?;
-    if crate::site::can_settle(&sim, plan.camp).is_err() {
-        let (cx, cy) = plan.camp;
-        let r = 50usize;
-        let mut best: Option<(f32, Cell)> = None;
-        for y in cy.saturating_sub(r)..(cy + r).min(sim.world.size) {
-            for x in cx.saturating_sub(r)..(cx + r).min(sim.world.size) {
-                if crate::site::can_settle(&sim, (x, y)).is_ok() {
-                    let v = crate::site::score(&sim, (x, y)).overall() - 0.01 * (x.abs_diff(cx) + y.abs_diff(cy)) as f32;
-                    if best.is_none_or(|(b, _)| v > b) {
-                        best = Some((v, (x, y)));
-                    }
-                }
-            }
-        }
-        if let Some((_, c)) = best {
-            plan.camp = c;
-        }
-    }
+fn prepare(mut sim: SimState, preset: Option<Cell>) -> Result<(SimState, Cell), StartError> {
+    settle_water(&mut sim);
+    let camp = preset.or_else(|| fallback_camp(&sim)).ok_or(StartError::NoSite)?;
     sim.fog = crate::fog::Fog::unseen(sim.world.size);
-    sim.fog.reveal((plan.camp.0 as f32 + 0.5, plan.camp.1 as f32 + 0.5), crate::fog::ARRIVAL_SIGHT);
-    mud_near_camp(&mut sim, plan.camp, &plan.dam, plan.height);
-    Ok((sim, DamSite { cells: plan.dam, height: plan.height, camp: plan.camp }))
+    sim.fog.reveal((camp.0 as f32 + 0.5, camp.1 as f32 + 0.5), crate::fog::ARRIVAL_SIGHT);
+    mud_near_camp(&mut sim, camp);
+    Ok((sim, camp))
 }
 
 pub(crate) fn mud_near(sim: &SimState, camp: Cell) -> f32 {
@@ -422,14 +167,12 @@ pub(crate) fn mud_near(sim: &SimState, camp: Cell) -> f32 {
         .sum()
 }
 
-fn mud_near_camp(sim: &mut SimState, camp: Cell, dam: &[Cell], height: f32) {
+fn mud_near_camp(sim: &mut SimState, camp: Cell) {
     let mut have = mud_near(sim, camp);
     if have >= START_MUD {
         return;
     }
-    let mut clear: std::collections::HashSet<Cell> = dam.iter().copied()
-        .chain(crate::dam_preview::preview(sim, dam, height).map(|p| p.flooded).unwrap_or_default())
-        .chain(sim.resources.items().iter().map(|r| r.cell))
+    let mut clear: std::collections::HashSet<Cell> = sim.resources.items().iter().map(|r| r.cell)
         .chain(sim.buildings.buildings.iter().flat_map(|b| b.cells()))
         .collect();
     clear.extend(supplies_bank(sim, camp));
@@ -452,29 +195,24 @@ fn mud_near_camp(sim: &mut SimState, camp: Cell, dam: &[Cell], height: f32) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct DamSite {
-    pub cells: Vec<Cell>,
-    pub height: f32,
-    pub camp: Cell,
+pub fn preset_camp(id: &str) -> Option<Cell> {
+    MAP_STARTS.iter().find(|&&(k, _)| k == id).map(|&(_, c)| c)
 }
 
-pub fn new_game_with_dam(seed: u64) -> Result<(SimState, DamSite), StartError> {
-    build_river(seed)
+pub fn new_game(seed: u64) -> Result<(SimState, Cell), StartError> {
+    prepare(SimState::new(seed), None)
 }
 
-pub fn new_game_on_map(id: &str) -> Result<(SimState, DamSite), StartError> {
+pub fn new_game_on_map(id: &str) -> Result<(SimState, Cell), StartError> {
     let (info, world) = crate::maps::world(id).map_err(|e| StartError::Build(e.to_string()))?;
-    build_river_on(on_flora(SimState::from_world(info.seed(), world), &info.id))
+    prepare(on_flora(SimState::from_world(info.seed(), world), &info.id), preset_camp(&info.id))
 }
 
-pub fn new_game_on_world(info: &crate::maps::MapInfo, world: crate::worldgen::World) -> Result<(SimState, DamSite), StartError> {
-    build_river_on(on_flora(SimState::from_world(info.seed(), world), &info.id))
+pub fn new_game_on_world(info: &crate::maps::MapInfo, world: crate::worldgen::World) -> Result<(SimState, Cell), StartError> {
+    prepare(on_flora(SimState::from_world(info.seed(), world), &info.id), preset_camp(&info.id))
 }
 
 fn on_flora(mut sim: SimState, map: &str) -> SimState {
     crate::wetland::set_flora(&mut sim, map);
     sim
 }
-
-use crate::water::Cell;

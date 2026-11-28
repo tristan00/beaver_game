@@ -84,7 +84,7 @@ pub struct NavGrid {
     #[serde(skip)]
     labelled_lodge: Vec<u32>,
     #[serde(skip)]
-    refresh_key: Option<(u64,u64,u64,u64,usize,u64)>,
+    refresh_key: Option<(u64,u64,u64,u64,u64)>,
     #[serde(skip)]
     dry_surface: Vec<Surface>,
     #[serde(skip)]
@@ -103,6 +103,7 @@ crate::grid::clone_fields!(NavGrid { surface, lodge, region, regions_ok, labelle
 struct Scratch {
     stamp: u32,
     seen: Vec<u32>,
+    closed: Vec<u32>,
     g: Vec<u32>,
     parent: Vec<u32>,
     heap: BinaryHeap<Reverse<u64>>,
@@ -112,6 +113,7 @@ impl Scratch {
     fn begin(&mut self, n: usize) {
         if self.seen.len() != n {
             self.seen = vec![0; n];
+            self.closed = vec![0; n];
             self.g = vec![0; n];
             self.parent = vec![0; n];
             self.stamp = 0;
@@ -119,6 +121,7 @@ impl Scratch {
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
             self.seen.fill(0);
+            self.closed.fill(0);
             self.stamp = 1;
         }
         self.heap.clear();
@@ -186,6 +189,10 @@ impl NavGrid {
     fn min_step(&self) -> u32 {
         let cheapest = swim_cost(CANAL_COST, self.fastest[0], 1.0).min(swim_cost(SWIM_COST, self.fastest[1], 1.0));
         ((cheapest * COST_UNIT) as u32).saturating_sub(1).max(1)
+    }
+
+    fn search_step(&self) -> u32 {
+        ((SWIM_COST * 0.9 * COST_UNIT) as u32).max(self.min_step())
     }
 
     pub(crate) fn minimum_cost(&self, steps: usize) -> f32 {
@@ -285,7 +292,7 @@ impl NavGrid {
         self.regions_ok = true;
     }
 
-    pub(crate) fn refresh_key(&self) -> Option<(u64, u64, u64, u64, usize, u64)> {
+    pub(crate) fn refresh_key(&self) -> Option<(u64, u64, u64, u64, u64)> {
         self.refresh_key
     }
 
@@ -349,7 +356,7 @@ impl NavGrid {
         self.may_reach(from, self.neighbours(target).into_iter().flatten())
     }
 
-    fn key(sim: &crate::SimState) -> (u64,u64,u64,u64,usize,u64) {
+    fn key(sim: &crate::SimState) -> (u64,u64,u64,u64,u64) {
         let mut buildings=0xcbf29ce484222325u64;
         for b in &sim.buildings.buildings {
             for value in [b.id.0,b.kind.index() as u64,b.pos.0 as u64,b.pos.1 as u64,b.is_complete() as u64] {
@@ -359,12 +366,12 @@ impl NavGrid {
         for l in crate::locks::built(sim) {
             buildings=(buildings^((l.cell.0 as u64)<<32|l.cell.1 as u64)).wrapping_mul(0x100000001b3);
         }
-        (sim.water.nav_revision,sim.water.topology_revision,buildings,sim.resources.nav_revision(),sim.resources.items().len(),sim.time_days.floor() as u64)
+        (sim.water.nav_revision,sim.water.topology_revision,buildings,sim.resources.nav_revision(),sim.time_days.floor() as u64)
     }
 
     pub fn refresh(&mut self, sim: &mut crate::SimState) {
         let key=Self::key(sim);
-        let static_key=|k:(u64,u64,u64,u64,usize,u64)|(k.1,k.2,k.3,k.4,k.5);
+        let static_key=|k:(u64,u64,u64,u64,u64)|(k.1,k.2,k.3,k.4);
         if self.refresh_key.is_some_and(|old|static_key(old)==static_key(key)) {
             if self.refresh_key!=Some(key) {
                 let mut connectivity=false;
@@ -387,6 +394,11 @@ impl NavGrid {
         let w=self.surface.width();
         self.lodge.as_mut_slice().fill(0);
         let (depth,dam,canal)=(sim.water.depth.as_slice(),sim.water.dam_height.as_slice(),sim.water.canal.as_slice());
+        if self.dry_surface.len()!=depth.len() {
+            self.dry_surface.resize(depth.len(),Surface::Land);
+            self.wet_surface.resize(depth.len(),Surface::Water);
+            self.floating.resize(depth.len(),false);
+        }
         for i in 0..depth.len() {
             self.dry_surface[i]=if dam[i]>0.0 {Surface::Dam} else {Surface::Land};
             self.wet_surface[i]=if dam[i]>0.0 {Surface::Dam} else if canal[i] {Surface::Canal} else {Surface::Water};
@@ -534,7 +546,7 @@ impl NavGrid {
         let is_goal = |c: Cell| {
             if beside { c.0.abs_diff(target.0) + c.1.abs_diff(target.1) == 1 } else { c == target }
         };
-        let min = self.min_step();
+        let min = self.search_step();
         let heur = |c: Cell| octile(c.0.abs_diff(target.0), c.1.abs_diff(target.1), min).saturating_sub(beside as u32 * min);
         self.search(who, from, is_goal, heur)
     }
@@ -551,7 +563,7 @@ impl NavGrid {
         let (x0, x1) = (targets.iter().map(|t| t.0).min()?, targets.iter().map(|t| t.0).max()?);
         let (y0, y1) = (targets.iter().map(|t| t.1).min()?, targets.iter().map(|t| t.1).max()?);
         let is_goal = |c: Cell| targets.iter().any(|t| c.0.abs_diff(t.0) + c.1.abs_diff(t.1) == 1);
-        let min = self.min_step();
+        let min = self.search_step();
         let heur = |c: Cell| {
             let dx = if c.0 < x0 { x0 - c.0 } else { c.0.saturating_sub(x1) };
             let dy = if c.1 < y0 { y0 - c.1 } else { c.1.saturating_sub(y1) };
@@ -572,7 +584,7 @@ impl NavGrid {
         }
         let (x0, x1) = (ends.iter().map(|t| t.0).min()?, ends.iter().map(|t| t.0).max()?);
         let (y0, y1) = (ends.iter().map(|t| t.1).min()?, ends.iter().map(|t| t.1).max()?);
-        let min = self.min_step();
+        let min = self.search_step();
         let heur = |c: Cell| {
             let dx = if c.0 < x0 { x0 - c.0 } else { c.0.saturating_sub(x1) };
             let dy = if c.1 < y0 { y0 - c.1 } else { c.1.saturating_sub(y1) };
@@ -590,51 +602,59 @@ impl NavGrid {
         SCRATCH.with(|sc| {
             let sc = &mut *sc.borrow_mut();
             sc.begin(w * h);
+            let stamp = sc.stamp;
             sc.set(start, 0, u32::MAX);
             sc.heap.push(Reverse(pack(heur(from), start)));
             while let Some(Reverse(key)) = sc.heap.pop() {
-                let (f, i) = ((key >> 32) as u32, key as u32 as usize);
-                let g = sc.g[i];
-                let cur = (i % w, i / w);
-                if f > g + heur(cur) {
+                let i = key as u32 as usize;
+                if sc.closed[i] == stamp {
                     continue;
                 }
+                sc.closed[i] = stamp;
+                let g = sc.g[i];
+                let (x, y) = (i % w, i / w);
+                let cur = (x, y);
                 if is_goal(cur) {
                     return Some(sc.build(i, start, w, surf));
                 }
-                let (x, y) = cur;
+                let si = surf[i];
                 let nbrs = [
-                    (y > 0).then(|| i - w),
-                    (x > 0).then(|| i - 1),
-                    (x + 1 < w).then(|| i + 1),
-                    (y + 1 < h).then(|| i + w),
-                    (y > 0 && x > 0).then(|| i - w - 1),
-                    (y > 0 && x + 1 < w).then(|| i - w + 1),
-                    (y + 1 < h && x > 0).then(|| i + w - 1),
-                    (y + 1 < h && x + 1 < w).then(|| i + w + 1),
+                    (y > 0).then(|| (i - w, x, y - 1, false)),
+                    (x > 0).then(|| (i - 1, x - 1, y, false)),
+                    (x + 1 < w).then(|| (i + 1, x + 1, y, false)),
+                    (y + 1 < h).then(|| (i + w, x, y + 1, false)),
+                    (y > 0 && x > 0).then(|| (i - w - 1, x - 1, y - 1, true)),
+                    (y > 0 && x + 1 < w).then(|| (i - w + 1, x + 1, y - 1, true)),
+                    (y + 1 < h && x > 0).then(|| (i + w - 1, x - 1, y + 1, true)),
+                    (y + 1 < h && x + 1 < w).then(|| (i + w + 1, x + 1, y + 1, true)),
                 ];
-                for j in nbrs.into_iter().flatten() {
-                    let Some((c, gait)) = Self::step_cost(surf[j]) else { continue };
-                    let to = (j % w, j / w);
-                    if !self.can_step_surf(surf[i], surf[j], cur, to) {
+                for (j, tx, ty, diagonal) in nbrs.into_iter().flatten() {
+                    if sc.closed[j] == stamp {
                         continue;
                     }
-                    let diagonal = to.0 != x && to.1 != y;
+                    let sj = surf[j];
+                    let Some((c, gait)) = Self::step_cost(sj) else { continue };
+                    let to = (tx, ty);
+                    if (matches!(si, Surface::LodgeInside | Surface::LodgeEntrance) || matches!(sj, Surface::LodgeInside | Surface::LodgeEntrance))
+                        && !self.can_step_surf(si, sj, cur, to)
+                    {
+                        continue;
+                    }
                     if diagonal && !self.can_step_diag(surf, w, i, j, cur, to) {
                         continue;
                     }
                     let len = if diagonal { std::f32::consts::SQRT_2 } else { 1.0 };
                     let c = if gait == Gait::Swim {
                         let v = self.current_of(j);
-                        swim_cost(c, (v.0 * (to.0 as f32 - x as f32) + v.1 * (to.1 as f32 - y as f32)) / len, 1.0)
+                        swim_cost(c, (v.0 * (tx as f32 - x as f32) + v.1 * (ty as f32 - y as f32)) / len, 1.0)
                     } else {
                         c
                     };
-                    let c = c * len + lock_wait(surf[i], surf[j]);
+                    let c = c * len + lock_wait(si, sj);
                     let ng = g + (c * COST_UNIT).round() as u32;
                     if sc.best(j).is_none_or(|old| ng < old) {
                         sc.set(j, ng, i as u32);
-                        sc.heap.push(Reverse(pack(ng + heur((j % w, j / w)), j)));
+                        sc.heap.push(Reverse(pack(ng + heur(to), j)));
                     }
                 }
             }

@@ -5,11 +5,23 @@ use crate::state::Sim;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct CameraSettings {
+    pub edge_pan: bool,
+    pub pan_speed: f32,
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self { edge_pan: true, pan_speed: 1.0 }
+    }
+}
+
 pub struct InputPlugin;
 
 impl Plugin for InputPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<PointerOverUi>().add_systems(Update, orbit_input);
+        app.init_resource::<PointerOverUi>().init_resource::<CameraSettings>().add_systems(Update, orbit_input);
     }
 }
 
@@ -40,6 +52,7 @@ fn orbit_input(
     sim: Res<Sim>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     menu: Option<Res<crate::hud::MenuOpen>>,
+    cam_cfg: Res<CameraSettings>,
     mut orbit: ResMut<OrbitCamera>,
     (flow, hud): (Option<ResMut<crate::flow::Flow>>, Option<ResMut<crate::hud::HudState>>),
 ) {
@@ -56,12 +69,12 @@ fn orbit_input(
     if keys.pressed(KeyCode::KeyE) { next.yaw += spin; }
     let held = |a: KeyCode, b: KeyCode| (keys.pressed(a) || keys.pressed(b)) as i32 as f32;
     let (edge_fwd, edge_right) = match windows.single() {
-        Ok(w) if !buttons.pressed(MouseButton::Middle) => edge_pan(w),
+        Ok(w) if cam_cfg.edge_pan && !over_ui.0 && !buttons.pressed(MouseButton::Middle) => edge_pan(w),
         _ => (0.0, 0.0),
     };
     let forward = (held(KeyCode::KeyW, KeyCode::ArrowUp) - held(KeyCode::KeyS, KeyCode::ArrowDown) + edge_fwd).clamp(-1.0, 1.0);
     let right = (held(KeyCode::KeyD, KeyCode::ArrowRight) - held(KeyCode::KeyA, KeyCode::ArrowLeft) + edge_right).clamp(-1.0, 1.0);
-    let pan = pan_vector(next.yaw, forward, right) * PAN_PER_DISTANCE * next.distance * time.delta_secs();
+    let pan = pan_vector(next.yaw, forward, right) * PAN_PER_DISTANCE * cam_cfg.pan_speed * next.distance * time.delta_secs();
     let turned = next.yaw != orbit.yaw || next.pitch != orbit.pitch;
     if pan != Vec2::ZERO || turned {
         if let Some(mut flow) = flow {
