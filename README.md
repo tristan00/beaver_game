@@ -14,17 +14,41 @@ Beaver-themed survival city builder focused on water management.
 
 You are a beaver family that found its spot to start a colony. Water is your safety and your road. Plan out your dams and canals to build up an interconnected network of ponds and you will thrive.
 
-![](docs/pictures/1.png)
+![](docs/pictures/01-founding-family.png)
 
-![](docs/pictures/2-breeze.png)
+![](docs/pictures/02-first-dam-preview.png)
 
-![](docs/pictures/3.png)
+![](docs/pictures/03-dew-portrait.png)
 
-![](docs/pictures/4.png)
+![](docs/pictures/04-felling-trees.png)
 
-![](docs/pictures/5.png)
+![](docs/pictures/05-ecology-view.png)
 
-![](docs/pictures/6.png)
+![](docs/pictures/06-autumn-winter.png)
+
+![](docs/pictures/07-newcomer-plash.png)
+
+![](docs/pictures/08-plant-a-field.png)
+
+![](docs/pictures/09-winter-branches.png)
+
+![](docs/pictures/10-water-depth-gates.png)
+
+![](docs/pictures/11-canal-lock-raft.png)
+
+![](docs/pictures/12-colony-ledger.png)
+
+![](docs/pictures/13-valley-panorama.png)
+
+![](docs/pictures/14-families-winter.png)
+
+![](docs/pictures/15-pairing-genetics.png)
+
+![](docs/pictures/16-beaver-profile.png)
+
+![](docs/pictures/17-raft-network.png)
+
+![](docs/pictures/18-family-tree.png)
 
 ---
 
