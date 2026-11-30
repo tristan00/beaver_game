@@ -12,6 +12,9 @@ use std::{
 
 const FPS: u32 = 30;
 const BACKLOG: usize = 8;
+const AUDIO_BACKLOG: usize = 256;
+const AUDIO_CHANNELS: u32 = 2;
+const AUDIO_BITRATE: u32 = 192_000;
 const BADGE_SECONDS: f32 = 0.5;
 const START_DELAY: f32 = 0.6;
 
@@ -38,6 +41,7 @@ struct Clip {
 
 struct Live {
     tx: mpsc::SyncSender<Frame>,
+    audio: Option<(crate::audio::AudioTap, Option<mpsc::SyncSender<Vec<i16>>>)>,
     stop: Arc<AtomicBool>,
     dropped: Arc<AtomicU32>,
     worker: JoinHandle<Result<Clip, String>>,
@@ -63,6 +67,9 @@ struct Recorder {
 impl Recorder {
     fn stop(&mut self) {
         if let Some(live) = self.live.take() {
+            if let Some((tap, _)) = live.audio {
+                tap.set(None);
+            }
             live.stop.store(true, Ordering::Release);
             sim::trace::event(format!("RECORD_STOP {}", live.path.display()));
             self.finishing.push(Finishing { stop: live.stop, dropped: live.dropped, worker: live.worker, path: live.path });
@@ -109,7 +116,7 @@ fn badge(commands: &mut Commands, rec: &mut Recorder, color: Color, now: f32) {
     rec.badge = Some((e, now + BADGE_SECONDS));
 }
 
-fn toggle(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>, time: Res<Time<Real>>, mut rec: ResMut<Recorder>) {
+fn toggle(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>, time: Res<Time<Real>>, mut rec: ResMut<Recorder>, tap: Option<Res<crate::audio::AudioTap>>) {
     if !keys.just_pressed(KeyCode::F11) {
         return;
     }
@@ -126,10 +133,17 @@ fn toggle(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>, time: Res<Tim
         return;
     }
     let (tx, rx) = mpsc::sync_channel(BACKLOG);
+    let (audio, audio_rx) = match tap {
+        Some(tap) => {
+            let (atx, arx) = mpsc::sync_channel(AUDIO_BACKLOG);
+            (Some((tap.clone(), Some(atx))), Some((arx, crate::audio::SAMPLE_RATE)))
+        }
+        None => (None, None),
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let worker = {
         let (stop, path) = (stop.clone(), path.clone());
-        std::thread::Builder::new().name("video".into()).spawn(move || encode(rx, &stop, &path))
+        std::thread::Builder::new().name("video".into()).spawn(move || encode(rx, audio_rx, &stop, &path))
     };
     let worker = match worker {
         Ok(w) => w,
@@ -142,7 +156,7 @@ fn toggle(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>, time: Res<Tim
     sim::trace::event(format!("RECORD_START {}", path.display()));
     info!("recording video to {}", path.display());
     let started = now + START_DELAY;
-    rec.live = Some(Live { tx, stop, dropped: Arc::default(), worker, path, started, next: started });
+    rec.live = Some(Live { tx, audio, stop, dropped: Arc::default(), worker, path, started, next: started });
     badge(&mut commands, &mut rec, crate::hud::BAD, now);
 }
 
@@ -155,6 +169,11 @@ fn capture(mut commands: Commands, time: Res<Time<Real>>, mut rec: ResMut<Record
     let Some(live) = rec.live.as_mut() else { return };
     if now < live.next {
         return;
+    }
+    if let Some((tap, slot)) = &mut live.audio
+        && let Some(atx) = slot.take()
+    {
+        tap.set(Some(atx));
     }
     let step = 1.0 / FPS as f32;
     live.next = if now - live.next > step { now + step } else { live.next + step };
@@ -207,31 +226,56 @@ fn stop_on_exit(mut exits: MessageReader<AppExit>, mut rec: ResMut<Recorder>) {
     }
 }
 
-fn encode(rx: mpsc::Receiver<Frame>, stop: &AtomicBool, path: &Path) -> Result<Clip, String> {
+fn drain_audio(w: &mut mf::Writer, audio: Option<&(mpsc::Receiver<Vec<i16>>, u32)>, written: &mut u64) -> Result<(), String> {
+    let Some((arx, rate)) = audio else { return Ok(()) };
+    while let Ok(pcm) = arx.try_recv() {
+        let frames = (pcm.len() / AUDIO_CHANNELS as usize) as u64;
+        if frames == 0 {
+            continue;
+        }
+        let t = (*written * 10_000_000 / u64::from(*rate)) as i64;
+        let end = ((*written + frames) * 10_000_000 / u64::from(*rate)) as i64;
+        w.write_audio(&pcm, t, (end - t).max(1))?;
+        *written += frames;
+    }
+    Ok(())
+}
+
+fn encode(rx: mpsc::Receiver<Frame>, audio: Option<(mpsc::Receiver<Vec<i16>>, u32)>, stop: &AtomicBool, path: &Path) -> Result<Clip, String> {
     let mut writer: Option<mf::Writer> = None;
     let mut pixels = Vec::new();
-    let (mut frames, mut last) = (0u32, -1i64);
+    let (mut frames, mut last, mut audio_frames) = (0u32, -1i64, 0u64);
+    let audio_rate = audio.as_ref().map(|a| a.1);
     loop {
-        let frame = match rx.recv_timeout(Duration::from_millis(100)) {
+        let frame = match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(f) => f,
-            Err(mpsc::RecvTimeoutError::Timeout) if stop.load(Ordering::Acquire) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(w) = writer.as_mut() {
+                    drain_audio(w, audio.as_ref(), &mut audio_frames)?;
+                }
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let (w, h) = (frame.image.width(), frame.image.height());
         if !bgra(frame.image, &mut pixels) {
             continue;
         }
-        let w_out = writer.get_or_insert_with_result(|| mf::Writer::create(path, w & !1, h & !1, FPS))?;
+        let w_out = writer.get_or_insert_with_result(|| mf::Writer::create(path, w & !1, h & !1, FPS, audio_rate))?;
         if w_out.width() > w || w_out.height() > h {
             continue;
         }
         let t = ((frame.at * 1e7) as i64).max(last + 1);
         w_out.write(&pixels, w, t, 10_000_000 / i64::from(FPS))?;
+        drain_audio(w_out, audio.as_ref(), &mut audio_frames)?;
         last = t;
         frames += 1;
     }
-    let Some(w) = writer else { return Err("no frames were captured".into()) };
+    let Some(mut w) = writer else { return Err("no frames were captured".into()) };
+    drain_audio(&mut w, audio.as_ref(), &mut audio_frames)?;
     w.finish()?;
     Ok(Clip { frames, seconds: last.max(0) as f64 / 1e7 + 1.0 / f64::from(FPS) })
 }
@@ -280,6 +324,7 @@ fn swap_red_blue(px: &mut [u8]) {
 
 #[cfg(windows)]
 mod mf {
+    use super::{AUDIO_BITRATE, AUDIO_CHANNELS};
     use std::path::Path;
     use windows::{
         core::{Result, HSTRING},
@@ -289,6 +334,7 @@ mod mf {
     pub struct Writer {
         sink: IMFSinkWriter,
         stream: u32,
+        audio: Option<u32>,
         w: u32,
         h: u32,
     }
@@ -298,7 +344,7 @@ mod mf {
     }
 
     impl Writer {
-        pub fn create(path: &Path, w: u32, h: u32, fps: u32) -> std::result::Result<Writer, String> {
+        pub fn create(path: &Path, w: u32, h: u32, fps: u32, audio_rate: Option<u32>) -> std::result::Result<Writer, String> {
             if w < 2 || h < 2 {
                 return Err(format!("the window is too small to record ({w}x{h})"));
             }
@@ -306,7 +352,7 @@ mod mf {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("Media Foundation is unavailable: {e}"))?;
             }
-            let made = Self::open(path, w, h, fps, true).or_else(|_| Self::open(path, w, h, fps, false));
+            let made = Self::open(path, w, h, fps, audio_rate, true).or_else(|_| Self::open(path, w, h, fps, audio_rate, false));
             made.map_err(|e| {
                 unsafe {
                     let _ = MFShutdown();
@@ -316,7 +362,7 @@ mod mf {
             })
         }
 
-        fn open(path: &Path, w: u32, h: u32, fps: u32, hardware: bool) -> Result<Writer> {
+        fn open(path: &Path, w: u32, h: u32, fps: u32, audio_rate: Option<u32>, hardware: bool) -> Result<Writer> {
             unsafe {
                 let mut attrs = None;
                 MFCreateAttributes(&mut attrs, 2)?;
@@ -344,8 +390,36 @@ mod mf {
                 input.SetUINT64(&MF_MT_FRAME_RATE, pair(fps, 1))?;
                 input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
                 sink.SetInputMediaType(stream, &input, None::<&IMFAttributes>)?;
+
+                let audio = if let Some(rate) = audio_rate {
+                    let aout = MFCreateMediaType()?;
+                    aout.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                    aout.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+                    aout.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    aout.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+                    aout.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS)?;
+                    aout.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_BITRATE / 8)?;
+                    aout.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+                    let astream = sink.AddStream(&aout)?;
+
+                    let align = AUDIO_CHANNELS * 2;
+                    let ain = MFCreateMediaType()?;
+                    ain.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                    ain.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+                    ain.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    ain.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+                    ain.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS)?;
+                    ain.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, align)?;
+                    ain.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * align)?;
+                    ain.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+                    sink.SetInputMediaType(astream, &ain, None::<&IMFAttributes>)?;
+                    Some(astream)
+                } else {
+                    None
+                };
+
                 sink.BeginWriting()?;
-                Ok(Writer { sink, stream, w, h })
+                Ok(Writer { sink, stream, audio, w, h })
             }
         }
 
@@ -353,29 +427,38 @@ mod mf {
         pub fn height(&self) -> u32 { self.h }
 
         pub fn write(&mut self, bgra: &[u8], src_w: u32, time: i64, duration: i64) -> std::result::Result<(), String> {
-            self.write_inner(bgra, src_w, time, duration).map_err(|e| format!("a frame could not be encoded: {e}"))
+            let (row, src_row, h) = (self.w as usize * 4, src_w as usize * 4, self.h as usize);
+            self.write_sample(self.stream, row * h, time, duration, |dst| {
+                for (y, out) in dst.chunks_exact_mut(row).enumerate() {
+                    let src = (h - 1 - y) * src_row;
+                    out.copy_from_slice(&bgra[src..src + row]);
+                }
+            })
+            .map_err(|e| format!("a frame could not be encoded: {e}"))
         }
 
-        fn write_inner(&mut self, bgra: &[u8], src_w: u32, time: i64, duration: i64) -> Result<()> {
-            let row = self.w as usize * 4;
-            let src_row = src_w as usize * 4;
-            let len = row * self.h as usize;
+        pub fn write_audio(&mut self, pcm: &[i16], time: i64, duration: i64) -> std::result::Result<(), String> {
+            let Some(stream) = self.audio else { return Ok(()) };
+            let len = std::mem::size_of_val(pcm);
+            self.write_sample(stream, len, time, duration, |dst| unsafe {
+                std::ptr::copy_nonoverlapping(pcm.as_ptr().cast::<u8>(), dst.as_mut_ptr(), len);
+            })
+            .map_err(|e| format!("audio could not be encoded: {e}"))
+        }
+
+        fn write_sample(&mut self, stream: u32, len: usize, time: i64, duration: i64, fill: impl FnOnce(&mut [u8])) -> Result<()> {
             unsafe {
                 let buf = MFCreateMemoryBuffer(len as u32)?;
                 let mut p = std::ptr::null_mut();
                 buf.Lock(&mut p, None, None)?;
-                let dst = std::slice::from_raw_parts_mut(p, len);
-                for (y, out) in dst.chunks_exact_mut(row).enumerate() {
-                    let src = (self.h as usize - 1 - y) * src_row;
-                    out.copy_from_slice(&bgra[src..src + row]);
-                }
+                fill(std::slice::from_raw_parts_mut(p, len));
                 buf.Unlock()?;
                 buf.SetCurrentLength(len as u32)?;
                 let sample = MFCreateSample()?;
                 sample.AddBuffer(&buf)?;
                 sample.SetSampleTime(time)?;
                 sample.SetSampleDuration(duration)?;
-                self.sink.WriteSample(self.stream, &sample)
+                self.sink.WriteSample(stream, &sample)
             }
         }
 
@@ -397,12 +480,93 @@ mod mf {
 
     pub struct Writer;
     impl Writer {
-        pub fn create(_: &Path, _: u32, _: u32, _: u32) -> Result<Writer, String> {
+        pub fn create(_: &Path, _: u32, _: u32, _: u32, _: Option<u32>) -> Result<Writer, String> {
             Err("video recording needs Windows".into())
         }
         pub fn width(&self) -> u32 { 0 }
         pub fn height(&self) -> u32 { 0 }
         pub fn write(&mut self, _: &[u8], _: u32, _: i64, _: i64) -> Result<(), String> { Ok(()) }
+        pub fn write_audio(&mut self, _: &[i16], _: i64, _: i64) -> Result<(), String> { Ok(()) }
         pub fn finish(self) -> Result<(), String> { Ok(()) }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn has_atom(bytes: &[u8], atom: &[u8; 4]) -> bool {
+        bytes.windows(4).any(|w| w == atom)
+    }
+
+    fn test_frame(at: f64) -> Frame {
+        Frame {
+            at,
+            image: Image::new(
+                bevy::render::render_resource::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                bevy::render::render_resource::TextureDimension::D2,
+                vec![120u8; 64 * 64 * 4],
+                TextureFormat::Bgra8UnormSrgb,
+                bevy::asset::RenderAssetUsages::MAIN_WORLD,
+            ),
+        }
+    }
+
+    #[test]
+    fn encodes_video_and_audio_tracks() {
+        let dir = std::env::temp_dir().join("beaver_rec_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("av.mp4");
+        let _ = std::fs::remove_file(&path);
+        let rate = crate::audio::SAMPLE_RATE;
+        let (tx, rx) = mpsc::sync_channel(BACKLOG);
+        let (atx, arx) = mpsc::sync_channel(AUDIO_BACKLOG);
+        let stop = Arc::new(AtomicBool::new(false));
+        let tap = crate::audio::AudioTap::default();
+        tap.set(Some(atx));
+        let (p, s) = (path.clone(), stop.clone());
+        let worker = std::thread::spawn(move || encode(rx, Some((arx, rate)), &s, &p));
+        let mut phase = 0.0f32;
+        for f in 0..15u32 {
+            tx.send(test_frame(f64::from(f) / f64::from(FPS))).unwrap();
+            let mut chunk = vec![0.0f32; 2940];
+            for sample in chunk.chunks_exact_mut(2) {
+                let v = (phase * std::f32::consts::TAU * 440.0 / rate as f32).sin() * 0.4;
+                sample[0] = v;
+                sample[1] = v;
+                phase += 1.0;
+            }
+            tap.push(&chunk);
+        }
+        tap.set(None);
+        stop.store(true, Ordering::Release);
+        drop(tx);
+        let clip = worker.join().unwrap().unwrap();
+        assert_eq!(clip.frames, 15);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(has_atom(&bytes, b"vide") && has_atom(&bytes, b"avc1"));
+        assert!(has_atom(&bytes, b"soun") && has_atom(&bytes, b"mp4a"));
+        assert!(bytes.len() > 8000);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn finalizes_when_no_audio_arrives() {
+        let dir = std::env::temp_dir().join("beaver_rec_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("silent.mp4");
+        let _ = std::fs::remove_file(&path);
+        let (tx, rx) = mpsc::sync_channel(BACKLOG);
+        let (_atx, arx) = mpsc::sync_channel(AUDIO_BACKLOG);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (p, s) = (path.clone(), stop.clone());
+        let worker = std::thread::spawn(move || encode(rx, Some((arx, crate::audio::SAMPLE_RATE)), &s, &p));
+        for f in 0..5u32 {
+            tx.send(test_frame(f64::from(f) / f64::from(FPS))).unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        drop(tx);
+        assert_eq!(worker.join().unwrap().unwrap().frames, 5);
+        let _ = std::fs::remove_file(&path);
     }
 }
