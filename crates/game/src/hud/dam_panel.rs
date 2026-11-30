@@ -238,7 +238,7 @@ fn side_cut(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, state: (&str, Color, &
     .bg(FAINT);
 }
 
-fn build(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, o: &Offers, fix: Fix) {
+fn build(c: &Ctx, u: &mut Ui, id: BuildingId, o: &Offers, fix: Fix) {
     let picked = !o.picks.is_empty();
     u.row(6.0, |r| {
         let rows: [(Icon, &str, DamGrowth, &Result<f32, String>, &str, Fix); 3] = [
@@ -253,8 +253,8 @@ fn build(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, o: &Offers, fix: Fix) {
             };
             r.big_button(BigButton { icon, word, cost, action, tip, hint: fix == f, on: false });
         }
-        works::opening_button(c, r, id, d, Opening::Gate);
-        works::opening_button(c, r, id, d, Opening::Lock);
+        works::opening_button(c, r, id, Opening::Gate);
+        works::opening_button(c, r, id, Opening::Lock);
     });
 }
 
@@ -283,9 +283,9 @@ fn footer(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, fix: Fix) {
         face_button(c.s, r, id);
         works::pause_button(r, c.s, id);
         r.spacer();
-        if d.pond.is_some() {
-            r.pebble(Icon::Drop, 12.0, HudAction::ManagePond(sim::ponds::PondId::of_dam(id)), Peb::Idle).tip(Tip::name("Pond jobs & leader"));
-        }
+        let has_pond = d.pond.is_some();
+        let ptip = if has_pond { Tip::name("Pond jobs & leader") } else { Tip::name("Pond jobs & leader").line("No pond yet", "") };
+        r.pebble_opt(Icon::Drop, 12.0, has_pond.then_some(HudAction::ManagePond(sim::ponds::PondId::of_dam(id))), if has_pond { Peb::Idle } else { Peb::Faded }).tip(ptip);
         super::costs::page_button(c, r, id);
         works::remove_button(c, r, id);
     });
@@ -319,11 +319,34 @@ pub fn dam_panel(c: &Ctx, id: BuildingId, d: &Dam) -> VNode {
             return;
         }
         side_cut(c, u, id, d, (word, col, why), o.picks.len());
-        build(c, u, id, d, &o, fix);
+        build(c, u, id, &o, fix);
         if let Some(g) = c.hud.gate_sel.filter(|g| g.0 == id).and_then(|(_, cell)| d.gates.iter().find(|g| g.cell == cell)) {
             works::gate_row(u, s, id, g, d.pond.as_ref().map(|p| p.level), true, Ok(()));
+        }
+        if d.pond.is_some() {
+            pond_resources_row(s, u, sim::ponds::PondId::of_dam(id));
         }
         super::costs::upkeep_row(c, u, id);
         footer(c, u, id, d, fix);
     })
+}
+
+pub(super) fn pond_resources_row(s: &sim::SimState, u: &mut Ui, pid: sim::ponds::PondId) {
+    let pop = sim::jobs::headcount_pond(s, Some(pid)).total;
+    u.row(8.0, |r| {
+        r.row(3.0, |x| {
+            x.icon(Icon::Beaver, 13.0, FUR);
+            x.bold(format!("{pop}"), 11.0, INK);
+        }).tip(Tip::name("Beavers in pond").with_value(format!("{pop}")));
+        for g in sim::buildings::Good::all() {
+            let (have, cap) = sim::ponds::pond_stock(s, pid, g);
+            if !super::panels::staple(g) && have < 0.5 && cap < 0.5 { continue; }
+            let col = if g == sim::buildings::Good::food() && pop > 0 && have < 0.5 { BAD } else { INK };
+            let qty = if cap < 0.5 { format!("{}", have.round() as i64) } else { format!("{}/{}", have.round() as i64, cap.round() as i64) };
+            r.row(3.0, |x| {
+                x.icon(good_icon(g), 13.0, good_color(g));
+                x.bold(qty, 11.0, col);
+            }).tip(super::panels::pond_good_tip(s, pid, g));
+        }
+    });
 }

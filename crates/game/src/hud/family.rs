@@ -219,7 +219,6 @@ pub fn body(c: &Ctx, u: &mut Ui, lodge: BuildingId) {
     let pid = sim::ponds::pond_of_building(s, lodge);
     let pname = sim::ponds::pond_name(s, pid);
     let home = residents(s, lodge);
-    let tree = draw(s, &home);
     let empty = super::colony::empty_lodges(s);
     u.row(12.0, |r| {
         r.portrait(crate::hud::words::building_icon(sim::buildings::BuildingKind::home()), MUD);
@@ -237,10 +236,8 @@ pub fn body(c: &Ctx, u: &mut Ui, lodge: BuildingId) {
             });
         });
         r.spacer();
-        if let Some(fid) = fam_id && !empty.is_empty() {
-            let picking = c.hud.migrate_pick == Some(fid);
-            r.small_button(Some(Icon::Walk), Some(if picking { "Cancel move" } else { "Move family" }), Some(HudAction::PickMigrate(Some(fid))), Tip::name("Migrate family to an empty lodge"), if picking { Small::On } else { Small::Idle });
-        }
+        let picking = fam_id.is_some() && c.hud.migrate_pick == fam_id && !empty.is_empty();
+        super::colony::migrate_button(r, fam_id, picking, empty.is_empty());
         r.small_button(Some(Icon::Hammer), Some("Costs"), Some(HudAction::OpenWorks(lodge)), Tip::name("View building cost & upkeep history"), Small::Idle);
         r.small_button(Some(Icon::Focus), Some("Locate"), Some(HudAction::GoTo(super::NoticeAt::Building(lodge))), Tip::name("Show lodge on map"), Small::Idle);
     });
@@ -248,37 +245,38 @@ pub fn body(c: &Ctx, u: &mut Ui, lodge: BuildingId) {
         super::colony::migrate_chips(u, fid, &empty);
     }
     u.rule();
-    u.row(28.0, |cols| {
-        cols.node(Node { width: Val::Px(320.0), height: Val::Percent(100.0), min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(7.0), flex_shrink: 0.0, ..default() }, |u| {
-            u.row(8.0, |r| {
-                r.icon(crate::hud::words::building_icon(sim::buildings::BuildingKind::home()), 16.0, MUD);
-                r.bold(format!("Living here · {} / {}", home.len(), sim::colony::LODGE_CAPACITY), 14.0, INK);
-            });
-            for &id in &home {
-                let Some(b) = s.colony.beaver(id) else { continue };
-                u.row(8.0, |r| {
-                    r.icon(stage_icon(b.stage), 15.0, INK);
-                    r.bold(b.name.clone(), 12.0, INK);
-                    r.text(about(s, id), 11.0, MUTED);
-                    r.spacer();
-                    if let Some(j) = sim::jobs::role_of(s, id) {
-                        r.icon(job_icon(j), 13.0, INK).tip(Tip::name(j.name()));
-                    }
-                    r.icon(Icon::Next, 10.0, MUTED);
-                })
-                .action(HudAction::Overlay(Some(super::Overlay::Ledger(super::LedgerView::beaver(id)))))
-                .tip(Tip::name(b.name.clone()).line("Open their page", ""));
-            }
-            if home.is_empty() {
-                u.text("Nobody lives here".to_string(), 12.0, MUTED);
-            }
-        })
-        .scroll_y();
-        cols.node(Node { flex_grow: 1.0, align_self: AlignSelf::Stretch, flex_direction: FlexDirection::Column, row_gap: Val::Px(12.0), overflow: Overflow::clip(), ..default() }, |u| {
-            u.row(8.0, |r| {
-                r.icon(Icon::Beaver, 16.0, FUR);
-                r.bold("Family tree".to_string(), 14.0, INK);
-            });
+    u.row(5.0, |r| {
+        let living = format!("Living here · {} / {}", home.len(), sim::colony::LODGE_CAPACITY);
+        super::ledger::chip(r, &living, c.hud.lodge_tab == super::LodgeTab::Residents, HudAction::LodgeTab(super::LodgeTab::Residents));
+        super::ledger::chip(r, "Family tree", c.hud.lodge_tab == super::LodgeTab::FamilyTree, HudAction::LodgeTab(super::LodgeTab::FamilyTree));
+    });
+    u.rule();
+    match c.hud.lodge_tab {
+        super::LodgeTab::Residents => {
+            u.node(Node { width: Val::Percent(100.0), flex_grow: 1.0, min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(7.0), ..default() }, |u| {
+                for &id in &home {
+                    let Some(b) = s.colony.beaver(id) else { continue };
+                    u.row(8.0, |r| {
+                        r.icon(stage_icon(b.stage), 15.0, INK);
+                        r.bold(b.name.clone(), 12.0, INK);
+                        r.text(about(s, id), 11.0, MUTED);
+                        r.spacer();
+                        if let Some(j) = sim::jobs::role_of(s, id) {
+                            r.icon(job_icon(j), 13.0, INK).tip(Tip::name(j.name()));
+                        }
+                        r.icon(Icon::Next, 10.0, MUTED);
+                    })
+                    .action(HudAction::Overlay(Some(super::Overlay::Ledger(super::LedgerView::beaver(id)))))
+                    .tip(Tip::name(b.name.clone()).line("Open their page", ""));
+                }
+                if home.is_empty() {
+                    u.text("Nobody lives here".to_string(), 12.0, MUTED);
+                }
+            })
+            .scroll_y();
+        }
+        super::LodgeTab::FamilyTree => {
+            let tree = draw(s, &home);
             if tree.chips.is_empty() {
                 u.text("No family known".to_string(), 12.0, MUTED);
                 return;
@@ -286,12 +284,11 @@ pub fn body(c: &Ctx, u: &mut Ui, lodge: BuildingId) {
             let canvas = Node {
                 width: Val::Px(tree.size.x),
                 height: Val::Px(tree.size.y),
-                align_self: AlignSelf::Center,
                 flex_shrink: 0.0,
                 ..default()
             };
             u.node(
-                Node { width: Val::Percent(100.0), flex_grow: 1.0, min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, ..default() },
+                Node { width: Val::Percent(100.0), flex_grow: 1.0, min_width: Val::Px(0.0), min_height: Val::Px(0.0), flex_direction: FlexDirection::Column, align_items: AlignItems::FlexStart, padding: UiRect::all(Val::Px(12.0)), ..default() },
                 |wrap| {
                     wrap.node(canvas, |t| {
                         for w in &tree.wires {
@@ -311,12 +308,7 @@ pub fn body(c: &Ctx, u: &mut Ui, lodge: BuildingId) {
                     });
                 },
             )
-            .scroll_y();
-        });
-    })
-    .style(|n| {
-        n.align_items = AlignItems::FlexStart;
-        n.flex_grow = 1.0;
-        n.min_height = Val::Px(0.0);
-    });
+            .scroll_xy();
+        }
+    }
 }

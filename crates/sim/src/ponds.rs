@@ -1,6 +1,6 @@
 include!(concat!(env!("OUT_DIR"), "/ponds_constants.rs"));
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::buildings::{BuildingId, Good};
 use crate::colony::{BeaverId, Stage};
@@ -34,12 +34,23 @@ pub struct PondInfo {
     pub lodges: Vec<BuildingId>,
 }
 
+fn deserialize_auto_assign<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<PondId>, D::Error> {
+    use serde::Deserialize;
+    if crate::save::reading_format() < 19 { Ok(BTreeSet::new()) } else { BTreeSet::deserialize(d) }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Ponds {
     pub leaders: BTreeMap<PondId, BeaverId>,
     pub shore_limits: BTreeMap<(PondId, Job), u16>,
+    #[serde(deserialize_with = "deserialize_auto_assign")]
+    pub auto_assign: BTreeSet<PondId>,
+    #[serde(skip)]
+    pub manual_free: BTreeSet<BeaverId>,
     #[serde(skip)]
     water: BTreeMap<PondId, (usize, Cell)>,
+    #[serde(skip)]
+    flooded: BTreeMap<PondId, HashSet<Cell>>,
     #[serde(skip)]
     crowding: BTreeMap<PondId, f32>,
     #[serde(skip)]
@@ -49,9 +60,33 @@ pub struct Ponds {
     #[serde(skip)]
     building_pond: BTreeMap<BuildingId, PondId>,
     #[serde(skip)]
-    cache_key: Option<(i64, usize, usize)>,
+    cache_key: Option<(i64, usize, usize, Option<Cell>)>,
     #[serde(skip)]
     beaver_hash: Option<u64>,
+}
+
+impl Ponds {
+    pub fn building_pond_of(&self, id: BuildingId) -> PondId {
+        self.building_pond.get(&id).copied().unwrap_or(PondId::HOME)
+    }
+    pub fn beaver_pond_of(&self, id: BeaverId) -> PondId {
+        self.beaver_pond.get(&id).copied().unwrap_or(PondId::HOME)
+    }
+    pub fn pos_pond(&self, pos: (f32, f32)) -> PondId {
+        if let Some((&pid, _)) = self.flooded.iter().find(|(_, set)| on_flooded(pos, set)) {
+            return pid;
+        }
+        let c = (pos.0.max(0.0) as usize, pos.1.max(0.0) as usize);
+        let r2 = crate::colony::LODGE_RADIUS * crate::colony::LODGE_RADIUS;
+        self.water.iter()
+            .map(|(&pid, &(_, ctr))| (pid, ctr.0.abs_diff(c.0).pow(2) + ctr.1.abs_diff(c.1).pow(2)))
+            .filter(|&(_, d2)| d2 <= r2 / 4)
+            .min_by_key(|&(pid, d2)| (d2, pid))
+            .map_or(PondId::HOME, |(pid, _)| pid)
+    }
+    pub fn cell_pond(&self, c: Cell) -> PondId {
+        self.pos_pond((c.0 as f32 + 0.5, c.1 as f32 + 0.5))
+    }
 }
 
 fn on_flooded(pos: (f32, f32), wet: &HashSet<Cell>) -> bool {
@@ -62,39 +97,33 @@ fn on_flooded(pos: (f32, f32), wet: &HashSet<Cell>) -> bool {
     }))
 }
 
-fn dam_sets(sim: &SimState) -> Vec<(PondId, HashSet<Cell>, usize, Cell)> {
-    let mut out: Vec<(PondId, HashSet<Cell>, usize, Cell)> = sim.buildings.buildings.iter().filter_map(|b| {
-        let pond = b.dam.as_deref()?.pond.as_ref()?;
-        if pond.flooded.is_empty() { return None; }
-        let set: HashSet<Cell> = pond.flooded.iter().copied().collect();
-        let (sx, sy) = pond.flooded.iter().fold((0usize, 0usize), |a, c| (a.0 + c.0, a.1 + c.1));
-        let center = (sx / pond.flooded.len(), sy / pond.flooded.len());
-        Some((PondId::of_dam(b.id), set, pond.area, center))
-    }).collect();
+pub(crate) fn standing_water(sim: &SimState) -> Vec<(BuildingId, Vec<Cell>)> {
+    let mut out = Vec::new();
     for b in &sim.buildings.buildings {
-        let Some(k) = b.basin.as_deref() else { continue };
-        let flooded = crate::basins::flooded_cells(sim, k);
-        if flooded.len() < 4 { continue; }
-        if out.iter().any(|(_, set, _, _)| flooded.iter().any(|c| set.contains(c))) { continue; }
-        let (sx, sy) = flooded.iter().fold((0usize, 0usize), |a, c| (a.0 + c.0, a.1 + c.1));
-        let center = (sx / flooded.len(), sy / flooded.len());
-        let area = flooded.len();
-        out.push((PondId::of_dam(b.id), flooded.into_iter().collect(), area, center));
+        if let Some(p) = b.dam.as_deref().and_then(|d| d.pond.as_ref()) && !p.flooded.is_empty() {
+            out.push((b.id, p.flooded.clone()));
+        }
+    }
+    for b in &sim.buildings.buildings {
+        if let Some(k) = b.basin.as_deref() {
+            let flooded = crate::basins::flooded_cells(sim, k);
+            if flooded.len() >= 4 {
+                out.push((b.id, flooded));
+            }
+        }
     }
     out
 }
 
-fn nearest_pond(pos: (f32, f32), dams: &[(PondId, HashSet<Cell>, usize, Cell)]) -> PondId {
-    if let Some((pid, _, _, _)) = dams.iter().find(|(_, set, _, _)| on_flooded(pos, set)) {
-        return *pid;
+fn dam_sets(sim: &SimState) -> Vec<(PondId, HashSet<Cell>, usize, Cell)> {
+    let mut out: Vec<(PondId, HashSet<Cell>, usize, Cell)> = Vec::new();
+    for (id, flooded) in standing_water(sim) {
+        if out.iter().any(|(_, set, _, _)| flooded.iter().any(|c| set.contains(c))) { continue; }
+        let (sx, sy) = flooded.iter().fold((0usize, 0usize), |a, c| (a.0 + c.0, a.1 + c.1));
+        let (area, center) = (flooded.len(), (sx / flooded.len(), sy / flooded.len()));
+        out.push((PondId::of_dam(id), flooded.into_iter().collect(), area, center));
     }
-    let c = (pos.0.max(0.0) as usize, pos.1.max(0.0) as usize);
-    let r2 = crate::colony::LODGE_RADIUS * crate::colony::LODGE_RADIUS;
-    dams.iter()
-        .map(|(pid, _, _, ctr)| (*pid, ctr.0.abs_diff(c.0).pow(2) + ctr.1.abs_diff(c.1).pow(2)))
-        .filter(|&(_, d2)| d2 <= r2 / 4)
-        .min_by_key(|&(pid, d2)| (d2, pid))
-        .map_or(PondId::HOME, |(pid, _)| pid)
+    out
 }
 
 pub fn pond_name(sim: &SimState, id: PondId) -> String {
@@ -102,12 +131,20 @@ pub fn pond_name(sim: &SimState, id: PondId) -> String {
     crate::names::pond_name(sim, dam).map_or_else(|| format!("Pond #{}", dam.0), str::to_string)
 }
 
+pub fn pond_label(sim: &SimState, id: PondId) -> String {
+    if id.dam().is_some() { pond_name(sim, id) } else { "No pond".into() }
+}
+
 pub fn pond_of_building(sim: &SimState, id: BuildingId) -> PondId {
-    sim.ponds.building_pond.get(&id).copied().unwrap_or(PondId::HOME)
+    sim.ponds.building_pond_of(id)
 }
 
 pub fn pond_of_beaver(sim: &SimState, id: BeaverId) -> PondId {
-    sim.ponds.beaver_pond.get(&id).copied().unwrap_or(PondId::HOME)
+    sim.ponds.beaver_pond_of(id)
+}
+
+pub fn pond_of_cell(sim: &SimState, c: Cell) -> PondId {
+    sim.ponds.cell_pond(c)
 }
 
 pub fn crowding_of(sim: &SimState, id: BeaverId) -> f32 {
@@ -133,6 +170,14 @@ pub fn set_shore_limit(sim: &mut SimState, pond: PondId, role: Job, cells: Optio
     }
 }
 
+pub fn auto_assign(sim: &SimState, pond: PondId) -> bool {
+    sim.ponds.auto_assign.contains(&pond)
+}
+
+pub fn set_auto_assign(sim: &mut SimState, pond: PondId, on: bool) {
+    if on { sim.ponds.auto_assign.insert(pond); } else { sim.ponds.auto_assign.remove(&pond); }
+}
+
 pub fn set_leader(sim: &mut SimState, pond: PondId, beaver: Option<BeaverId>) -> Result<(), SimError> {
     if pond.dam().is_none() || !sim.ponds.water.contains_key(&pond) {
         return Err(SimError::InvalidCommand("no such pond".into()));
@@ -149,26 +194,68 @@ pub fn set_leader(sim: &mut SimState, pond: PondId, beaver: Option<BeaverId>) ->
     Ok(())
 }
 
-pub fn pond_stock(sim: &SimState, pond: PondId, good: Good) -> (f32, f32) {
+pub fn pond_stored(sim: &SimState, pond: PondId, good: Good) -> (f32, f32) {
     let mut have = 0.0f32;
     let mut cap = 0.0f32;
     for b in &sim.buildings.buildings {
         if !b.is_complete() || !crate::agents::accepts(b.kind, good) { continue; }
         if pond_of_building(sim, b.id) != pond { continue; }
         have += sim.buildings.stores.stock_of(b.id, good);
-        cap += b.kind.spec().capacity;
-    }
-    let infos = &sim.ponds.water;
-    for p in &sim.work.piles.items {
-        if p.good != good { continue; }
-        let near = infos.iter()
-            .min_by_key(|&(&pid, &(_, ctr))| (ctr.0.abs_diff(p.cell.0).pow(2) + ctr.1.abs_diff(p.cell.1).pow(2), pid))
-            .map_or(PondId::HOME, |(&pid, _)| pid);
-        if near == pond {
-            have += p.amount;
+        if !sim.buildings.unusable(b, &sim.water.depth) {
+            cap += b.kind.spec().capacity;
         }
     }
+    if sim.work.supplies.is_some() && pond_of_building(sim, crate::agents::SUPPLIES) == pond {
+        have += sim.buildings.stores.stock_of(crate::agents::SUPPLIES, good);
+    }
     (have.max(0.0), cap)
+}
+
+pub fn pond_piles(sim: &SimState, pond: PondId, good: Good) -> f32 {
+    sim.work.piles.items.iter()
+        .filter(|p| p.good == good && pond_of_cell(sim, p.cell) == pond)
+        .map(|p| p.amount)
+        .sum::<f32>()
+        .max(0.0)
+}
+
+pub fn pond_stock(sim: &SimState, pond: PondId, good: Good) -> (f32, f32) {
+    let (stored, cap) = pond_stored(sim, pond, good);
+    (stored + pond_piles(sim, pond, good), cap)
+}
+
+pub fn pond_store_space(sim: &SimState, pond: PondId, good: Good) -> f32 {
+    sim.buildings.buildings.iter()
+        .filter(|b| b.is_complete() && crate::agents::accepts(b.kind, good) && !sim.buildings.unusable(b, &sim.water.depth) && pond_of_building(sim, b.id) == pond)
+        .map(|b| sim.buildings.store_space(b.id, good))
+        .sum()
+}
+
+pub fn active_ponds(sim: &SimState) -> Vec<PondId> {
+    let mut ids: Vec<PondId> = sim.ponds.water.keys().copied().filter(|id| id.dam().is_some()).collect();
+    ids.sort();
+    let has_home = ids.is_empty()
+        || sim.colony.beavers.iter().any(|b| pond_of_beaver(sim, b.id) == PondId::HOME)
+        || sim.buildings.buildings.iter().any(|b| b.is_complete() && crate::agents::is_store(b.kind) && pond_of_building(sim, b.id) == PondId::HOME)
+        || (sim.work.supplies.is_some() && pond_of_building(sim, crate::agents::SUPPLIES) == PondId::HOME
+            && Good::all().any(|g| sim.buildings.stores.stock_of(crate::agents::SUPPLIES, g) > 0.05))
+        || sim.work.piles.items.iter().any(|p| p.amount > 0.05 && pond_of_cell(sim, p.cell) == PondId::HOME);
+    if has_home {
+        ids.insert(0, PondId::HOME);
+    }
+    ids
+}
+
+pub fn pond_focus(sim: &SimState, pond: PondId) -> Option<Cell> {
+    if let Some(&(_, ctr)) = sim.ponds.water.get(&pond) {
+        return Some(ctr);
+    }
+    sim.buildings.buildings.iter()
+        .find(|b| b.is_home_ready() && pond_of_building(sim, b.id) == pond)
+        .or_else(|| sim.buildings.buildings.iter().find(|b| b.is_complete() && crate::agents::is_store(b.kind) && pond_of_building(sim, b.id) == pond))
+        .map(|b| b.pos)
+        .or_else(|| sim.work.supplies.filter(|_| pond_of_building(sim, crate::agents::SUPPLIES) == pond))
+        .or_else(|| sim.colony.beavers.iter().find(|b| pond_of_beaver(sim, b.id) == pond).map(|b| (b.pos.0.max(0.0) as usize, b.pos.1.max(0.0) as usize)))
 }
 
 pub fn list(sim: &SimState) -> Vec<PondInfo> {
@@ -227,11 +314,12 @@ fn refresh_leaders(sim: &mut SimState) {
 pub fn step(sim: &mut SimState) {
     if !sim.colony.is_founded() { return; }
     let day = sim.time_days.floor() as i64;
-    let key = (day, sim.buildings.buildings.len(), sim.colony.beavers.len());
+    let key = (day, sim.buildings.buildings.len(), sim.colony.beavers.len(), sim.work.supplies);
     let need_water = sim.ponds.cache_key != Some(key);
     let mut bhash = 0xcbf29ce484222325u64;
     for b in &sim.colony.beavers {
-        for v in [b.id.0, b.lodge.map_or(0, |l| l.0), b.stage as u64] {
+        let pos_q = if b.lodge.is_none() { ((b.pos.0.max(0.0) as u64) >> 2) ^ (((b.pos.1.max(0.0) as u64) >> 2) << 16) } else { 0 };
+        for v in [b.id.0, b.lodge.map_or(0, |l| l.0), b.stage as u64, pos_q] {
             bhash = (bhash ^ v).wrapping_mul(0x100000001b3);
         }
     }
@@ -241,25 +329,33 @@ pub fn step(sim: &mut SimState) {
     if need_water {
         let dams = dam_sets(sim);
         let mut water = BTreeMap::new();
-        for &(pid, _, area, center) in &dams {
+        let mut flooded = BTreeMap::new();
+        for (pid, set, area, center) in dams {
             water.insert(pid, (area, center));
+            flooded.insert(pid, set);
         }
+        sim.ponds.water = water;
+        sim.ponds.flooded = flooded;
         let mut bld_map = BTreeMap::new();
         for b in &sim.buildings.buildings {
-            let pid = if b.dam.is_some() && water.contains_key(&PondId::of_dam(b.id)) {
+            let pid = if (b.dam.is_some() || b.basin.is_some()) && sim.ponds.water.contains_key(&PondId::of_dam(b.id)) {
                 PondId::of_dam(b.id)
             } else {
-                nearest_pond(b.centre(), &dams)
+                sim.ponds.pos_pond(b.centre())
             };
             bld_map.insert(b.id, pid);
         }
-        sim.ponds.water = water;
+        if let Some(c) = sim.work.supplies {
+            bld_map.insert(crate::agents::SUPPLIES, sim.ponds.cell_pond(c));
+        }
         sim.ponds.building_pond = bld_map;
         sim.ponds.cache_key = Some(key);
     }
     let mut bev_map = BTreeMap::new();
     for b in &sim.colony.beavers {
-        let pid = b.lodge.and_then(|l| sim.ponds.building_pond.get(&l).copied()).unwrap_or(PondId::HOME);
+        let pid = b.lodge
+            .and_then(|l| sim.ponds.building_pond.get(&l).copied())
+            .unwrap_or_else(|| sim.ponds.pos_pond(b.pos));
         bev_map.insert(b.id, pid);
     }
     sim.ponds.beaver_pond = bev_map;

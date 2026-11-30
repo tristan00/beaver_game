@@ -68,7 +68,7 @@ fn explored_view(s: &sim::SimState) -> Option<(f32, f32, f32)> {
     Some((left, top, span))
 }
 
-pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, sim: Res<Sim>, orbit: Res<crate::camera::OrbitCamera>, img: Option<ResMut<MinimapImage>>, mut images: ResMut<Assets<Image>>) {
+pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, orbit: Res<crate::camera::OrbitCamera>, img: Option<ResMut<MinimapImage>>, mut images: ResMut<Assets<Image>>) {
     let _p = ::sim::prof::scope("game/update minimap");
     let Some(mut img) = img else { return };
     let now = time.elapsed_secs();
@@ -86,6 +86,7 @@ pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, sim: Res<Sim
     let view = img.view;
     let n = s.world.size;
     let maxh = s.height.as_slice().iter().copied().fold(1.0f32, f32::max);
+    let pal = crate::terrain_render::Palette::at(season.phase);
     let px = view.2 / RES as f32;
     let cell_at = |x: f32, y: f32| -> Option<(usize, usize)> {
         let (cx, cy) = (x.floor(), y.floor());
@@ -104,9 +105,18 @@ pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, sim: Res<Sim
             let d = s.water.depth.as_slice()[i];
             let c: [f32; 3] = if d > sim::buildings::WET_DEPTH {
                 let k = (d / 3.0).clamp(0.0, 1.0).sqrt();
-                [0.42 - 0.34 * k, 0.70 - 0.36 * k, 0.92 - 0.26 * k]
+                let open = [0.40 - 0.30 * k, 0.66 - 0.32 * k, 0.86 - 0.24 * k];
+                let iced = (s.water.ice.as_slice()[i] / sim::water::ICE_COVER_M).clamp(0.0, 1.0);
+                crate::palette::mix(open, crate::palette::mix(pal.ice, pal.snow, 0.45), iced)
             } else {
-                [0.30 + 0.45 * h, 0.40 + 0.38 * h, 0.26 + 0.40 * h]
+                let lo = crate::palette::mix(pal.grass_deep, pal.grass, h);
+                let base = crate::palette::mix(lo, pal.grass_light, h * 0.65);
+                let hs = s.height.as_slice();
+                let gx = hs[y * n + (x + 1).min(n - 1)] - hs[y * n + x.saturating_sub(1)];
+                let gz = hs[(y + 1).min(n - 1) * n + x] - hs[y.saturating_sub(1) * n + x];
+                let shade = (1.0 + (-gx - gz) * 0.14).clamp(0.82, 1.16);
+                let land = crate::palette::mix(base, pal.snow, pal.winter * (0.72 + 0.22 * h));
+                [(land[0] * shade).min(1.0), (land[1] * shade).min(1.0), (land[2] * shade).min(1.0)]
             };
             let o = (py * RES + qx) * 4;
             buf[o..o + 4].copy_from_slice(&[(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255]);

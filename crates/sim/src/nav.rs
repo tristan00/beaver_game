@@ -252,17 +252,26 @@ impl NavGrid {
         self.labelled.extend(self.surface.as_slice().iter().map(class));
         self.labelled_lodge.clear();
         self.labelled_lodge.extend_from_slice(self.lodge.as_slice());
+        let mut region = std::mem::take(&mut self.region);
+        self.label_into(None, &mut region);
+        self.region = region;
+        self.regions_ok = true;
+    }
+
+    pub(crate) fn label_into(&self, blocked: Option<&[bool]>, out: &mut Vec<u32>) {
         let (w, h) = (self.surface.width(), self.surface.height());
         let surf = self.surface.as_slice();
-        let mut region = vec![0u32; w * h];
+        out.clear();
+        out.resize(w * h, 0);
+        let is_blocked = |k: usize| blocked.is_some_and(|b| b[k]);
         let mut next = 0u32;
         let mut stack = Vec::new();
         for start in 0..w * h {
-            if region[start] != 0 || surf[start] == Surface::Solid {
+            if out[start] != 0 || surf[start] == Surface::Solid || is_blocked(start) {
                 continue;
             }
             next += 1;
-            region[start] = next;
+            out[start] = next;
             stack.push(start);
             while let Some(i) = stack.pop() {
                 let (x, y) = (i % w, i / w);
@@ -277,19 +286,17 @@ impl NavGrid {
                     (y + 1 < h && x + 1 < w).then(|| i + w + 1),
                 ];
                 for j in nbrs.into_iter().flatten() {
+                    if out[j] != 0 || is_blocked(j) { continue; }
                     let to = (j % w, j / w);
-                    if region[j] == 0
-                        && self.can_step_surf(surf[i], surf[j], (x, y), to)
-                        && (to.0 == x || to.1 == y || self.can_step_diag(surf, w, i, j, (x, y), to))
+                    if self.can_step_surf(surf[i], surf[j], (x, y), to)
+                        && (to.0 == x || to.1 == y || (self.can_step_diag(surf, w, i, j, (x, y), to) && !is_blocked(y * w + to.0) && !is_blocked(to.1 * w + x)))
                     {
-                        region[j] = next;
+                        out[j] = next;
                         stack.push(j);
                     }
                 }
             }
         }
-        self.region = region;
-        self.regions_ok = true;
     }
 
     pub(crate) fn refresh_key(&self) -> Option<(u64, u64, u64, u64, u64)> {
@@ -528,6 +535,10 @@ impl NavGrid {
     }
 
     pub fn find_path(&self, who: BeaverId, from: Cell, goal: Goal) -> Option<Path> {
+        self.find_path_where(who, from, goal, |_| true)
+    }
+
+    pub fn find_path_where(&self, who: BeaverId, from: Cell, goal: Goal, allow: impl Fn(Cell) -> bool) -> Option<Path> {
         self.surface_at(from)?;
         let (target, beside) = match goal {
             Goal::Cell(c) => (c, false),
@@ -538,7 +549,7 @@ impl NavGrid {
             _ => {}
         }
         let connected = if beside { self.may_reach_beside(from, target) } else { from == target || self.may_reach(from, [target]) };
-        let free = |c: Cell| self.surface_at(c).is_some_and(|s| s != Surface::Solid);
+        let free = |c: Cell| self.surface_at(c).is_some_and(|s| s != Surface::Solid) && allow(c);
         let open_end = if beside { self.neighbours(target).into_iter().flatten().any(free) } else { from == target || free(target) };
         if !connected || !open_end {
             return None;
@@ -548,15 +559,19 @@ impl NavGrid {
         };
         let min = self.search_step();
         let heur = |c: Cell| octile(c.0.abs_diff(target.0), c.1.abs_diff(target.1), min).saturating_sub(beside as u32 * min);
-        self.search(who, from, is_goal, heur)
+        self.search(who, from, is_goal, allow, heur)
     }
 
     pub fn find_path_beside_any(&self, who: BeaverId, from: Cell, targets: &[Cell]) -> Option<Path> {
+        self.find_path_beside_any_where(who, from, targets, |_| true)
+    }
+
+    pub fn find_path_beside_any_where(&self, who: BeaverId, from: Cell, targets: &[Cell], allow: impl Fn(Cell) -> bool) -> Option<Path> {
         self.surface_at(from)?;
         if targets.is_empty() || !targets.iter().any(|&t| self.may_reach_beside(from, t)) {
             return None;
         }
-        let free = |c: Cell| self.surface_at(c).is_some_and(|s| s != Surface::Solid);
+        let free = |c: Cell| self.surface_at(c).is_some_and(|s| s != Surface::Solid) && allow(c);
         if !targets.iter().any(|&t| self.neighbours(t).into_iter().flatten().any(free)) {
             return None;
         }
@@ -569,15 +584,19 @@ impl NavGrid {
             let dy = if c.1 < y0 { y0 - c.1 } else { c.1.saturating_sub(y1) };
             octile(dx, dy, min).saturating_sub(min)
         };
-        self.search(who, from, is_goal, heur)
+        self.search(who, from, is_goal, allow, heur)
     }
 
     pub fn find_path_onto_any(&self, who: BeaverId, from: Cell, cells: &[Cell]) -> Option<Path> {
+        self.find_path_onto_any_where(who, from, cells, |_| true)
+    }
+
+    pub fn find_path_onto_any_where(&self, who: BeaverId, from: Cell, cells: &[Cell], allow: impl Fn(Cell) -> bool) -> Option<Path> {
         self.surface_at(from)?;
         if cells.contains(&from) {
             return Some(Path { steps: Vec::new(), cost: 0.0 });
         }
-        let free = |c: &&Cell| self.surface_at(**c).is_some_and(|s| s != Surface::Solid);
+        let free = |c: &&Cell| self.surface_at(**c).is_some_and(|s| s != Surface::Solid) && allow(**c);
         let ends: Vec<Cell> = cells.iter().filter(free).copied().collect();
         if ends.is_empty() || !self.may_reach(from, ends.iter().copied()) {
             return None;
@@ -590,10 +609,10 @@ impl NavGrid {
             let dy = if c.1 < y0 { y0 - c.1 } else { c.1.saturating_sub(y1) };
             octile(dx, dy, min)
         };
-        self.search(who, from, |c| ends.contains(&c), heur)
+        self.search(who, from, |c| ends.contains(&c), allow, heur)
     }
 
-    fn search(&self, _who: BeaverId, from: Cell, is_goal: impl Fn(Cell) -> bool, heur: impl Fn(Cell) -> u32) -> Option<Path> {
+    fn search(&self, _who: BeaverId, from: Cell, is_goal: impl Fn(Cell) -> bool, allow: impl Fn(Cell) -> bool, heur: impl Fn(Cell) -> u32) -> Option<Path> {
         let (w, h) = (self.surface.width(), self.surface.height());
         let surf = self.surface.as_slice();
         let start = from.1 * w + from.0;
@@ -635,12 +654,15 @@ impl NavGrid {
                     let sj = surf[j];
                     let Some((c, gait)) = Self::step_cost(sj) else { continue };
                     let to = (tx, ty);
+                    if !allow(to) {
+                        continue;
+                    }
                     if (matches!(si, Surface::LodgeInside | Surface::LodgeEntrance) || matches!(sj, Surface::LodgeInside | Surface::LodgeEntrance))
                         && !self.can_step_surf(si, sj, cur, to)
                     {
                         continue;
                     }
-                    if diagonal && !self.can_step_diag(surf, w, i, j, cur, to) {
+                    if diagonal && (!self.can_step_diag(surf, w, i, j, cur, to) || !allow((to.0, cur.1)) || !allow((cur.0, to.1))) {
                         continue;
                     }
                     let len = if diagonal { std::f32::consts::SQRT_2 } else { 1.0 };

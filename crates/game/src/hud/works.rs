@@ -211,18 +211,57 @@ pub fn supplied(s: &sim::SimState, id: BuildingId, cell: Cell) -> Option<(f32, f
     (need > 0.0).then_some((got, need))
 }
 
+pub fn opening_cell(s: &sim::SimState, id: BuildingId, c: Cell) -> Option<Cell> {
+    if let Some(d) = sim::dams::dam(s, id) {
+        d.line().find(|x| x.cell == c).map(|x| x.cell)
+    } else if let Some(k) = sim::canals::canal(s, id) {
+        k.route().find(|x| x.cell == c)
+            .or_else(|| k.route().find(|x| x.cell.0.abs_diff(c.0) + x.cell.1.abs_diff(c.1) == 1))
+            .map(|x| x.cell)
+    } else {
+        None
+    }
+}
+
+pub fn place_opening(s: &mut sim::SimState, hud: &mut super::HudState, id: BuildingId, cell: Cell, o: Opening, shift: bool) {
+    match opening_fits(s, id, cell, o) {
+        Ok(()) => {
+            let c = match o {
+                Opening::Gate => sim::Command::AddDamGate { dam: id, cell },
+                Opening::Lock => sim::Command::UpgradeLock { building: id, cell },
+            };
+            match s.apply(c) {
+                Ok(_) => {
+                    hud.gate_sel = Some((id, cell));
+                    if !shift { hud.set_tool(super::Tool::None); }
+                }
+                Err(e) => hud.refuse(super::sim_error(&e.to_string())),
+            }
+        }
+        Err(e) => hud.refuse(e),
+    }
+}
+
 pub fn opening_fits(s: &sim::SimState, id: BuildingId, cell: Cell, o: Opening) -> Result<(), String> {
     match o {
+        Opening::Gate if sim::canals::canal(s, id).is_some() => sim::canals::plan_gate(s, id, cell).map(|_| ()).map_err(|e| cap(&e)),
         Opening::Gate => sim::dams::plan_gate(s, id, cell).map(|_| ()).map_err(|e| cap(&e)),
         Opening::Lock => sim::locks::check_order(s, id, cell).map_err(|e| cap(&e)),
     }
 }
 
-pub fn opening_button(c: &Ctx, r: &mut Ui, id: BuildingId, d: &sim::dams::Dam, o: Opening) {
+pub fn opening_button(c: &Ctx, r: &mut Ui, id: BuildingId, o: Opening) {
     let s = c.s;
-    let fits: Vec<Result<(), String>> = d.line().map(|x| opening_fits(s, id, x.cell, o)).collect();
+    let cells: Vec<Cell> = if let Some(d) = sim::dams::dam(s, id) {
+        d.line().map(|x| x.cell).collect()
+    } else if let Some(k) = sim::canals::canal(s, id) {
+        k.route().map(|x| x.cell).collect()
+    } else {
+        Vec::new()
+    };
+    let fits: Vec<Result<(), String>> = cells.iter().map(|&cell| opening_fits(s, id, cell, o)).collect();
     let ok = fits.iter().any(|f| f.is_ok());
-    let why = fits.iter().find_map(|f| f.clone().err()).unwrap_or_else(|| "Build the dam first".into());
+    let why = fits.iter().find_map(|f| f.clone().err()).unwrap_or_else(|| "No valid cell".into());
     let on = c.hud.opening() == Some((id, o));
     let w = &sim::content::content().works;
     let (icon, word, cost, tip) = match o {

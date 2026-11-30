@@ -31,7 +31,6 @@ pub struct Ctx<'a> {
 }
 
 pub const RIGHT_W: f32 = 320.0;
-pub const LEGEND_TOP: f32 = 52.0;
 const BADGE: f32 = 44.0;
 
 fn abs(left: Option<f32>, right: Option<f32>, top: Option<f32>, bottom: Option<f32>) -> Node {
@@ -53,8 +52,6 @@ fn centred(bottom: f32, child: VNode) -> VNode {
     v
 }
 
-pub fn food_days(s: &sim::SimState) -> Option<f32> { Some(sim::hud::food_days_left(s)).filter(|d| d.is_finite()) }
-
 pub fn breakdown_lines(s: &sim::SimState, b: &Breakdown, signed_values: bool) -> Vec<TipLine> {
     b.rows.iter().map(|r| {
         let v = if signed_values { signed(r.value) } else { num(r.value) };
@@ -72,47 +69,92 @@ pub(super) fn staple(g: Good) -> bool {
     g.row().edible || BuildingKind::all().any(|k| k.spec().cost.iter().any(|c| c.0 == g))
 }
 
+fn qty_str(have: f32, cap: f32) -> String {
+    if cap < 0.5 { format!("{}", have.round() as i64) } else { format!("{}/{}", have.round() as i64, cap.round() as i64) }
+}
+
+pub fn pond_good_tip(s: &sim::SimState, pid: sim::ponds::PondId, g: Good) -> Tip {
+    let (stored, cap) = sim::ponds::pond_stored(s, pid, g);
+    let ground = sim::ponds::pond_piles(s, pid, g);
+    let total = stored + ground;
+    let title = format!("{} · {}", sim::ponds::pond_label(s, pid), g.name());
+    let mut t = Tip::titled(Some((good_icon(g), good_color(g))), title).with_value(format!("{}/{}", total.round() as i64, cap.round() as i64));
+    if ground >= 0.5 { t.push(TipLine::new("On the ground", num(ground))); }
+    if cap <= 0.0 {
+        let hint = BuildingKind::store_for(g).map_or_else(|| "Build a store".into(), |k| format!("Build a {}", k.name().to_lowercase()));
+        t.push(TipLine::new("No storage in pond", hint).icon(Icon::Warn, BAD).color(BAD));
+    }
+    if g == Good::food() {
+        let rate = sim::hud::food_spoilage(s);
+        t.push(TipLine::new("Spoils", if rate <= 0.0 { "Frozen (0%/d)".into() } else { format!("{:.1}%/d", rate * 100.0) }));
+    }
+    if !s.ledger.has_data() {
+        t.push(TipLine::new("Per day", "-"));
+    } else {
+        t.push(TipLine::new("In", format!("{}/d", signed(s.ledger.pond_in_per_day(pid, g)))).color(GOOD));
+        t.push(TipLine::new("Out", format!("{}/d", signed(-s.ledger.pond_out_per_day(pid, g)))).color(BAD));
+    }
+    t
+}
+
+fn pond_good_table(s: &sim::SimState, g: Good) -> Option<TipTable> {
+    let ponds = sim::ponds::list(s);
+    if ponds.is_empty() { return None; }
+    let has_net = s.ledger.has_data();
+    let headers = if has_net {
+        vec![("Pond".into(), 148.0), ("Stock".into(), 82.0), ("Net/d".into(), 60.0)]
+    } else {
+        vec![("Pond".into(), 168.0), ("Stock".into(), 88.0)]
+    };
+    let rows = ponds.into_iter().map(|p| {
+        let pid = p.id;
+        let (have, cap) = sim::ponds::pond_stock(s, pid, g);
+        let scol = if g == Good::food() && p.population > 0 && have < 0.5 { BAD } else if have < 0.5 && cap < 0.5 { MUTED } else { INK };
+        let mut cells = vec![(p.name, INK), (qty_str(have, cap), scol)];
+        if has_net {
+            let net = s.ledger.pond_net_per_day(pid, g);
+            let ncol = if net > 0.05 { GOOD } else if net < -0.05 { BAD } else { MUTED };
+            cells.push((signed(net), ncol));
+        }
+        TipRow { cells, action: Some(HudAction::GoTo(NoticeAt::Pond(pid))) }
+    }).collect();
+    Some(TipTable { headers, rows })
+}
+
 pub fn good_tip(s: &sim::SimState, g: Good) -> Tip {
     let st = &s.buildings.stores;
     let stored = st.amount(g);
     let total = sim::hud::available_good(s, g);
     let ground = (total - stored).max(0.0);
     let mut t = Tip::titled(Some((good_icon(g), good_color(g))), g.name()).with_value(format!("{}/{}", total.round() as i64, st.capacity(g).round() as i64));
-    if ground >= 0.5 {
-        t.push(TipLine::new("On the ground", num(ground)));
-    }
+    if ground >= 0.5 { t.push(TipLine::new("On the ground", num(ground))); }
     if st.capacity(g) <= 0.0 {
         let hint = BuildingKind::store_for(g).map_or_else(|| "Build a store".into(), |k| format!("Build a {}", k.name().to_lowercase()));
         t.push(TipLine::new("No place to store goods", hint).icon(Icon::Warn, BAD).color(BAD));
     }
     if g == Good::food() {
         let rate = sim::hud::food_spoilage(s);
-        let label = if rate <= 0.0 { "Frozen (0%/d)".into() } else { format!("{:.1}%/d", rate * 100.0) };
-        t.push(TipLine::new("Spoils", label));
+        t.push(TipLine::new("Spoils", if rate <= 0.0 { "Frozen (0%/d)".into() } else { format!("{:.1}%/d", rate * 100.0) }));
     }
-    if !s.ledger.has_data() { t.push(TipLine::new("Per day", "-")); return t; }
-    let (inn, out) = (sim::hud::good_in_breakdown(s, g), sim::hud::good_out_breakdown(s, g));
-    let mut tin = Tip::titled(Some((good_icon(g), good_color(g))), "Gathered").with_value(format!("{}/d", signed(inn.total)));
-    for l in breakdown_lines(s, &inn, true) { tin.push(l); }
-    let mut tout = Tip::titled(Some((good_icon(g), good_color(g))), "Used").with_value(format!("{}/d", signed(-out.total.abs())));
-    for mut l in breakdown_lines(s, &out, true) {
-        if !l.value.starts_with('-') && l.value != "0" { l.value = format!("-{}", l.value.trim_start_matches('+')); l.color = Some(BAD); }
-        tout.push(l);
-    }
-    t.push(TipLine::new("Gathered", format!("{}/d", signed(inn.total))).color(GOOD).nested(tin));
-    t.push(TipLine::new(if g == Good::food() { "Eaten, used" } else { "Used" }, format!("{}/d", signed(-out.total.abs()))).color(BAD).nested(tout));
-    let left = if g == Good::food() { food_days(s) } else { s.ledger.days_left(g, st.amount(g)) };
-    if let Some(d) = left {
-        t.push(TipLine::new("Empty in", days(d)).icon(Icon::Hourglass, WARN).color(WARN));
-        if g == Good::food() {
-            let gap = sim::hud::food_need_per_day(s) - inn.total;
-            if gap > 0.05 { t.push(TipLine::new("Short", num(gap)).color(WARN)); }
+    if !s.ledger.has_data() {
+        t.push(TipLine::new("Per day", "-"));
+    } else {
+        let (inn, out) = (sim::hud::good_in_breakdown(s, g), sim::hud::good_out_breakdown(s, g));
+        let mut tin = Tip::titled(Some((good_icon(g), good_color(g))), "Gathered").with_value(format!("{}/d", signed(inn.total)));
+        for l in breakdown_lines(s, &inn, true) { tin.push(l); }
+        let mut tout = Tip::titled(Some((good_icon(g), good_color(g))), "Used").with_value(format!("{}/d", signed(-out.total.abs())));
+        for mut l in breakdown_lines(s, &out, true) {
+            if !l.value.starts_with('-') && l.value != "0" { l.value = format!("-{}", l.value.trim_start_matches('+')); l.color = Some(BAD); }
+            tout.push(l);
         }
+        t.push(TipLine::new("Gathered", format!("{}/d", signed(inn.total))).color(GOOD).nested(tin));
+        t.push(TipLine::new(if g == Good::food() { "Eaten, used" } else { "Used" }, format!("{}/d", signed(-out.total.abs()))).color(BAD).nested(tout));
     }
+    if let Some(tbl) = pond_good_table(s, g) { t = t.table(tbl); }
     t
 }
 
-fn headcount_tip(s: &sim::SimState) -> Tip {
+pub(super) fn headcount_tip(s: &sim::SimState) -> Tip {
     let h = sim::jobs::headcount(s);
     let mut t = Tip::titled(Some((Icon::Beaver, INK)), "Beavers").with_value(format!("{}", h.total));
     t.push(TipLine::new("Working", format!("{}", h.working)).icon(Icon::Jobs, INK));
@@ -121,13 +163,25 @@ fn headcount_tip(s: &sim::SimState) -> Tip {
     let empty = s.buildings.buildings.iter().filter(|b| b.is_home_ready())
         .filter(|b| !s.colony.beavers.iter().any(|bv| bv.lodge == Some(b.id))).count();
     t.push(TipLine::new("Empty lodges", format!("{empty}")).icon(building_icon(BuildingKind::home()), INK));
-    let mut more = Tip::name("Beavers");
+    let mut more = Tip::name("Colony");
     for l in breakdown_lines(s, &sim::hud::headcount_breakdown(s), false) { more.push(l); }
     t.push(TipLine::new("Housing", "").nested(more));
-    t.push(match s.society.newcomers(s.time_days, &s.colony, s.buildings.stores.amount(Good::food())) {
+    t.push(match s.society.newcomers(s.time_days, &s.colony, s.best_pond_food_per_head()) {
         Ok(n) => TipLine::new("Newcomers", format!("{}/y", num(n))),
         Err(why) => TipLine::new("Newcomers", why).color(MUTED),
     });
+    let infos = sim::ponds::list(s);
+    if !infos.is_empty() {
+        let rows = infos.into_iter().map(|p| {
+            let hc = sim::jobs::headcount_pond(s, Some(p.id));
+            let pcol = if p.crowding >= sim::ponds::OVERCROWD_URGENT { BAD } else if p.crowding >= sim::ponds::OVERCROWD_WARN { WARN } else { INK };
+            TipRow {
+                cells: vec![(p.name, INK), (format!("{}/{:.0}", p.population, p.capacity), pcol), (format!("{}", hc.free), if hc.free > 0 { WARN } else { MUTED })],
+                action: Some(HudAction::GoTo(NoticeAt::Pond(p.id))),
+            }
+        }).collect();
+        t = t.table(TipTable { headers: vec![("Pond".into(), 148.0), ("Pop".into(), 68.0), ("Free".into(), 44.0)], rows });
+    }
     t.key("Tab")
 }
 
@@ -138,18 +192,30 @@ pub fn idle_reason_word(r: sim::jobs::IdleReason) -> &'static str {
     match r { NoOpenSlot => "No open job", Unreachable => "Unreachable", Resting => "Resting", Paused => "Job paused", Free => "Free" }
 }
 
+fn selected_pond(c: &Ctx) -> Option<sim::ponds::PondId> {
+    match c.sel {
+        Selection::Beaver(id) if c.s.colony.beaver(id).is_some() => Some(sim::ponds::pond_of_beaver(c.s, id)),
+        Selection::Site(id) if c.s.buildings.building(id).is_some() => Some(sim::ponds::pond_of_building(c.s, id)),
+        _ => None,
+    }.filter(|p| p.dam().is_some())
+}
+
+fn rail_top(c: &Ctx) -> f32 {
+    if selected_pond(c).is_some() { 114.0 } else { 58.0 }
+}
+
 pub fn strip(c: &Ctx) -> Vec<VNode> {
-    let (s, stores) = (c.s, &c.s.buildings.stores);
+    let s = c.s;
+    let stores = &s.buildings.stores;
     let idle = sim::jobs::idle_reasons(s);
     let free: Vec<_> = idle.iter().filter(|(_, r)| *r != sim::jobs::IdleReason::Resting).collect();
-    vec![panel_box(Node { padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)), ..abs(Some(12.0), None, Some(10.0), None) }.with_row(12.0), |u| {
+    let mut out = vec![panel_box(Node { padding: UiRect::axes(Val::Px(12.0), Val::Px(7.0)), ..abs(Some(12.0), None, Some(10.0), None) }.with_row(10.0), |u| {
         for g in Good::all() {
             let have = sim::hud::available_good(s, g);
             let cap = stores.capacity(g);
             if !staple(g) && have < 0.5 { continue; }
             let short = have < 0.5 && s.ledger.days_left(g, have).is_some();
-            let qty = if cap < 0.5 { format!("{}", have.round() as i64) } else { format!("{}/{}", have.round() as i64, cap.round() as i64) };
-            u.row(5.0, |r| { r.icon(good_icon(g), 19.0, good_color(g)); r.bold(qty, 15.0, if short { BAD } else { INK }); }).tip(good_tip(s, g));
+            u.row(5.0, |r| { r.icon(good_icon(g), 19.0, good_color(g)); r.bold(qty_str(have, cap), 15.0, if short { BAD } else { INK }); }).tip(good_tip(s, g));
         }
         u.add(VNode::new(Node { width: Val::Px(2.0), height: Val::Px(20.0), ..default() })).bg(GROOVE);
         let mut tip = headcount_tip(s);
@@ -164,26 +230,45 @@ pub fn strip(c: &Ctx) -> Vec<VNode> {
             r.bold(format!("{}", s.colony.population()), 16.0, INK);
             if !free.is_empty() { r.add(VNode::new(Node { width: Val::Px(8.0), height: Val::Px(8.0), border_radius: BorderRadius::all(Val::Px(4.0)), margin: UiRect::bottom(Val::Px(12.0)), ..default() })).bg(ACCENT); }
         }).tip(tip).action(if free.is_empty() { HudAction::Overlay(Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Beavers)))) } else { HudAction::CycleIdle });
-        let ponds = sim::ponds::list(s);
-        if ponds.len() > 1 {
-            u.add(VNode::new(Node { width: Val::Px(2.0), height: Val::Px(20.0), ..default() })).bg(GROOVE);
-            for p in ponds.iter().take(5) {
-                let col = if p.crowding >= sim::ponds::OVERCROWD_URGENT { BAD } else if p.crowding >= sim::ponds::OVERCROWD_WARN { WARN } else if p.id == c.hud.selected_pond { ACCENT } else { WATER };
-                let mut ptip = Tip::titled(Some((Icon::Drop, col)), p.name.clone())
-                    .line("Beavers", format!("{} / {:.0}", p.population, p.capacity));
-                if let Some(lid) = p.leader.and_then(|id| s.colony.beaver(id)) {
-                    ptip = ptip.line("Leader", lid.name.clone());
+    })];
+    if let Some(pid) = selected_pond(c) {
+        let label = sim::ponds::pond_label(s, pid);
+        let info = sim::ponds::list(s).into_iter().find(|p| p.id == pid);
+        let phc = sim::jobs::headcount_pond(s, Some(pid));
+        out.push(panel_box(Node { padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)), ..abs(Some(12.0), None, Some(52.0), None) }.with_col(4.0), |u| {
+            u.row(5.0, |r| {
+                r.icon(Icon::Pond, 14.0, WATER);
+                r.bold(label.clone(), 13.0, INK);
+            }).action(HudAction::GoTo(NoticeAt::Pond(pid))).tip(Tip::name(format!("Focus {label}")));
+            u.row(9.0, |r| {
+                for g in Good::all() {
+                    let (have, cap) = sim::ponds::pond_stock(s, pid, g);
+                    if !staple(g) && have < 0.5 && cap < 0.5 { continue; }
+                    let col = if g == Good::food() && phc.total > 0 && have < 0.5 { BAD } else { INK };
+                    r.row(4.0, |x| {
+                        x.icon(good_icon(g), 14.0, good_color(g));
+                        x.bold(qty_str(have, cap), 12.0, col);
+                    }).tip(pond_good_tip(s, pid, g));
                 }
-                if p.crowding >= sim::ponds::OVERCROWD_WARN {
-                    ptip = ptip.line("Overcrowded", format!("+{:.0}%", p.crowding * 100.0));
-                }
-                u.row(4.0, |r| {
-                    r.icon(Icon::Drop, 14.0, col);
-                    r.bold(format!("{}", p.population), 13.0, if p.id == c.hud.selected_pond { INK } else { MUTED });
-                }).tip(ptip).action(HudAction::GoTo(NoticeAt::Pond(p.id)));
-            }
-        }
-    })]
+                r.add(VNode::new(Node { width: Val::Px(2.0), height: Val::Px(14.0), ..default() })).bg(GROOVE);
+                let (pop_str, pcol) = match info {
+                    Some(p) => {
+                        let c = if p.crowding >= sim::ponds::OVERCROWD_URGENT { BAD } else if p.crowding >= sim::ponds::OVERCROWD_WARN { WARN } else { INK };
+                        (format!("{}/{:.0}", p.population, p.capacity), c)
+                    }
+                    None => (format!("{}", phc.total), INK),
+                };
+                r.row(4.0, |x| {
+                    x.icon(Icon::Beaver, 15.0, FUR);
+                    x.bold(pop_str, 12.0, pcol);
+                }).action(HudAction::ManagePond(pid)).tip(Tip::titled(Some((Icon::Beaver, FUR)), format!("{label} · Beavers"))
+                    .line("Working", format!("{}", phc.working))
+                    .line("Free", format!("{}", phc.free))
+                    .line("Kits", format!("{}", phc.kits)));
+            });
+        }));
+    }
+    out
 }
 
 trait NodeExt { fn with_row(self, gap: f32) -> Self; fn with_col(self, gap: f32) -> Self; }
@@ -240,44 +325,46 @@ pub fn calendar(c: &Ctx) -> Vec<VNode> {
     })]
 }
 
-fn alert_face(s: &sim::SimState, p: &Problem) -> ((Icon, Color), String, &'static str) {
+fn alert_face(s: &sim::SimState, p: &Problem) -> ((Icon, Color), String, String) {
     let v = p.value;
     let role_icon = || match p.subject { Some(Subject::Role(r)) => job_icon(r), _ => Icon::Jobs };
     let bld_icon = || building_icon(match p.subject { Some(Subject::Building(k)) => k, _ => BuildingKind::home() });
     let good = || match p.subject { Some(Subject::Good(g)) => g, _ => sim::dams::material() };
     let (dam_i, canal_i) = (building_icon(BuildingKind::dam()), building_icon(BuildingKind::canal()));
+    let pond_tag = |base: &str| match p.subject {
+        Some(Subject::Pond(pid)) if pid.dam().is_some() => format!("{base} · {}", sim::ponds::pond_name(s, pid)),
+        _ => base.to_string(),
+    };
     match p.kind {
-        ProblemKind::Food => ((good_icon(Good::food()), good_color(Good::food())), if v < 0.5 { "0".into() } else { days(v) }, "Food runs out"),
-        ProblemKind::WinterFood => ((Icon::Winter, MUTED), format!("{} / {}d", days(v), sim::calendar::SEASON_DAYS as i64), "Prepare food for winter"),
-        ProblemKind::Idle => ((Icon::Idle, WARN), format!("{}", v as i64), "Free beavers"),
-        ProblemKind::NoBuilders => ((Icon::Site, INK), format!("{}", v as i64), "Sites without builders"),
-        ProblemKind::NoStorage => ((Icon::Warn, BAD), String::new(), "No place to store goods"),
-        ProblemKind::StoreFull => { let g = good(); ((good_icon(g), good_color(g)), format!("{v:.0}%"), "Store full") }
-        ProblemKind::WeakDam => ((dam_i, INK), format!("{v:.0}%"), "Dam weakening"),
-        ProblemKind::Maintenance => ((Icon::Hammer, WARN), format!("{v:.0}%"), "Building needs repair"),
-        ProblemKind::ForestFalling => ((resource_icon(sim::resources::ResourceKind::tree()), INK), format!("-{v:.0}%"), "Forest falling"),
-        ProblemKind::CanalDry => ((canal_i, INK), String::new(), "Canal dry"),
-        ProblemKind::CanalSilting => ((canal_i, INK), format!("{v:.0}%"), "Canal silting"),
-        ProblemKind::PondDraining => ((dam_i, INK), format!("-{v:.0}cm"), "Pond draining"),
-        ProblemKind::Wolf => ((Icon::Wolf, BAD), String::new(), "Wolf"),
-        ProblemKind::NoFreeLodge => ((building_icon(BuildingKind::home()), INK), format!("{}", v as i64), "No free lodge"),
-        ProblemKind::NoWork => ((role_icon(), INK), format!("{}", v as i64), match p.subject { Some(Subject::Role(r)) => phrase("No work for", &r.row().plural), _ => "No work" }),
-        ProblemKind::Flooded => ((bld_icon(), INK), format!("{}", v as i64), "Flooded"),
-        ProblemKind::HighAndDry => ((bld_icon(), INK), format!("{}", v as i64), "High and dry"),
-        ProblemKind::Overcrowded => ((Icon::Beaver, if p.severity == Severity::Urgent { BAD } else { WARN }), format!("+{v:.0}%"), "Pond overcrowded"),
-        ProblemKind::NoPlantArea => ((good_icon(Good::seedling()), WARN), format!("{}", v as i64), "No planting area set"),
+        ProblemKind::Food => ((good_icon(Good::food()), good_color(Good::food())), if v < 0.5 { "0".into() } else { days(v) }, pond_tag("Food runs out")),
+        ProblemKind::Idle => ((Icon::Idle, WARN), format!("{}", v as i64), "Free beavers".into()),
+        ProblemKind::NoBuilders => ((Icon::Site, INK), format!("{}", v as i64), "Sites without builders".into()),
+        ProblemKind::NoStorage => ((Icon::Warn, BAD), String::new(), "No place to store goods".into()),
+        ProblemKind::StoreFull => { let g = good(); ((good_icon(g), good_color(g)), format!("{v:.0}%"), "Store full".into()) }
+        ProblemKind::WeakDam => ((dam_i, INK), format!("{v:.0}%"), "Dam weakening".into()),
+        ProblemKind::Maintenance => ((Icon::Hammer, WARN), format!("{v:.0}%"), "Building needs repair".into()),
+        ProblemKind::ForestFalling => ((resource_icon(sim::resources::ResourceKind::tree()), INK), format!("-{v:.0}%"), "Forest falling".into()),
+        ProblemKind::CanalDry => ((canal_i, INK), String::new(), "Canal dry".into()),
+        ProblemKind::CanalSilting => ((canal_i, INK), format!("{v:.0}%"), "Canal silting".into()),
+        ProblemKind::PondDraining => ((dam_i, INK), format!("-{v:.0}cm"), "Pond draining".into()),
+        ProblemKind::Wolf => ((Icon::Wolf, BAD), String::new(), "Wolf".into()),
+        ProblemKind::NoFreeLodge => ((building_icon(BuildingKind::home()), INK), format!("{}", v as i64), "No free lodge".into()),
+        ProblemKind::NoWork => ((role_icon(), INK), format!("{}", v as i64), match p.subject { Some(Subject::Role(r)) => phrase("No work for", &r.row().plural).into(), _ => "No work".into() }),
+        ProblemKind::Flooded => ((bld_icon(), INK), format!("{}", v as i64), "Flooded".into()),
+        ProblemKind::HighAndDry => ((bld_icon(), INK), format!("{}", v as i64), "High and dry".into()),
+        ProblemKind::Overcrowded => ((Icon::Beaver, if p.severity == Severity::Urgent { BAD } else { WARN }), format!("+{v:.0}%"), pond_tag("Pond overcrowded")),
         ProblemKind::Stranger => {
             let st = match p.subject { Some(Subject::Stage(st)) => stage_icon(st), _ => Icon::Beaver };
             let name = match p.fix { Fix::InspectCandidate(id) | Fix::Accept(id) => s.society.pending().iter().find(|r| r.id == id).map(|r| sim::deeds::beaver_full_name(&r.candidate)).unwrap_or_default(), _ => String::new() };
-            ((st, INK), name, "Asks to join")
+            ((st, INK), name, "Asks to join".into())
         }
     }
 }
 
 fn fix_face(f: &Fix) -> Option<(Icon, String, String)> {
     Some(match f {
-        Fix::Gather { kind, n } if kind.is_food_plant() => (good_icon(Good::food()), format!("+{n}"), format!("Send {n} beavers to gather food")),
-        Fix::Gather { kind, n } => (resource_icon(*kind), format!("+{n}"), format!("{n} gather {}", resource_name(*kind).to_lowercase())),
+        Fix::Gather { kind, n, .. } if kind.is_food_plant() => (good_icon(Good::food()), format!("+{n}"), format!("Send {n} beavers to gather food")),
+        Fix::Gather { kind, n, .. } => (resource_icon(*kind), format!("+{n}"), format!("{n} gather {}", resource_name(*kind).to_lowercase())),
         Fix::Place(k) => (building_icon(*k), "+".into(), format!("Place {}", k.spec().name.to_lowercase())),
         Fix::OpenBuilding { .. } => (Icon::Focus, "Open".into(), "Open building".into()),
         Fix::RepairBuilding { .. } => (Icon::Hammer, "Repair".into(), "Repair with materials and menders".into()),
@@ -290,7 +377,7 @@ fn fix_face(f: &Fix) -> Option<(Icon, String, String)> {
     })
 }
 
-pub fn alert_token(s: &sim::SimState, p: &Problem) -> (Icon, Color, String, &'static str, Skin) {
+pub fn alert_token(s: &sim::SimState, p: &Problem) -> (Icon, Color, String, String, Skin) {
     let ((icon, col), value, name) = alert_face(s, p);
     (icon, col, value.split_whitespace().next().unwrap_or("").to_string(), name, if p.severity == Severity::Urgent { Skin::TokenBad } else { Skin::TokenWarn })
 }
@@ -313,7 +400,6 @@ fn problem_action(p: &Problem, key: String) -> HudAction {
         (ProblemKind::Wolf, _, _) => HudAction::GoTo(NoticeAt::Wolf(None)),
         (ProblemKind::Overcrowded, Some(Subject::Pond(pid)), _) => HudAction::GoTo(NoticeAt::Pond(pid)),
         (ProblemKind::Stranger, _, Fix::InspectCandidate(id)) => HudAction::Overlay(Some(Overlay::Ledger(LedgerView::candidate(id)))),
-        (ProblemKind::NoPlantArea, _, Fix::OpenBuilding { .. }) => HudAction::Fix(p.fix, p.focus),
         _ => HudAction::Badge(key),
     }
 }
@@ -331,7 +417,7 @@ pub fn badges(c: &Ctx) -> Vec<VNode> {
     let mut card = None;
     ui.row(6.0, |r| {
         for p in shown {
-            let key = format!("alert:{:?}:{:?}", p.kind, p.subject);
+            let key = format!("alert:{:?}:{:?}:{:?}", p.kind, p.subject, p.focus);
             let (icon, col, value, name, skin) = alert_token(c.s, p);
             let t = r.node(Node { width: Val::Px(BADGE), height: Val::Px(BADGE), flex_direction: FlexDirection::Column, justify_content: JustifyContent::Center, align_items: AlignItems::Center, flex_shrink: 0.0, ..default() }, |k| {
                 k.icon(icon, if value.is_empty() { 22.0 } else { 18.0 }, col);
@@ -356,7 +442,11 @@ pub fn badges(c: &Ctx) -> Vec<VNode> {
                     let fixes: Vec<_> = std::iter::once(&p.fix).chain(p.alt_fix.iter()).filter_map(|f| fix_face(f).map(|face| (*f, face))).collect();
                     if p.focus.is_some() || !fixes.is_empty() {
                         k.row(6.0, |row| {
-                            if let Some(f) = p.focus { row.pebble(Icon::Focus, 12.0, HudAction::Fix(Fix::Focus, Some(f)), Peb::Idle).tip(Tip::name("Go there")); }
+                            if let Some(Subject::Pond(pid)) = p.subject {
+                                row.pebble(Icon::Focus, 12.0, HudAction::GoTo(NoticeAt::Pond(pid)), Peb::Idle).tip(Tip::name("Go to pond"));
+                            } else if let Some(f) = p.focus {
+                                row.pebble(Icon::Focus, 12.0, HudAction::Fix(Fix::Focus, Some(f)), Peb::Idle).tip(Tip::name("Go there"));
+                            }
                             for (f, (icon, _, words)) in fixes {
                                 row.pebble(icon, 12.0, HudAction::Fix(f, p.focus), Peb::Good).tip(Tip::name(words));
                             }
@@ -420,7 +510,7 @@ pub fn right(c: &Ctx) -> Vec<VNode> {
     let mut ui = Ui::default();
     if let Some(id) = c.hud.peek.filter(|id| c.s.colony.beaver(*id).is_some()) {
         if let Some(v) = super::inspect::inspector(c, Selection::Beaver(id)) { ui.add(v); }
-    } else if matches!(c.hud.tool, Tool::None | Tool::Opening(_, _) | Tool::PlantArea(_, _)) {
+    } else if matches!(c.hud.tool, Tool::None | Tool::Opening(_, _)) {
         for &p in c.hud.pinned.iter().filter(|p| **p != c.sel).chain(std::iter::once(&c.sel)) {
             if let Some(v) = super::inspect::inspector(c, p) { ui.add(v); }
         }
@@ -433,17 +523,45 @@ pub fn right(c: &Ctx) -> Vec<VNode> {
     vec![col]
 }
 
+const LENSES: [(MapLens, Icon, &str, &str); 7] = [
+    (MapLens::World, Icon::ViewWorld, "Default", "Esc"),
+    (MapLens::Water, Icon::ViewWater, "Water", "F1"),
+    (MapLens::Ecology, Icon::Plant, "Ecology", "F2"),
+    (MapLens::Elevation, Icon::ViewElevation, "Elevation", "F3"),
+    (MapLens::Deposits, Icon::ViewDeposits, "Deposits", "F4"),
+    (MapLens::Paths, Icon::Walk, "Paths", "F5"),
+    (MapLens::Rafts, Icon::Raft, "Rafts", "F6"),
+];
+
 pub fn rail(c: &Ctx) -> Vec<VNode> {
-    vec![panel_box(Node { padding: UiRect::all(Val::Px(8.0)), align_items: AlignItems::Center, ..abs(Some(12.0), None, Some(84.0), None) }.with_col(6.0), |u| {
-        for (l, icon, name, key) in [(MapLens::World, Icon::ViewWorld, "Normal", "Esc"), (MapLens::Water, Icon::ViewWater, "Water", "F1"), (MapLens::Forest, Icon::ViewForest, "Forest", "F2"), (MapLens::Elevation, Icon::ViewElevation, "Height", "F3"), (MapLens::Deposits, Icon::ViewDeposits, "Deposits", "F4"), (MapLens::Paths, Icon::Walk, "Paths", "F5"), (MapLens::Rafts, Icon::Raft, "Rafts", "F6")] {
-            let on = c.lens == l;
-            u.pebble(icon, 17.0, HudAction::SetLens(if l == MapLens::World || on { MapLens::World } else { l }), if on { Peb::On } else { Peb::Idle }).tip(Tip::name(name).key(key));
-        }
+    let (_, cur_icon, cur_name, _) = LENSES.into_iter().find(|x| x.0 == c.lens).unwrap_or(LENSES[0]);
+    let lens_on = c.hud.lenses_open || c.lens != MapLens::World;
+    let top = rail_top(c);
+    let mut out = vec![panel_box(Node { padding: UiRect::all(Val::Px(8.0)), align_items: AlignItems::Center, ..abs(Some(12.0), None, Some(top), None) }.with_col(6.0), |u| {
+        u.pebble(cur_icon, 17.0, HudAction::ToggleLenses, if lens_on { Peb::On } else { Peb::Idle })
+            .tip(Tip::name("Map views").line("Active", cur_name));
         u.rule().style(|n| n.width = Val::Px(28.0));
         let (co, lo) = (c.hud.colony().is_some(), c.hud.ledger().is_some());
         u.pebble(Icon::Colony, 17.0, HudAction::Overlay(if co { None } else { Some(Overlay::Colony(ColonyTab::Work)) }), if co { Peb::On } else { Peb::Idle }).tip(Tip::name("Colony").key("Tab"));
-        u.pebble(Icon::Territory, 17.0, HudAction::Overlay(if lo { None } else { Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Beavers))) }), if lo { Peb::On } else { Peb::Idle }).tip(Tip::name("Ledger").key("L"));
-    })]
+        u.pebble(Icon::Ledger, 17.0, HudAction::Overlay(if lo { None } else { Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Beavers))) }), if lo { Peb::On } else { Peb::Idle }).tip(Tip::name("Ledger").key("L"));
+    })];
+    if c.hud.lenses_open {
+        out.push(panel_box(Node { padding: UiRect::axes(Val::Px(8.0), Val::Px(7.0)), ..abs(Some(66.0), None, Some(top), None) }.with_col(4.0), |u| {
+            u.bold("Map views", 11.0, MUTED);
+            for (l, icon, name, key) in LENSES {
+                let on = c.lens == l;
+                let row = u.node(Node { padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)), min_width: Val::Px(134.0), ..row_node(7.0) }, |r| {
+                    r.icon(icon, 15.0, if on { ACCENT } else { INK });
+                    r.bold(name, 12.0, if on { INK } else { MUTED });
+                    r.spacer();
+                    r.keycap(key);
+                });
+                row.skin(if on { Skin::PebbleOn } else { Skin::Pebble })
+                    .action(HudAction::SetLens(if l == MapLens::World || on { MapLens::World } else { l }));
+            }
+        }));
+    }
+    out
 }
 
 fn item_tip(kind: BuildingKind) -> Tip {
@@ -463,9 +581,8 @@ fn category_icon(cat: sim::content::BuildCategory) -> Icon {
     use sim::content::BuildCategory::*;
     match cat {
         Waterworks => Icon::Dam,
-        Colony => Icon::Home,
+        Colony => Icon::ColonyBuild,
         Stores => Icon::StickPile,
-        Yield => Icon::SeedlingBed,
         Logistics => Icon::Raft,
     }
 }
@@ -478,18 +595,43 @@ pub fn bottom(c: &Ctx) -> Vec<VNode> {
         Tool::Dam => BuildingKind::dam().category(),
         Tool::Canal => BuildingKind::canal().category(),
         Tool::Basin => BuildingKind::basin().category(),
+        Tool::Field(_) => BuildingKind::field().category(),
         Tool::Building(k) => k.category(),
         _ => None,
     });
     let mut out = Vec::new();
-    if let Some(cat) = active_cat {
+    if let Tool::Opening(_, o) = c.hud.tool {
+        let (icon, label) = match o {
+            super::Opening::Gate => (Icon::Lock, "Place gate"),
+            super::Opening::Lock => (Icon::LockGates, "Place lock"),
+        };
+        out.push(bar(76.0, |u| {
+            u.icon(icon, 18.0, ACCENT);
+            u.bold(label, 13.0, INK);
+            u.text("Click a lit cell · Shift for more", 11.0, MUTED);
+            u.pebble(Icon::Cross, 12.0, HudAction::CancelTool, Peb::Idle).tip(Tip::name("Cancel").key("Esc"));
+        }));
+    } else if let Tool::Field(sp) = c.hud.tool {
+        out.push(bar(76.0, |u| {
+            u.icon(species_icon(sp), 18.0, species_color(sp));
+            u.bold(format!("{} field", sp.name()), 13.0, INK);
+            u.text("Drag a box", 11.0, MUTED);
+            u.small_button(Some(Icon::Field), Some("Species"), Some(HudAction::Overlay(Some(Overlay::FieldPicker))), Tip::name("Pick another species"), Small::Idle);
+            u.pebble(Icon::Cross, 12.0, HudAction::CancelTool, Peb::Idle).tip(Tip::name("Cancel").key("Esc"));
+        }));
+    } else if let Some(cat) = active_cat {
         let mut items: Vec<BuildingKind> = BuildingKind::all().filter(|k| k.category() == Some(cat) && k.row().menu.is_some()).collect();
         items.sort_by_key(|k| k.row().menu);
         if !items.is_empty() {
             out.push(bar(76.0, |u| {
                 for kind in items {
                     let locked = c.s.unlocked(kind).err();
-                    let look = if c.hud.tool == Tool::of(kind) { Peb::On } else if locked.is_some() { Peb::Faded } else { Peb::Idle };
+                    let active = if kind.is_field() {
+                        c.hud.overlay == Some(Overlay::FieldPicker) || matches!(c.hud.tool, Tool::Field(_))
+                    } else {
+                        c.hud.tool == Tool::of(kind)
+                    };
+                    let look = if active { Peb::On } else if locked.is_some() { Peb::Faded } else { Peb::Idle };
                     let mut tip = item_tip(kind).key(kind.row().hotkey.as_deref().unwrap_or(""));
                     if let Some(e) = locked { tip = tip.line(e.to_string(), ""); }
                     u.pebble(building_icon(kind), 21.0, HudAction::Pick(kind), look).tip(tip);
@@ -581,17 +723,58 @@ pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
                 ui.bold("Drag pond basin", 12.0, INK);
             }
         }
-        (Tool::PlantArea(_, sort), Some(cell)) => {
-            v.skin(Skin::Plate);
+        (Tool::Field(sp), Some(cell)) => {
+            use sim::fields::CellFit;
             if let Some(a) = c.hud.drag_from {
-                let area = sim::work::Area { min: (a.0.min(cell.0), a.1.min(cell.1)), max: (a.0.max(cell.0), a.1.max(cell.1)) };
-                let (w, h) = (area.max.0 - area.min.0 + 1, area.max.1 - area.min.1 + 1);
-                let spots = sim::forestry::valid_plant_cells(c.s, area, sort);
-                ui.icon(Icon::Area, 14.0, if spots > 0 { GOOD } else { WARN });
-                ui.bold(format!("{} {w}×{h} · {spots}", sort.name()), 12.0, INK);
+                let (w, hh, _) = sim::fields::box_cells(a, cell);
+                match sim::fields::check_box(c.s, sp, a, cell) {
+                    Ok((_, cells)) => {
+                        let irr = !sp.aquatic() && cells.iter().any(|&x| sim::fields::touches_water(c.s, x));
+                        v.skin(Skin::Plate);
+                        ui.icon(if irr { Icon::Irrigated } else { species_icon(sp) }, 14.0, if irr { WATER } else { GOOD });
+                        let tag = if irr { " · Irrigated" } else { "" };
+                        ui.bold(format!("{w}×{hh} · {} cells{tag}", cells.len()), 12.0, INK);
+                    }
+                    Err(why) => {
+                        v.skin(Skin::PlateBad);
+                        ui.icon(Icon::Cross, 14.0, BAD);
+                        ui.bold(format!("{w}×{hh} · {why}"), 12.0, INK);
+                    }
+                }
             } else {
-                ui.icon(Icon::Area, 14.0, ACCENT);
-                ui.bold(format!("Drag {} area", sort.name().to_lowercase()), 12.0, INK);
+                match sim::fields::cell_fit_any(c.s, sp, cell) {
+                    CellFit::Ideal => {
+                        v.skin(Skin::Plate);
+                        ui.icon(species_icon(sp), 14.0, GOOD);
+                        let label = if !sp.aquatic() && sim::fields::touches_water(c.s, cell) { "Irrigated" } else { "Ideal" };
+                        ui.bold(label, 12.0, INK);
+                    }
+                    CellFit::Workable => {
+                        v.skin(Skin::Plate);
+                        ui.icon(species_icon(sp), 14.0, WARN);
+                        ui.bold("Dry ground", 12.0, INK);
+                    }
+                    CellFit::Invalid => {
+                        v.skin(Skin::PlateBad);
+                        ui.icon(Icon::Cross, 14.0, BAD);
+                        ui.bold("Blocked", 12.0, INK);
+                    }
+                }
+            }
+        }
+        (Tool::Opening(id, o), _) => {
+            let Some(cell) = c.works_cell.or(c.hover).and_then(|x| super::works::opening_cell(c.s, id, x)) else { return Vec::new() };
+            match super::works::opening_fits(c.s, id, cell, o) {
+                Ok(()) => {
+                    v.skin(Skin::Plate);
+                    ui.icon(Icon::Check, 14.0, GOOD);
+                    ui.bold(match o { super::Opening::Gate => "Place gate", super::Opening::Lock => "Place lock" }, 12.0, INK);
+                }
+                Err(why) => {
+                    v.skin(Skin::PlateBad);
+                    ui.icon(Icon::Cross, 14.0, BAD);
+                    ui.bold(why, 12.0, INK);
+                }
             }
         }
         _ => return Vec::new(),
@@ -720,9 +903,10 @@ pub fn minimap(c: &Ctx) -> Vec<VNode> {
             m.nodes
         });
     })];
-    let leg_at = abs(Some(12.0), None, Some(LEGEND_TOP), None);
+    let leg_left = if c.hud.lenses_open { 236.0 } else if matches!(c.hud.tool, Tool::None | Tool::Opening(_, _)) { PAGE_LEFT } else { 12.0 };
+    let leg_at = abs(Some(leg_left), None, Some(rail_top(c)), None);
     out.extend(super::paths::legend(c.s, c.active_lens, c.hud.paths_only, leg_at.clone()));
-    out.extend(super::water_legend::legend(c.active_lens, leg_at));
+    out.extend(super::water_legend::legend(c.s, c.active_lens, c.hud.ecology_only, leg_at));
     out
 }
 

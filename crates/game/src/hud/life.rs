@@ -201,7 +201,7 @@ fn family(c: &Ctx, u: &mut Ui, id: BeaverId, b: Option<&Beaver>, life: Option<&L
         r.bold("Family", 14.0, INK);
         r.spacer();
         match b.and_then(|b| b.lodge) {
-            Some(l) => r.small_button(Some(hi), Some("Family tree"), Some(HudAction::Overlay(Some(Overlay::Ledger(LedgerView::lodge(l))))), Tip::name("Family page").line("Who lives in its lodge, and the family tree", ""), Small::Idle),
+            Some(l) => r.small_button(Some(hi), Some("Family tree"), Some(HudAction::OpenLodge(l, super::LodgeTab::FamilyTree)), Tip::name("Family page").line("Who lives in its lodge, and the family tree", ""), Small::Idle),
             None => r.small_button(Some(hi), Some("Family tree"), None, Tip::name("Family page").line("No home: a family page belongs to a lodge", ""), Small::Idle),
         };
     });
@@ -370,12 +370,6 @@ fn records(c: &Ctx, u: &mut Ui, id: BeaverId) {
         for (b, w) in fixed.into_iter().take(6) { t = t.line(structure(*b, w.kind), n(w.repairs)); }
         chips.push((Icon::Hammer, INK, n(r.mended), t));
     }
-    if r.planted > 0 {
-        let mut t = Tip::name("Seedlings planted");
-        if r.grown > 0 { t = t.line("Grown into trees", format!("{}", r.grown)); }
-        chips.push((good_icon(Good::seedling()), GOOD, format!("{}", r.planted), t));
-    }
-    if r.seedlings > 0 { chips.push((good_icon(Good::seedling()), GOOD, format!("{}", r.seedlings), Tip::name("Seedlings taken"))); }
     if r.wolves > 0 {
         let mut t = Tip::name("Wolves spotted");
         if r.warned > 0 { t = t.line("Beavers warned", format!("{}", r.warned)); }
@@ -410,7 +404,7 @@ fn chronology(c: &Ctx, u: &mut Ui, life: Option<&Life>) {
             What::Grew(st) => (stage_icon(st), INK, format!("Grew up: {}", stage_word(st).to_lowercase())),
             What::Job(Some(r)) => (job_icon(r), INK, format!("Became a {}", r.name().to_lowercase())),
             What::Job(None) => (Icon::Idle, ACCENT, "Left free of work".into()),
-            What::Partner(Some(p)) => (Icon::MoodGood, GOOD, format!("Paired with {}", name_of(s, p))),
+            What::Partner(Some(p)) => (Icon::Pairing, GOOD, format!("Paired with {}", name_of(s, p))),
             What::Partner(None) => (Icon::MoodBad, MUTED, format!("Lost {her} partner")),
             What::Moved(Some(l)) => (hi, MUD, match s.colony.lodge_family(l).and_then(|f| s.colony.family(f)) {
                 Some(f) => format!("Moved into the {} lodge", f.name),
@@ -424,9 +418,125 @@ fn chronology(c: &Ctx, u: &mut Ui, life: Option<&Life>) {
     }
 }
 
+pub(super) fn genetic_icon(t: sim::traits::GeneticTrait) -> (Icon, Color) {
+    use sim::traits::GeneticTrait::*;
+    match t {
+        Stout => (Icon::Haul, MUD),
+        Quick => (Icon::Fast2, ACCENT),
+        BroadTailed => (Icon::Drop, WATER),
+        ThickCoated => (Icon::Winter, WATER),
+        Sleek => (Icon::Idle, REST),
+        Keen => (Icon::Focus, WARN),
+        Calm => (Icon::MoodGood, GOOD),
+        Hardy => (Icon::Health, GOOD),
+    }
+}
+
+pub(super) fn genetic_tip(t: sim::traits::GeneticTrait) -> Tip {
+    let (icon, col) = genetic_icon(t);
+    let mut tip = Tip::titled(Some((icon, col)), t.name()).line("Personal", t.summary());
+    if t.leader_summary() != "None" { tip = tip.line("As pond leader", t.leader_summary()); }
+    tip
+}
+
+pub(super) fn epithet_icon(k: sim::traits::EpithetKind) -> Icon {
+    use sim::traits::EpithetKind::*;
+    match k {
+        Quickpaw => Icon::RoleBuilder,
+        Sharpchip => Icon::RoleFeller,
+        Swiftgrazer => Icon::RoleForager,
+        Surefoot => Icon::Walk,
+        Mudslinger => Icon::RoleMudDigger,
+        Stonepicker => Icon::RolePebbler,
+        Patchpaw => Icon::RoleMender,
+        Watchful => Icon::Lookout,
+        Poler | GrandNavigator => Icon::Raft,
+        Stoutheart => Icon::Health,
+        Swifttail => Icon::Drop,
+        Thickcoat => Icon::Winter,
+        Keeneye => Icon::Focus,
+        Damwright => Icon::Dam,
+        Lodgebuilder => Icon::Lodge,
+        Timberjack => Icon::Tree,
+        Foragewise => Icon::Food,
+        Deepdiver => Icon::WaterPlant,
+        Packhorse => Icon::Haul,
+        RafterMaster => Icon::RaftLanding,
+        MasterMender => Icon::Hammer,
+        Warden => Icon::RoleSentry,
+        Stonewright => Icon::Pebbles,
+        Muddelver => Icon::MudBank,
+        Pondmaker => Icon::Pond,
+        Riverbender => Icon::Canal,
+        BasinDelver => Icon::Extend,
+        Hallraiser => Icon::Home,
+        Damkeeper => Icon::Lock,
+        Forestbane => Icon::Logs,
+        Winterkeeper => Icon::FoodCache,
+        Provider => Icon::Plant,
+        Rivermaster => Icon::ViewWater,
+        Wolfbane | Wolfscourge => Icon::Wolf,
+        Kinmaker => Icon::Kit,
+        GreatBuilder => Icon::Building,
+        ValleyShaper => Icon::ViewWorld,
+        Wintershield => Icon::Blizzard,
+        RiverSovereign => Icon::Colony,
+        FirstRoot => Icon::Seedling,
+    }
+}
+
+pub(super) fn epithet_color(tier: u8) -> Color {
+    match tier {
+        4.. => ACCENT,
+        3 => WATER,
+        2 => GOOD,
+        _ => INK,
+    }
+}
+
+pub(super) fn epithet_tip(e: &sim::traits::Epithet) -> Tip {
+    let sp = e.spec();
+    let col = epithet_color(e.tier());
+    Tip::titled(Some((epithet_icon(e.kind), col)), e.word.as_str())
+        .line("Earned by", sp.earned_by)
+        .line("Personal", sp.summary)
+        .line("As pond leader", sp.leader_summary)
+}
+
+pub(super) fn genetic_icons(u: &mut Ui, b: &Beaver, size: f32) -> bool {
+    if b.genetic_traits.is_empty() && !b.outbred { return false; }
+    for &t in &b.genetic_traits {
+        let (icon, col) = genetic_icon(t);
+        u.icon(icon, size, col).tip(genetic_tip(t));
+    }
+    if b.outbred {
+        u.icon(Icon::Pairing, size, GOOD)
+            .tip(Tip::titled(Some((Icon::Pairing, GOOD)), "Outbred").line("Lineage", "Unrelated parents").line("Personal", "+8% healing"));
+    }
+    true
+}
+
+pub(super) fn epithet_icons(u: &mut Ui, b: &Beaver, size: f32) -> bool {
+    if b.epithets.is_empty() { return false; }
+    let mut eps: Vec<&sim::traits::Epithet> = b.epithets.iter().collect();
+    eps.sort_by(|a, b| b.tier().cmp(&a.tier()).then(a.kind.cmp(&b.kind)));
+    let pip = (size * 0.18).max(2.5);
+    for e in eps {
+        let col = epithet_color(e.tier());
+        u.col(2.0, |x| {
+            x.icon(epithet_icon(e.kind), size, col);
+            x.row(2.0, |p| {
+                for _ in 0..e.tier().clamp(1, 4) {
+                    p.add(VNode::new(Node { width: Val::Px(pip), height: Val::Px(pip), border_radius: BorderRadius::MAX, ..default() })).bg(col);
+                }
+            });
+        }).style(|n| n.align_items = AlignItems::Center).tip(epithet_tip(e));
+    }
+    true
+}
+
 fn traits_section(c: &Ctx, u: &mut Ui, b: &Beaver, in_colony: bool) {
     let s = c.s;
-    u.heading(Icon::Beaver, "Traits & Genetics");
     if in_colony {
         let pid = sim::ponds::pond_of_beaver(s, b.id);
         if pid.dam().is_some() {
@@ -437,48 +547,25 @@ fn traits_section(c: &Ctx, u: &mut Ui, b: &Beaver, in_colony: bool) {
                 r.text(pname, 12.0, INK).action(HudAction::ManagePond(pid)).tip(Tip::name("Open pond"));
                 if is_leader {
                     r.bold("Pond leader", 12.0, ACCENT);
-                } else if b.stage == Stage::Adult {
+                } else {
+                    let adult = b.stage == Stage::Adult;
+                    let tip = if adult { Tip::name("Appoint as pond leader") } else { Tip::name("Appoint as pond leader").line("Adults only", "") };
                     r.spacer();
-                    r.small_button(Some(Icon::Adult), Some("Make leader"), Some(HudAction::Cmd(sim::Command::SetPondLeader { pond: pid, beaver: Some(b.id) })), Tip::name("Appoint as pond leader"), Small::Idle);
+                    r.small_button(Some(Icon::Adult), Some("Make leader"), adult.then_some(HudAction::Cmd(sim::Command::SetPondLeader { pond: pid, beaver: Some(b.id) })), tip, Small::Idle);
                 }
             });
+            u.rule();
         }
     }
-    if b.genetic_traits.is_empty() && !b.outbred {
-        u.text("No genetic traits", 11.0, MUTED);
-    } else {
-        for &t in &b.genetic_traits {
-            let mut tip = Tip::name(t.name()).line("Personal", t.summary());
-            if t.leader_summary() != "None" { tip = tip.line("As pond leader", t.leader_summary()); }
-            u.row(8.0, |r| {
-                r.bold(t.name(), 12.0, INK);
-                r.spacer();
-                r.text(t.summary(), 11.0, MUTED);
-            }).tip(tip);
-        }
-        if b.outbred {
-            u.row(8.0, |r| {
-                r.bold("Outbred", 12.0, GOOD);
-                r.spacer();
-                r.text("+8% healing", 11.0, MUTED);
-            }).tip(Tip::name("Outbred").line("Lineage", "Unrelated parents").line("Personal", "+8% healing"));
-        }
-    }
-    if b.epithets.is_empty() {
-        u.text("No epithets earned yet", 11.0, MUTED);
-    } else {
-        let top_tier = b.epithets.iter().map(|e| e.tier()).max().unwrap_or(0);
-        for e in &b.epithets {
-            let sp = e.spec();
-            let col = if e.tier() >= 4 { ACCENT } else if e.tier() == top_tier { GOOD } else { INK };
-            u.row(8.0, |r| {
-                r.bold(format!("T{}", e.tier()), 11.0, col);
-                r.bold(e.word.clone(), 12.0, col);
-                r.spacer();
-                r.text(sp.summary, 11.0, MUTED);
-            }).tip(Tip::name(format!("{} (Tier {})", e.word, e.tier())).line("Earned by", sp.earned_by).line("Personal", sp.summary).line("As pond leader", sp.leader_summary));
-        }
-    }
+    u.heading(Icon::Pairing, "Genetics");
+    u.node(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(10.0), row_gap: Val::Px(6.0), align_items: AlignItems::Center, ..default() }, |r| {
+        if !genetic_icons(r, b, 20.0) { r.text("—", 12.0, MUTED); }
+    });
+    u.rule();
+    u.heading(Icon::Adult, "Traits");
+    u.node(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(10.0), row_gap: Val::Px(6.0), align_items: AlignItems::Center, ..default() }, |r| {
+        if !epithet_icons(r, b, 20.0) { r.text("—", 12.0, MUTED); }
+    });
 }
 
 pub fn body(c: &Ctx, u: &mut Ui, id: BeaverId) {
@@ -502,13 +589,17 @@ pub fn body(c: &Ctx, u: &mut Ui, id: BeaverId) {
         });
         r.spacer();
         if let Some(bv) = b {
-            if bv.stage == Stage::Adult && bv.mate.is_none() {
-                r.small_button(Some(Icon::MoodGood), Some("Pair"), Some(HudAction::PickPair(Some(id))), Tip::name("Pair with another adult"), Small::Idle);
-            }
-            if bv.stage == Stage::Adult {
-                let armed = c.hud.exile_armed.is_some_and(|(bid, t)| bid == id && c.now - t <= super::REMOVE_ARM_SECS);
-                r.small_button(Some(Icon::Remove), Some(if armed { "Exile?" } else { "Exile" }), Some(HudAction::ExileBeaver(id)), Tip::name(if armed { "Click again to exile from colony" } else { "Exile this beaver from the colony" }), if armed { Small::Armed } else { Small::Danger });
-            }
+            let adult = bv.stage == Stage::Adult;
+            let pair_act = (adult && bv.mate.is_none()).then_some(HudAction::PickPair(Some(id)));
+            let pair_tip = if !adult { Tip::name("Pair").line("Adults only", "") }
+                else if bv.mate.is_some() { Tip::name("Pair").line("Already mated", "") }
+                else { Tip::name("Pair with another adult") };
+            r.small_button(Some(Icon::Pairing), Some("Pair"), pair_act, pair_tip, Small::Idle);
+            let armed = adult && c.hud.exile_armed.is_some_and(|(bid, t)| bid == id && c.now - t <= super::REMOVE_ARM_SECS);
+            let exile_tip = if !adult { Tip::name("Exile").line("Adults only", "") }
+                else if armed { Tip::name("Click again to exile from colony") }
+                else { Tip::name("Exile this beaver from the colony") };
+            r.small_button(Some(Icon::Remove), Some(if armed { "Exile?" } else { "Exile" }), adult.then_some(HudAction::ExileBeaver(id)), exile_tip, if armed { Small::Armed } else { Small::Danger });
             r.small_button(Some(Icon::Focus), Some("Locate"), Some(HudAction::GoTo(NoticeAt::Beaver(id))), Tip::name("Show on the map"), Small::Idle);
         }
     });

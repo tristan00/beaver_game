@@ -38,11 +38,8 @@ fn is_gate_spot(sim: &SimState, s: Spot) -> bool {
     sim.buildings.building(s.building).is_some_and(|b| b.dam.is_some() || b.canal.is_some())
 }
 
-fn gate_at(sim: &SimState, s: Spot) -> Option<(bool, bool)> {
-    let b = sim.buildings.building(s.building)?;
-    let g = b.gates().iter().find(|g| g.cell == s.cell)?;
-    let wanted = b.canal.is_none() || g.pending.is_some();
-    Some((g.built, wanted))
+fn gate_at(sim: &SimState, s: Spot) -> Option<bool> {
+    sim.buildings.building(s.building)?.gates().iter().find(|g| g.cell == s.cell).map(|g| g.built)
 }
 
 fn add(out: &mut Vec<Amount>, good: Good, amount: f32) {
@@ -55,8 +52,8 @@ fn add(out: &mut Vec<Amount>, good: Good, amount: f32) {
 pub fn needs(sim: &SimState, s: Spot) -> Vec<Amount> {
     let mut out = Vec::new();
     if is_gate_spot(sim, s) {
-        if let Some((built, wanted)) = gate_at(sim, s) {
-            if !built && wanted {
+        if let Some(built) = gate_at(sim, s) {
+            if !built {
                 for &(g, a) in &crate::content::content().works.gate {
                     add(&mut out, g, a);
                 }
@@ -75,6 +72,15 @@ pub fn needs(sim: &SimState, s: Spot) -> Vec<Amount> {
         }
     }
     out
+}
+
+pub fn fetch_floor(sim: &SimState, s: Spot) -> f32 {
+    sim.buildings.building(s.building)
+        .filter(|b| !is_gate_spot(sim, s) && b.pos == s.cell && crate::maintenance::needs_mending(sim, b))
+        .map_or(1.0, |b| {
+            let dmg = (1.0 - b.condition).max(1e-3);
+            dmg / (1.0 - b.condition + crate::maintenance::MEND_MARGIN).min(1.0)
+        })
 }
 
 pub fn delivered(sim: &SimState, s: Spot, good: Good) -> f32 {

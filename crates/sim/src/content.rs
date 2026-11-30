@@ -134,7 +134,6 @@ pub struct GoodRow {
     pub land_pace: f32,
     #[serde(default)] pub floats: bool,
     #[serde(default)] pub edible: bool,
-    #[serde(default)] pub carries_species: bool,
     pub icon: String,
     pub colour: [f32; 3],
     pub model: String,
@@ -265,6 +264,7 @@ pub struct Spec {
     #[serde(default)] pub built_as: BuiltAs,
     #[serde(default)] pub home: bool,
     #[serde(default)] pub docks_rafts: bool,
+    #[serde(default)] pub seedbed: bool,
     pub wear: f32,
     pub model: String,
     #[serde(default)] pub footing: Option<String>,
@@ -281,16 +281,14 @@ pub enum BuildCategory {
     Waterworks,
     Colony,
     Stores,
-    Yield,
     Logistics,
 }
 
 impl BuildCategory {
-    pub const ALL: [BuildCategory; 5] = [
+    pub const ALL: [BuildCategory; 4] = [
         BuildCategory::Waterworks,
         BuildCategory::Colony,
         BuildCategory::Stores,
-        BuildCategory::Yield,
         BuildCategory::Logistics,
     ];
     pub fn name(self) -> &'static str {
@@ -298,14 +296,13 @@ impl BuildCategory {
             BuildCategory::Waterworks => "Waterworks",
             BuildCategory::Colony => "Colony",
             BuildCategory::Stores => "Stores",
-            BuildCategory::Yield => "Yield",
             BuildCategory::Logistics => "Logistics",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-pub enum BuiltAs { #[default] Site, Dam, Canal, Basin }
+pub enum BuiltAs { #[default] Site, Dam, Canal, Basin, Field }
 
 impl BuildingKind {
     pub fn spec(self) -> &'static Spec { self.row() }
@@ -314,14 +311,18 @@ impl BuildingKind {
     pub fn dam() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Dam) }
     pub fn canal() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Canal) }
     pub fn basin() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Basin) }
+    pub fn field() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Field) }
     pub fn home() -> BuildingKind { Self::one(|r| r.home) }
+    pub fn seedbed() -> BuildingKind { Self::one(|r| r.seedbed) }
     pub fn is_dam(self) -> bool { self.row().built_as == BuiltAs::Dam }
     pub fn is_canal(self) -> bool { self.row().built_as == BuiltAs::Canal }
     pub fn is_basin(self) -> bool { self.row().built_as == BuiltAs::Basin }
+    pub fn is_field(self) -> bool { self.row().built_as == BuiltAs::Field }
     pub fn is_home(self) -> bool { self.row().home }
     pub fn docks_rafts(self) -> bool { self.row().docks_rafts }
     pub fn seats(self, d: Duty) -> bool { self.row().slots.iter().any(|j| j.duty() == d) }
     pub fn watches(self) -> bool { self.seats(Duty::Watch) }
+    pub fn is_seedbed(self) -> bool { self.row().seedbed }
     pub fn balances(self) -> bool { self.seats(Duty::Haul) }
     pub fn balances_rafts(self) -> bool { self.seats(Duty::Raft) }
     pub fn store_for(g: Good) -> Option<BuildingKind> { Self::all().find(|k| !k.docks_rafts() && k.row().stores.contains(&g)) }
@@ -411,9 +412,9 @@ pub enum Duty {
     Build,
     Haul,
     Raft,
-    Forest,
     Watch,
     Mend,
+    Farm,
 }
 
 #[derive(Debug, Deserialize)]
@@ -475,7 +476,6 @@ struct File {
 pub struct Content {
     pub goods: Vec<GoodRow>,
     pub food: Good,
-    pub seedling: Good,
     pub repair_fallback: Vec<Amount>,
     pub works: Works,
     pub start: Vec<Amount>,
@@ -554,8 +554,8 @@ impl Content {
             check(found.len() == 1, || format!("good: exactly one good must be {what}"))?;
             Ok(Good(found[0] as u16))
         };
-        let (food, seedling) = (one(|g| g.edible, "edible")?, one(|g| g.carries_species, "marked carries_species")?);
-        for w in [BuiltAs::Dam, BuiltAs::Canal, BuiltAs::Basin] {
+        let food = one(|g| g.edible, "edible")?;
+        for w in [BuiltAs::Dam, BuiltAs::Canal, BuiltAs::Basin, BuiltAs::Field] {
             check(c.building.iter().filter(|b| b.built_as == w).count() == 1, || format!("building: exactly one must be built as a {w:?}"))?;
         }
         check(c.building.iter().any(|b| b.home), || "building: some building must be a home".into())?;
@@ -582,7 +582,7 @@ impl Content {
             c.resource[i].alike = tiers.iter().find(|t| t.contains(&me)).and_then(|t| t.first().copied());
             check(c.resource[i].alike.is_some(), || format!("resource {}: not in its group", c.resource[i].key))?;
         }
-        for d in [Duty::Build, Duty::Haul, Duty::Raft, Duty::Forest, Duty::Watch, Duty::Mend] {
+        for d in [Duty::Build, Duty::Haul, Duty::Raft, Duty::Watch, Duty::Mend, Duty::Farm] {
             check(c.job.iter().filter(|j| j.duty == d).count() == 1, || format!("job: exactly one must have duty {d:?}"))?;
         }
         for r in &c.resource {
@@ -616,7 +616,7 @@ impl Content {
             check(tree_flora.contains_key(*m), || format!("flora {m}: missing"))?;
         }
         Ok(Content {
-            goods: c.good, food, seedling, repair_fallback: c.repair_fallback, works: c.works.ok_or("content: buildings: no `works`")?, start: c.start, buildings: c.building, resources: c.resource, roles: c.roles.ok_or("content: resources: no `roles`")?, jobs: c.job, trees: c.tree, plants: c.plant, tree_flora, plant_flora,
+            goods: c.good, food, repair_fallback: c.repair_fallback, works: c.works.ok_or("content: buildings: no `works`")?, start: c.start, buildings: c.building, resources: c.resource, roles: c.roles.ok_or("content: resources: no `roles`")?, jobs: c.job, trees: c.tree, plants: c.plant, tree_flora, plant_flora,
             names: c.names.into_iter().map(|(k, v)| (k, v.into_iter().map(|w| &*Box::leak(w.into_boxed_str())).collect())).collect(),
         })
     }

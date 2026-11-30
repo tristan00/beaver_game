@@ -36,10 +36,10 @@ You are a beaver family that found its spot to start a colony. Water is your saf
 | Order selected beavers (move, cut tree, gather food, work) | `RMB` (`Shift+RMB` queues) |
 | Pan / Rotate / Zoom | `WASD` or Arrows / `Q E` or Middle-drag / Wheel |
 | Place Dam / Canal / Dug pond / Lodge / Stick pile / Food cache | `Z` / `V` / `G` / `X` / `C` / `B` |
-| Place Pebble heap / Seedling bed / Haul mound / Lookout / Raft landing | `N` / `F` / `H` / `O` / `P` |
+| Place Pebble heap / Seedbed / Field / Haul mound / Lookout / Raft landing | `N` / `F` / `T` / `H` / `O` / `P` |
 | Confirm dam or canal line / Step back | `Enter` / `RMB` or `Esc` |
 | Undo unfinished site | `Ctrl+Z` |
-| Lenses (Water, Forest, Height, Deposits, Paths, Rafts) / Peek Water | `F1`–`F6` / Hold `Alt` |
+| Lenses (Water, Ecology, Elevation, Deposits, Paths, Rafts) / Peek Water | `F1`–`F6` / Hold `Alt` |
 | Toggle tree canopies | `F8` |
 | Colony / Ledger / Journal / Next free beaver | `Tab` / `L` / `J` / `I` |
 | Pause / Speed | `Space` / `1` `2` `3` |
@@ -52,16 +52,16 @@ You are a beaver family that found its spot to start a colony. Water is your saf
 
 | Role | Max Slots | Workplace | What They Do |
 | --- | --- | --- | --- |
-| **Builder** | Unlimited | None | Builds structures, dams, canals, gates, and locks wherever work is active. |
+| **Builder** | Unlimited | None | Builds structures, dams, canals, dug ponds, gates, and locks wherever work is active. |
 | **Forager** | Unlimited | None | Gathers land food plants, water plants, and bark from felled trees. |
 | **Feller** | Unlimited | None | Fells trees and gnaws logs and branches into sticks. |
 | **Mud digger** | Unlimited | None | Digs mud from mud banks and river mud deposits (pauses when ground freezes). |
-| **Mender** | Unlimited | None | Repairs worn buildings and dams, clears canal silt, and applies refits, prioritizing critical repairs and nearby work. |
-| **Hauler** | 3 per Haul mound | Haul mound | Moves goods between stores and balances store levels within a pond. |
-| **Rafter** | 2 per Raft landing | Raft landing | Sails rafts to move and balance goods across connected docks and ponds. |
-| **Planter** | 1 per Seedling bed | Seedling bed | Collects wild seedlings in the bed's area (prioritizing tree seedlings), brings them to the bed, and replants them. Planted seedlings are not harvested again. |
+| **Mender** | Unlimited | None | Repairs worn buildings and dams, clears canal and dug pond silt, and applies refits, prioritizing critical repairs and nearby work. |
+| **Hauler** | 1 per Haul mound | Haul mound | Moves goods between stores and balances store levels within a pond. |
+| **Rafter** | 2 per Raft landing | Raft landing | Sails rafts to move and balance goods across connected docks and ponds (pauses when water freezes). |
+| **Planter** | Unlimited | Seedbed | Gathers wild seedlings and plant slips to stock Seedbeds, plants chosen species in Fields, mixes mud into soil, and weeds and tends fields (pauses when ground freezes). |
 | **Sentry** | 1 per Lookout | Lookout | Watches for wolves at extended range and slaps tail to warn nearby beavers. |
-| **Pebbler** | 1 per Pebble heap | Pebble heap | Collects river pebbles for pebble-facing dams and buildings (pauses when ground freezes). |
+| **Pebbler** | 1 per Pebble heap | Pebble heap | Collects river pebbles for pebble-facing dams, dug ponds, and buildings (pauses when ground freezes). |
 
 ---
 
@@ -74,12 +74,13 @@ You are a beaver family that found its spot to start a colony. Water is your saf
 | **Dug pond** | Freeform box | Digging labour | Pebble heap, Raft landing, Canal, 200 beavers | — | Open (Builders) | Excavates a canal-fed pond basin; can be pebble-lined to slow silting. |
 | **Lodge** | 3×3 (water) | 18 Sticks, 8 Mud | None | 1 family (12 beavers) | — | Family home with a 100-cell work & order radius where beavers rest, shelter from bitter weather, and raise kits. |
 | **Stick pile** | 3×3 (water) | 16 Sticks, 5 Mud | Lodge | 300 Sticks, 300 Mud | — | Stores sticks and mud gathered by fellers and mud diggers. |
-| **Food cache** | 3×3 (water) | 14 Sticks, 4 Mud | Lodge | 300 Food | — | Stores food plants and bark for the colony. Spoilage pauses during freezes. |
+| **Food cache** | 3×3 (water) | 14 Sticks, 4 Mud | Lodge | 300 Food | — | Stores food plants and bark for the pond. Spoilage pauses during freezes. |
 | **Pebble heap** | 2×2 (water) | 12 Sticks, 3 Mud | Stick pile | 120 Pebbles | 1 Pebbler | Stores river pebbles and provides a Pebbler seat (bounded by the worker's lodge radius). |
-| **Seedling bed** | 2×2 (water) | 10 Sticks, 2 Mud | Food cache | 80 Seedlings | 1 Planter | Replants trees and food plants within the worker's lodge radius and stores seedlings. |
-| **Haul mound** | 2×2 (water) | 10 Sticks, 3 Mud | Stick pile | — | 3 Haulers | Coordinates haulers to balance stores, fulfill haul orders, and run rafts. |
+| **Seedbed** | 3×3 (water) | 14 Sticks, 6 Mud | Lodge | 60 seed stock | Open (Planters) | Stores gathered seedlings and plant slips, unlocks Planters, and tends planting Fields within a 45-cell radius. |
+| **Field** | Freeform box (4–80 cells) | None | Seedbed | — | Open (Planters) | Designates a plot within Seedbed range to plant, weed, enrich with mud, and tend a chosen tree or food plant species (boosted by moisture or adjacent irrigation), with configurable harvest timing. |
+| **Haul mound** | 2×2 (water) | 10 Sticks, 3 Mud | Stick pile | — | 1 Hauler | Coordinates haulers to balance stores and fulfill fill orders within a pond. |
 | **Lookout** | 2×2 (water) | 12 Sticks, 2 Mud | Lodge | — | 1 Sentry | Watch post where a Sentry spots wolves from far away and warns nearby beavers. |
-| **Raft landing** | 3×3 (water) | 22 Sticks, 6 Mud | Haul mound | 120 each good, 2 Rafts | 2 Rafters | Launches log rafts so Rafters can carry bulk loads across deep connected water and locks. |
+| **Raft landing** | 3×3 (water) | 22 Sticks, 6 Mud | Haul mound | 120 each good, 2 Rafts | 2 Rafters | Launches log rafts so Rafters can carry bulk loads and balance goods across deep connected water and locks. |
 
 ### Waterworks Upgrades
 
@@ -96,10 +97,10 @@ Yields below are multipliers applied to base mature yield (`3.6` logs, `4.8` bra
 
 | Tree | Type | Growth Speed | Logs / Branches / Bark | Fell Work | Flood Tolerance |
 | --- | --- | --- | --- | --- | --- |
-| **Aspen** | Deciduous | 0.80× | 1.00× / 1.00× / 2.00× | 0.80× | Up to 0.15 m |
-| **Willow** | Deciduous | 0.80× | 0.35× / 1.50× / 1.75× | 0.50× | Wet-tolerant (up to 0.60 m) |
+| **Aspen** | Deciduous | 1.00× | 1.00× / 1.00× / 2.00× | 0.80× | Up to 0.15 m |
+| **Willow** | Deciduous | 1.00× | 0.35× / 1.50× / 1.75× | 0.50× | Wet-tolerant (up to 0.60 m) |
 | **Birch** | Deciduous | 0.53× | 0.90× / 1.00× / 0.75× | 0.90× | Up to 0.20 m |
-| **Alder** | Deciduous | 2.00× | 0.80× / 1.00× / 0.50× | 0.80× | Wet-tolerant (up to 0.50 m) |
+| **Alder** | Deciduous | 1.30× | 0.80× / 1.00× / 0.50× | 0.80× | Wet-tolerant (up to 0.50 m) |
 | **Pine** | Evergreen | 0.40× | 1.35× / 0.75× / 0.00× | 1.20× | Up to 0.10 m |
 | **Maple** | Deciduous | 0.20× | 1.20× / 1.00× / 1.00× | 1.30× | Up to 0.15 m |
 | **Spruce** | Evergreen | 0.27× | 1.40× / 0.75× / 0.00× | 1.20× | Up to 0.15 m |
@@ -113,11 +114,13 @@ Yields below are multipliers applied to base mature yield (`3.6` logs, `4.8` bra
 
 | Plant | Max Food | Regrow / Day | Winter Keep | Habitat |
 | --- | --- | --- | --- | --- |
-| **Sedge** | 6 | 0.40 | 15% | Shore (0.00–0.15 m) |
+| **Sedge** | 6 | 0.40 | 25% | Shore (0.00–0.15 m) |
 | **Reed canary grass** | 5 | 0.55 | 5% | Meadow (0.00–0.10 m) |
 | **Meadowsweet** | 6 | 0.35 | 5% | Meadow (0.00–0.05 m) |
 | **Joe-Pye weed** | 6 | 0.35 | 5% | Meadow (0.00–0.05 m) |
 | **Wild raspberry** | 8 | 0.25 | 35% | Upland (dry land) |
+| **Water horsetail** | 4 | 0.45 | 25% | Shore (0.00–0.30 m) |
+| **Cattail** | 10 | 0.45 | 45% | Shore (0.00–0.50 m) |
 
 ### Water Plants
 
@@ -125,12 +128,10 @@ Water plants grow in ponds and slow shallows, and become inaccessible when water
 
 | Plant | Water Depth | Max Food | Regrow / Day | Winter Keep |
 | --- | --- | --- | --- | --- |
-| **Water horsetail** | 0.00 – 0.30 m | 4 | 0.45 | 10% |
-| **Cattail** | 0.00 – 0.50 m | 10 | 0.45 | 50% |
 | **Arrowhead** | 0.05 – 0.50 m | 9 | 0.40 | 40% |
-| **Yellow pond lily** | 0.40 – 2.50 m | 16 | 0.60 | 55% |
-| **White water lily** | 0.30 – 2.00 m | 14 | 0.55 | 45% |
-| **Pondweed** | 0.30 – 2.20 m | 9 | 0.90 | 15% |
+| **Yellow pond lily** | 0.25 – 2.50 m | 16 | 0.60 | 55% |
+| **White water lily** | 0.20 – 2.00 m | 14 | 0.55 | 45% |
+| **Pondweed** | 0.20 – 2.20 m | 9 | 0.90 | 15% |
 
 ---
 
@@ -142,4 +143,4 @@ Water plants grow in ponds and slow shallows, and become inaccessible when water
 | **Rabbit** | Wildlife | 36 | Food plants, seedlings, ground food piles | Grazes near the valley edges, bolts from both beavers and wolves, and is hunted by wolves. |
 | **Deer** | Wildlife | 15 | Food plants, seedlings | Grazes across the valley; unafraid of beavers, flees wolves, and is hunted by wolves. |
 | **Bird** | Wildlife | 10 | Food plants, ground food piles | Roams and pecks at plants and dropped food; flies away from beavers and wolves. |
-| **Wolf** | Predator | 3 | Beavers on land, rabbits, deer | Hunts on land and never enters water. Beavers spotted far from water are at risk; Sentries at Lookouts spot wolves early and warn nearby beavers. |
+| **Wolf** | Predator | 3 | Beavers on land, rabbits, deer | Hunts on land and shallows (up to 0.15 m) and never enters deep water. Beavers spotted far from deep water are at risk; Sentries at Lookouts spot wolves early and warn nearby beavers. |

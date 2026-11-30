@@ -12,6 +12,7 @@ import bevy_render::color_operations::{linear_to_srgb, srgb_to_linear};
 struct PlumShadow {
     plum: vec4<f32>,
     edge: vec4<f32>,
+    env: vec4<f32>,
 }
 @group(3) @binding(100) var<uniform> plum_shadow: PlumShadow;
 
@@ -105,24 +106,40 @@ fn pebbles(p: vec2<f32>) -> vec3<f32> {
     return vec3(sqrt(d1), sqrt(d2) - sqrt(d1), id);
 }
 
-fn river_surface(base: vec3<f32>, p: vec2<f32>, normal_y: f32, uv0: vec2<f32>, uv1: vec2<f32>) -> vec3<f32> {
+fn river_surface(base: vec3<f32>, p: vec2<f32>, world_y: f32, normal_y: f32, uv0: vec2<f32>, uv1: vec2<f32>) -> vec3<f32> {
     let pix = length(fwidth(p));
-    let bed = uv0.x;
-    let shore = uv0.y;
-    let wet = uv1.x;
-    let depth = uv1.y;
-    if bed + shore + wet <= 0.002 {
-        return base;
-    }
-    let fine_fade = 1.0 - smoothstep(0.05, 0.25, pix);
+    let fine_fade = 1.0 - smoothstep(0.05, 0.30, pix);
+    let mid_fade = 1.0 - smoothstep(0.18, 0.85, pix);
     let rot = mat2x2<f32>(0.8, -0.6, 0.6, 0.8);
     let pr = rot * p;
     let n1 = gnoise(pr * 0.85);
     let n2 = gnoise(p * 2.1 + vec2(4.1, 7.3));
     let n3 = gnoise(pr * 5.5 + vec2(11.2, 3.7));
-    let warp = (n1 - 0.5) * 0.34 + (n2 - 0.5) * 0.14;
-
+    let winter = plum_shadow.env.x;
     let rock = smoothstep(0.78, 0.52, normal_y);
+
+    var land = base;
+    let macro_n = gnoise(p * 0.14 + vec2(3.1, 8.7)) - 0.5;
+    let grass_grain = (n2 - 0.5) * 0.11 * mid_fade + (n3 - 0.5) * 0.09 * fine_fade + macro_n * 0.09;
+    let snow_spark = (n3 - 0.5) * 0.07 * fine_fade * winter;
+    let meadow = (1.0 - rock) * (1.0 - winter);
+    land *= 1.0 + grass_grain * (1.0 - rock * 0.5) + snow_spark;
+    land += vec3(macro_n * 0.028, macro_n * 0.018, -macro_n * 0.016) * meadow;
+    if rock > 0.01 {
+        let strata = gnoise(vec2((p.x + p.y) * 0.35, world_y * 2.4)) * 0.6 + n3 * 0.4;
+        let cleft = smoothstep(0.28, 0.68, strata);
+        land *= mix(1.0, 0.78 + 0.34 * cleft, rock * mid_fade);
+    }
+
+    let bed = uv0.x;
+    let shore = uv0.y;
+    let wet = uv1.x;
+    let depth = uv1.y;
+    if bed + shore + wet <= 0.002 {
+        return land;
+    }
+    let warp = (n1 - 0.5) * 0.38 + (n2 - 0.5) * 0.16;
+
     let pw = p + vec2(n1 - 0.5, n2 - 0.5) * 0.22;
     let cob = pebbles(pw * 2.5);
     let cob_small = pebbles(pw * 4.8 + vec2(5.7, 2.1));
@@ -131,16 +148,20 @@ fn river_surface(base: vec3<f32>, p: vec2<f32>, normal_y: f32, uv0: vec2<f32>, u
     let pebble_h = max(stone_mask, small_mask * 0.65) * fine_fade;
     let pebble_id = mix(cob.z, cob_small.z, step(stone_mask, small_mask * 0.65));
 
-    let shore_k = smoothstep(0.22, 0.52, shore + warp * 0.9) * (1.0 - rock * 0.85);
+    let shore_k = smoothstep(0.18, 0.60, shore + warp * 0.95) * (1.0 - rock * 0.85);
     let wet_rim = smoothstep(0.18, 0.62, wet + warp * 0.45);
-    let bed_k = smoothstep(0.42, 0.70, bed + warp * 0.65) * (1.0 - rock * 0.75);
+    let bed_k = smoothstep(0.40, 0.72, bed + warp * 0.65) * (1.0 - rock * 0.75);
 
     let sand_col = mix(vec3(0.61, 0.52, 0.39), vec3(0.76, 0.68, 0.54), n1 * 0.6 + n2 * 0.4);
     let shore_peb = mix(vec3(0.62, 0.56, 0.48), vec3(0.76, 0.70, 0.60), pebble_id);
     var shore_srgb = mix(sand_col, shore_peb, pebble_h * 0.36);
     shore_srgb *= 0.94 + 0.12 * n3 * fine_fade;
     let wet_bank_srgb = mix(vec3(0.41, 0.33, 0.24), vec3(0.53, 0.44, 0.33), n2 * 0.6 + pebble_id * 0.4);
-    shore_srgb = mix(shore_srgb, wet_bank_srgb, wet_rim * 0.68);
+    shore_srgb = mix(shore_srgb, wet_bank_srgb, wet_rim * 0.62);
+
+    let frost_bank = mix(vec3(0.74, 0.80, 0.85), vec3(0.86, 0.90, 0.94), n1 * 0.65 + n3 * 0.35 * fine_fade);
+    let snow_shore = winter * (1.0 - smoothstep(0.02, 0.22, depth)) * (0.78 + 0.20 * n1);
+    shore_srgb = mix(shore_srgb, frost_bank, clamp(snow_shore, 0.0, 0.94));
 
     let wet_grout = mix(vec3(0.24, 0.21, 0.16), vec3(0.34, 0.29, 0.23), n2);
     let wet_stone = mix(vec3(0.39, 0.35, 0.29), vec3(0.58, 0.52, 0.43), pebble_id);
@@ -149,14 +170,16 @@ fn river_surface(base: vec3<f32>, p: vec2<f32>, normal_y: f32, uv0: vec2<f32>, u
 
     let dry_grout = mix(vec3(0.62, 0.53, 0.41), vec3(0.75, 0.67, 0.53), n1);
     let dry_stone = mix(vec3(0.70, 0.64, 0.55), vec3(0.84, 0.78, 0.68), pebble_id);
-    let dry_bed = mix(dry_grout, dry_stone, 0.3 + 0.5 * pebble_h);
+    var dry_bed = mix(dry_grout, dry_stone, 0.3 + 0.5 * pebble_h);
+    dry_bed = mix(dry_bed, frost_bank, winter * 0.82);
 
     let bed_wet_k = smoothstep(0.10, 0.45, wet + depth * 0.8);
-    let bed_srgb = mix(dry_bed, wet_bed, bed_wet_k) * (0.93 + 0.14 * n3 * fine_fade);
+    var bed_srgb = mix(dry_bed, wet_bed, bed_wet_k) * (0.93 + 0.14 * n3 * fine_fade);
+    bed_srgb = mix(bed_srgb, frost_bank, winter * (1.0 - smoothstep(0.01, 0.14, depth)) * 0.85);
 
-    var c = mix(base, srgb_to_linear(shore_srgb), shore_k * 0.92);
+    var c = mix(land, srgb_to_linear(shore_srgb), shore_k * 0.90);
     c = mix(c, srgb_to_linear(bed_srgb), bed_k);
-    c = mix(c, c * 0.72, rock * wet_rim * 0.85);
+    c = mix(c, c * 0.75, rock * wet_rim * (1.0 - winter * 0.6) * 0.85);
     return c;
 }
 
@@ -173,7 +196,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         uv1 = in.uv_b;
     }
     pbr_input.material.base_color = vec4(
-        river_surface(pbr_input.material.base_color.rgb, in.world_position.xz, in.world_normal.y, uv0, uv1),
+        river_surface(pbr_input.material.base_color.rgb, in.world_position.xz, in.world_position.y, in.world_normal.y, uv0, uv1),
         pbr_input.material.base_color.a
     );
 
@@ -188,7 +211,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     flat.specular_occlusion = 1.0;
     let relief = raw.rgb / max(apply_pbr_lighting(flat).rgb * pbr_input.material.base_color.rgb, vec3(1e-4));
     let lit = vec4(pbr_input.material.base_color.rgb * mix(vec3(1.0), relief, plum_shadow.edge.w), raw.a);
-    let shade = srgb_to_linear(mix(linear_to_srgb(clamp(lit.rgb, vec3(0.0), vec3(1.0))), plum_shadow.plum.rgb, plum_shadow.plum.a));
+    let cool = mix(vec3(0.55, 0.57, 0.73), vec3(0.65, 0.72, 0.86), plum_shadow.env.x);
+    let shade = lit.rgb * mix(vec3(1.0), cool, 0.90 * (1.0 - 0.35 * plum_shadow.env.y));
 
     var out: FragmentOutput;
     let shown = undo_display_transform(mix(shade, lit.rgb, vis));

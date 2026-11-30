@@ -272,14 +272,16 @@ impl Colony {
         buildings: &mut Buildings,
         depth: &Grid<f32>,
         piles: &mut crate::piles::Piles,
+        ponds: &crate::ponds::Ponds,
         slot_jobs: &HashMap<BeaverId, (Job, bool)>,
     ) -> Result<(), ColonyError> {
         if !dt_days.is_finite() || dt_days < 0.0 { return Err(ColonyError::InvalidDt(dt_days)); }
         let mut left = dt_days;
-        while left > 0.0 { let dt = left.min(SUBSTEP_DAYS); self.tick(dt, land, buildings, depth, piles, slot_jobs); left -= dt; }
+        while left > 0.0 { let dt = left.min(SUBSTEP_DAYS); self.tick(dt, land, buildings, depth, piles, ponds, slot_jobs); left -= dt; }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tick(
         &mut self,
         dt: f32,
@@ -287,6 +289,7 @@ impl Colony {
         buildings: &mut Buildings,
         depth: &Grid<f32>,
         piles: &mut crate::piles::Piles,
+        ponds: &crate::ponds::Ponds,
         slot_jobs: &HashMap<BeaverId, (Job, bool)>,
     ) {
         self.time_days += dt as f64;
@@ -309,12 +312,12 @@ impl Colony {
             }
         }
         self.teach_young(dt);
-        self.update_needs(dt, cold, buildings, depth, piles);
+        self.update_needs(dt, cold, buildings, depth, piles, ponds);
         self.age_and_stage(dt);
         self.remove_dead(dt, buildings.stores.amount(Good::food()));
         self.pair_and_disperse(&buildings.buildings);
         self.leave_home(&buildings.buildings);
-        self.births(dt, buildings, depth);
+        self.births(dt, buildings, depth, ponds);
         self.depart_unhappy(buildings.stores.amount(Good::food()));
         let live: HashSet<FamilyId> = self.beavers.iter().map(|b| b.family).collect();
         self.families.retain(|f| live.contains(&f.id));
@@ -361,9 +364,21 @@ impl Colony {
         })
     }
 
-    fn update_needs(&mut self, dt: f32, cold: f32, buildings: &mut Buildings, depth: &Grid<f32>, piles: &mut crate::piles::Piles) {
+    fn update_needs(&mut self, dt: f32, cold: f32, buildings: &mut Buildings, depth: &Grid<f32>, piles: &mut crate::piles::Piles, ponds: &crate::ponds::Ponds) {
         let occ = self.lodge_occupancy();
         let (blds, stores) = (&buildings.buildings, &mut buildings.stores);
+        let food = Good::food();
+        let mut food_stores: BTreeMap<crate::ponds::PondId, Vec<BuildingId>> = BTreeMap::new();
+        if stores.stock_of(crate::agents::SUPPLIES, food) > 0.0 {
+            food_stores.entry(ponds.building_pond_of(crate::agents::SUPPLIES)).or_default().push(crate::agents::SUPPLIES);
+        }
+        for docks in [false, true] {
+            for b in blds {
+                if b.is_complete() && b.kind.docks_rafts() == docks && crate::agents::accepts(b.kind, food) && stores.stock_of(b.id, food) > 0.0 {
+                    food_stores.entry(ponds.building_pond_of(b.id)).or_default().push(b.id);
+                }
+            }
+        }
         for b in &mut self.beavers {
             let (ins, sleep) = (insulation(blds, depth, b), lodge_insulation(blds, depth, b).max(OPEN_REST));
             let worked = if b.current_job.is_some() { WORK_FRACTION } else { IDLE_FRACTION };
@@ -373,15 +388,20 @@ impl Colony {
                 let w = b.stage.food_weight();
                 let need = (1.0 - b.needs.food) * w;
                 let use_kind = Use::eaten_by(b.stage);
-                let from_store = need.min(stores.amount(Good::food()));
-                if from_store > 0.0 {
-                    stores.withdraw_for(Good::food(), from_store, use_kind).expect("limited to stock");
+                let pid = ponds.beaver_pond_of(b.id);
+                let mut from_store = 0.0;
+                if let Some(owners) = food_stores.get(&pid) {
+                    for &owner in owners {
+                        let want = need - from_store;
+                        if want <= 1e-4 { break; }
+                        from_store += stores.withdraw_from_for(owner, pid, food, want, use_kind);
+                    }
                 }
                 let mut from_pile = 0.0;
                 if need - from_store > 1e-4 {
-                    let (booked, unbooked) = piles.take_good(Good::food(), need - from_store);
-                    if unbooked > 0.0 { stores.book_delivery(Good::food(), unbooked, Some(Producer::Other), use_kind); }
-                    if booked > 0.0 { stores.book_used(Good::food(), booked, use_kind); }
+                    let (booked, unbooked) = piles.take_good_where(food, need - from_store, |c| ponds.cell_pond(c) == pid);
+                    if unbooked > 0.0 { stores.book_delivery(pid, food, unbooked, Some(Producer::Other), use_kind); }
+                    if booked > 0.0 { stores.book_used(pid, food, booked, use_kind); }
                     from_pile = booked + unbooked;
                 }
                 b.needs.food = (b.needs.food + (from_store + from_pile) / w).min(1.0);
@@ -404,8 +424,12 @@ impl Colony {
             b.low_mood_days = if b.mood < LOW_MOOD_BELOW { b.low_mood_days + dt } else { 0.0 };
         }
         if !self.sky.at(self.time_days).ground_frozen() {
-            let spoiled = (stores.amount(Good::food()) * FOOD_SPOILAGE * dt).min(stores.amount(Good::food()));
-            stores.withdraw_for(Good::food(), spoiled, Use::Spoiled).expect("limited to stock");
+            for (owner, amt) in stores.inventory.owners_of(food) {
+                let spoiled = (amt * FOOD_SPOILAGE * dt).min(amt);
+                if spoiled > 0.0 {
+                    stores.withdraw_from_for(owner, ponds.building_pond_of(owner), food, spoiled, Use::Spoiled);
+                }
+            }
         }
     }
 
@@ -495,14 +519,29 @@ impl Colony {
         self.beavers.iter().map(|b| HUNGER_PER_DAY * crate::growth::hunger_x(b) * b.stage.food_weight()).sum()
     }
 
-    fn can_breed(&self, m: &Beaver, buildings: &Buildings, depth: &Grid<f32>) -> Option<Result<(), &'static str>> {
+    pub fn daily_food_need_pond(&self, ponds: &crate::ponds::Ponds, pond: crate::ponds::PondId) -> f32 {
+        self.beavers.iter()
+            .filter(|b| ponds.beaver_pond_of(b.id) == pond)
+            .map(|b| HUNGER_PER_DAY * crate::growth::hunger_x(b) * b.stage.food_weight())
+            .sum()
+    }
+
+    fn pond_stored_food(buildings: &Buildings, ponds: &crate::ponds::Ponds, pond: crate::ponds::PondId) -> f32 {
+        buildings.stores.inventory.owners_of(Good::food()).into_iter()
+            .filter(|&(owner, _)| ponds.building_pond_of(owner) == pond)
+            .map(|(_, amt)| amt)
+            .sum()
+    }
+
+    fn can_breed(&self, m: &Beaver, buildings: &Buildings, depth: &Grid<f32>, ponds: &crate::ponds::Ponds) -> Option<Result<(), &'static str>> {
         if m.sex != Sex::Female || m.stage != Stage::Adult || m.age_years() >= MAX_BIRTH_AGE_YEARS || m.pregnancy.is_some() { return None; }
         let birth_year = ((self.time_days + GESTATION_DAYS) / DAYS_PER_YEAR).floor() as i64;
         let lodge = m.lodge.and_then(|id| buildings.building(id)).filter(|l| l.is_home_ready());
         let mate = m.mate.and_then(|id| self.beaver(id)).filter(|f| f.family == m.family && f.lodge == m.lodge && f.stage == Stage::Adult);
         let room = LODGE_CAPACITY.saturating_sub(self.beavers.iter().filter(|b| b.lodge == m.lodge).count());
-        let daily_food = self.daily_food_need() + HUNGER_PER_DAY * MIN_LITTER as f32 * KIT_FOOD_WEIGHT;
-        let food = buildings.stores.amount(Good::food());
+        let pid = ponds.beaver_pond_of(m.id);
+        let daily_food = self.daily_food_need_pond(ponds, pid) + HUNGER_PER_DAY * MIN_LITTER as f32 * KIT_FOOD_WEIGHT;
+        let food = Self::pond_stored_food(buildings, ponds, pid);
         Some(if m.last_birth_year == birth_year { Err("Had a litter this year") }
             else if m.health < BREED_MIN_HEALTH { Err("Too weak") }
             else if m.needs.food < BREED_MIN_FOOD { Err("Hungry") }
@@ -510,18 +549,18 @@ impl Colony {
             else if lodge.is_some_and(|l| l.home_condition(depth) < BREED_MIN_HOME_CONDITION) { Err("Lodge needs repair") }
             else if mate.is_none() { Err("No mate at home") }
             else if room < MIN_LITTER as usize { Err("Lodge full") }
-            else if food < daily_food * BIRTH_MIN_FOOD_DAYS { Err("Food caches too low") }
+            else if food < daily_food * BIRTH_MIN_FOOD_DAYS { Err("Pond food caches too low") }
             else { Ok(()) })
     }
 
-    pub fn conception(&self, id: BeaverId, buildings: &Buildings, depth: &Grid<f32>) -> Option<Result<f32, &'static str>> {
+    pub fn conception(&self, id: BeaverId, buildings: &Buildings, depth: &Grid<f32>, ponds: &crate::ponds::Ponds) -> Option<Result<f32, &'static str>> {
         let b = self.beaver(id)?;
-        let ready = self.can_breed(b, buildings, depth)?;
+        let ready = self.can_breed(b, buildings, depth, ponds)?;
         let crowd = (1.0 - crate::ponds::CROWD_BIRTH_PENALTY * b.pond_crowd.min(1.0)).max(0.2);
         Some(ready.and_then(|()| if (MATING_FROM_DAY..MATING_TO_DAY).contains(&day_of_year(self.time_days)) { Ok(CONCEPTION_CHANCE_PER_DAY * crowd) } else { Err("Out of season") }))
     }
 
-    fn births(&mut self, dt: f32, buildings: &Buildings, depth: &Grid<f32>) {
+    fn births(&mut self, dt: f32, buildings: &Buildings, depth: &Grid<f32>, ponds: &crate::ponds::Ponds) {
         let due: Vec<_> = self.beavers.iter().filter_map(|m| m.pregnancy.as_ref().filter(|p| self.time_days >= p.due_day).map(|p| (m.id, m.family, m.lodge, m.pos, p.father, p.litter))).collect();
         for (mid, fam, lodge, pos, father, litter) in due {
             let mother = self.beavers.iter_mut().find(|b| b.id == mid).unwrap();
@@ -535,13 +574,13 @@ impl Colony {
         }
         self.stats.peak_population = self.stats.peak_population.max(self.beavers.len());
         if !(MATING_FROM_DAY..MATING_TO_DAY).contains(&day_of_year(self.time_days)) { return; }
-        let cands: Vec<_> = self.beavers.iter().filter(|m| self.can_breed(m, buildings, depth) == Some(Ok(()))).map(|m| (m.id, m.mate.unwrap(), m.lodge, m.pond_crowd)).collect();
-        let food = buildings.stores.amount(Good::food());
+        let cands: Vec<_> = self.beavers.iter().filter(|m| self.can_breed(m, buildings, depth, ponds) == Some(Ok(()))).map(|m| (m.id, m.mate.unwrap(), m.lodge, m.pond_crowd)).collect();
         for (id, father, home, pond_crowd) in cands {
             let room = LODGE_CAPACITY.saturating_sub(self.beavers.iter().filter(|b| b.lodge == home).count());
             let crowd = (1.0 - crate::ponds::CROWD_BIRTH_PENALTY * pond_crowd.min(1.0)).max(0.2);
             if !self.chance(CONCEPTION_CHANCE_PER_DAY * crowd * dt) { continue; }
             let litter = (MIN_LITTER + self.range(LITTER_SPREAD)).min(room as u32);
+            let food = Self::pond_stored_food(buildings, ponds, ponds.beaver_pond_of(id));
             crate::trace::event(format!("CONCEIVED day={:.4} mother={} father={father:?} litter={litter} due_day={:.2} lodge_room={room} food={food:.1}", self.time_days, id.0, self.time_days + GESTATION_DAYS));
             self.beavers.iter_mut().find(|b| b.id == id).unwrap().pregnancy = Some(Pregnancy { father, conceived_day: self.time_days, due_day: self.time_days + GESTATION_DAYS, litter });
         }
@@ -679,6 +718,10 @@ impl Colony {
         a != b && ba.stage == Stage::Adult && bb.stage == Stage::Adult
             && ba.mate.is_none() && bb.mate.is_none() && ba.sex != bb.sex
             && !self.close_kin(a, b)
+    }
+
+    pub fn is_outbred(&self, a: BeaverId, b: BeaverId) -> bool {
+        self.unrelated(Some(a), Some(b))
     }
 
     fn unrelated(&self, a: Option<BeaverId>, b: Option<BeaverId>) -> bool {

@@ -146,7 +146,7 @@ fn toggle(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>, time: Res<Tim
     badge(&mut commands, &mut rec, crate::hud::BAD, now);
 }
 
-fn capture(mut commands: Commands, time: Res<Time<Real>>, mut rec: ResMut<Recorder>) {
+fn capture(mut commands: Commands, time: Res<Time<Real>>, mut rec: ResMut<Recorder>, in_flight: Query<(), With<Screenshot>>) {
     let now = time.elapsed_secs();
     if rec.badge.is_some_and(|(_, until)| now >= until) {
         let (e, _) = rec.badge.take().unwrap();
@@ -158,6 +158,10 @@ fn capture(mut commands: Commands, time: Res<Time<Real>>, mut rec: ResMut<Record
     }
     let step = 1.0 / FPS as f32;
     live.next = if now - live.next > step { now + step } else { live.next + step };
+    if in_flight.iter().count() >= 2 {
+        live.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let at = f64::from(now - live.started);
     let (tx, dropped) = (live.tx.clone(), live.dropped.clone());
     commands.spawn(Screenshot::primary_window()).observe(move |shot: On<ScreenshotCaptured>| {

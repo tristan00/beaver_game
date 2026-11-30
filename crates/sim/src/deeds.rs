@@ -4,7 +4,6 @@ use crate::buildings::{BuildingId, BuildingKind, Good, PerId};
 use crate::colony::{Beaver, BeaverId, Event, Job, Sex, Stage};
 use crate::content::Duty;
 use crate::plants::Plant;
-use crate::resources::ResourceId;
 use crate::traits::{Epithet, EpithetKind};
 use crate::trees::Tree;
 use crate::SimState;
@@ -41,9 +40,6 @@ pub struct Record {
     pub gates: u32,
     pub mended: f32,
     pub leaks: u32,
-    pub planted: u32,
-    pub grown: u32,
-    pub seedlings: u32,
     pub wolves: u32,
     pub warned: u32,
     #[serde(default)]
@@ -128,9 +124,9 @@ fn tier1_candidates(b: &Beaver) -> Vec<(f32, EpithetKind, Vec<String>)> {
             Duty::Build => EpithetKind::Quickpaw,
             Duty::Haul => EpithetKind::Surefoot,
             Duty::Raft => EpithetKind::Poler,
-            Duty::Forest => EpithetKind::Sproutkeeper,
             Duty::Mend => EpithetKind::Patchpaw,
             Duty::Watch => EpithetKind::Watchful,
+            Duty::Farm => EpithetKind::Swiftgrazer,
             Duty::Gather => match j.key() {
                 "Feller" => EpithetKind::Sharpchip,
                 "Forager" => EpithetKind::Swiftgrazer,
@@ -162,9 +158,9 @@ fn tier2_candidates(b: &Beaver, r: &Record) -> Vec<(f32, EpithetKind, Vec<String
             Duty::Build => if r.dam_labour() * 2.0 > r.labour() { EpithetKind::Damwright } else { EpithetKind::Lodgebuilder },
             Duty::Haul => EpithetKind::Packhorse,
             Duty::Raft => EpithetKind::RafterMaster,
-            Duty::Forest => EpithetKind::GreenThumb,
             Duty::Mend => EpithetKind::MasterMender,
             Duty::Watch => EpithetKind::Warden,
+            Duty::Farm => EpithetKind::Foragewise,
             Duty::Gather => match j.key() {
                 "Feller" => EpithetKind::Timberjack,
                 "Forager" => if r.water_food() * 2.0 > r.gathered[Good::food()] { EpithetKind::Deepdiver } else { EpithetKind::Foragewise },
@@ -207,7 +203,6 @@ fn tier3_candidates(sim: &SimState, b: &Beaver, r: &Record) -> Vec<(f32, Epithet
         add(*n as f32, SPECIES_FELLED_MARK, EpithetKind::Forestbane, vec![format!("the {}bane", t.name()), format!("the {}gnawer", t.name())]);
     }
     add(r.great_trees as f32, GREAT_TREES_MARK, EpithetKind::Forestbane, pool_words("deed/great_trees"));
-    add(r.grown as f32, GROWN_MARK, EpithetKind::Forestmaker, pool_words("deed/grown"));
     add(r.winter_food, WINTER_FOOD_MARK, EpithetKind::Winterkeeper, pool_words("deed/winter_food"));
     add(r.water_food(), WATER_FOOD_MARK, EpithetKind::Provider, pool_words("deed/water_food"));
     if let Some((p, f)) = r.harvested.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
@@ -238,9 +233,6 @@ fn tier4_candidates(sim: &SimState, b: &Beaver, r: &Record) -> Vec<(f32, Epithet
     if r.canal_cells + r.basin_cells >= 240 && r.dam_loads >= 600 {
         add((r.canal_cells + r.basin_cells) as f32 / 240.0, EpithetKind::ValleyShaper, "legend/valley_shaper");
     }
-    if r.grown >= 40 && r.planted >= 80 {
-        add(r.grown as f32 / 40.0, EpithetKind::LivingForest, "legend/living_forest");
-    }
     if r.winter_food >= 600.0 && r.mended >= 80.0 {
         add(r.winter_food / 600.0, EpithetKind::Wintershield, "legend/wintershield");
     }
@@ -269,7 +261,6 @@ pub struct Deeds {
     crew: BTreeMap<BuildingId, BTreeSet<BeaverId>>,
     pub dam_loads: BTreeMap<BuildingId, u32>,
     spotted: BTreeSet<(BeaverId, u32)>,
-    grown: BTreeSet<ResourceId>,
     season: i64,
 }
 
@@ -359,15 +350,6 @@ fn close_day(sim: &mut SimState) {
                 *sim.deeds.of(id).built.entry(kind).or_default() += 1;
             }
         }
-    }
-    let grown: Vec<(ResourceId, BeaverId)> = sim.forestry.planted.iter()
-        .filter(|(tree, _)| !sim.deeds.grown.contains(tree))
-        .filter(|(tree, _)| sim.resources.get(**tree).is_some_and(|r| r.kind.is_tree() && r.age_days >= crate::forestry::MATURE_AGE))
-        .map(|(tree, (who, _, _))| (*tree, *who))
-        .collect();
-    for (tree, who) in grown {
-        sim.deeds.grown.insert(tree);
-        sim.deeds.of(who).grown += 1;
     }
 }
 

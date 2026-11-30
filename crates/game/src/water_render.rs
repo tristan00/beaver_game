@@ -62,16 +62,16 @@ struct WaterChunks {
     material: Handle<WaterMaterial>,
 }
 
-fn style_for(p: &Palette, flow_t: f32) -> WaterStyle {
-    let lin = |c: [f32; 3]| {
+fn style_for(p: &Palette, flow_t: f32, overcast: f32) -> WaterStyle {
+    let lin = |c: [f32; 3], w: f32| {
         let l = crate::palette::display_linear(c);
-        Vec4::new(l[0], l[1], l[2], 1.0)
+        Vec4::new(l[0], l[1], l[2], w)
     };
     WaterStyle {
-        shallow: lin(crate::palette::mix(SURFACE_SHALLOW, crate::palette::WATER_SHALLOW, 0.15)),
-        deep: lin(crate::palette::mix(SURFACE_DEEP, crate::palette::WATER_DEEP, 0.15)),
-        foam: lin(crate::palette::FOAM),
-        ice: lin(p.ice),
+        shallow: lin(crate::palette::mix(SURFACE_SHALLOW, crate::palette::WATER_SHALLOW, 0.15), overcast),
+        deep: lin(crate::palette::mix(SURFACE_DEEP, crate::palette::WATER_DEEP, 0.15), 1.0),
+        foam: lin(crate::palette::FOAM, p.winter),
+        ice: lin(p.ice, 1.0),
         look: Vec4::new(WATER_DEEP_M, WATER_FILM_ALPHA, WATER_DEEP_ALPHA, flow_t),
     }
 }
@@ -101,7 +101,7 @@ pub fn water_sheet(corners: [Vec3; 4], depth: f32, ice: f32) -> Mesh {
 fn setup_water(mut commands: Commands, sim: Res<Sim>, season: Res<Season>, mut water: ResMut<WaterChunks>, mut materials: ResMut<Assets<WaterMaterial>>) {
     water.material = materials.add(WaterMaterial {
         base: StandardMaterial { base_color: Color::WHITE, alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.3, reflectance: 0.06, cull_mode: None, ..default() },
-        extension: style_for(&Palette::at(season.phase), 0.0),
+        extension: style_for(&Palette::at(season.phase), 0.0, 0.0),
     });
     commands.insert_resource(SharedWater(water.material.clone()));
     let (cols, rows) = chunk_dims(&sim.0);
@@ -109,6 +109,7 @@ fn setup_water(mut commands: Commands, sim: Res<Sim>, season: Res<Season>, mut w
 }
 
 fn update_water_style(
+    sim: Res<Sim>,
     time: Res<Time>,
     clock: Option<Res<crate::sim_driver::SimClock>>,
     season: Res<Season>,
@@ -121,19 +122,25 @@ fn update_water_style(
     if !paused {
         *flow_t = (*flow_t + time.delta_secs()).rem_euclid(10_000.0);
     }
+    let now = sim.0.water.sky.at(sim.0.time_days);
+    let falling = ((now.rain + now.snow) * 1000.0 / 20.0).clamp(0.0, 1.0);
+    let overcast = (now.cloud * 0.75 + falling * 0.25).clamp(0.0, 1.0);
     let bucket = (season.phase * 400.0) as u32;
     if let Some(mut m) = materials.get_mut(&water.material) {
         if *last != Some(bucket) {
             *last = Some(bucket);
-            m.extension = style_for(&Palette::at(season.phase), *flow_t);
-        } else if !paused {
-            m.extension.look.w = *flow_t;
+            m.extension = style_for(&Palette::at(season.phase), *flow_t, overcast);
+        } else {
+            m.extension.shallow.w = overcast;
+            if !paused {
+                m.extension.look.w = *flow_t;
+            }
         }
     }
 }
 
 fn hide_water_under_lens(active: Option<Res<crate::hud::ActiveLens>>, mut q: Query<&mut Visibility, With<WaterSurface>>) {
-    let hide = active.is_some_and(|l| matches!(l.0, crate::hud::MapLens::Water | crate::hud::MapLens::Rafts));
+    let hide = active.is_some_and(|l| matches!(l.0, crate::hud::MapLens::Water | crate::hud::MapLens::Rafts | crate::hud::MapLens::Ecology));
     let want = if hide { Visibility::Hidden } else { Visibility::Inherited };
     for mut v in &mut q {
         v.set_if_neq(want);
@@ -346,10 +353,24 @@ fn water_sample(s: &SimState, field: &WaterField, x: f32, y: f32, step: usize) -
 }
 
 pub fn build_water_mesh(s: &SimState, cx: usize, cy: usize, step: usize) -> Option<Mesh> {
+    let (x0, y0) = ((cx * CHUNK) as i32, (cy * CHUNK) as i32);
+    let (mw, mh) = (s.height.width() as i32 - 1, s.height.height() as i32 - 1);
+    let explored_near = |gx: i32, gy: i32| {
+        (-2..=2).any(|dy| (-2..=2).any(|dx| {
+            !crate::fog_render::unexplored(s, ((gx + dx).clamp(0, mw) as usize, (gy + dy).clamp(0, mh) as usize))
+        }))
+    };
+    let any_explored = (y0 - 2..=y0 + CHUNK as i32 + 2).step_by(2).any(|gy| {
+        (x0 - 2..=x0 + CHUNK as i32 + 2).step_by(2).any(|gx| {
+            !crate::fog_render::unexplored(s, (gx.clamp(0, mw) as usize, gy.clamp(0, mh) as usize))
+        })
+    });
+    if !any_explored {
+        return None;
+    }
     let subdivisions = canal_subdivisions(s, cx, cy);
     let spacing = step as f32 / subdivisions as f32;
     let side = CHUNK / step * subdivisions + 1;
-    let (x0, y0) = ((cx * CHUNK) as i32, (cy * CHUNK) as i32);
     let ext = side + 2;
     let field = WaterField::new(s, cx, cy);
     let ground_field = GroundField::new(s, cx, cy, subdivisions == 4);
@@ -401,10 +422,14 @@ pub fn build_water_mesh(s: &SimState, cx: usize, cy: usize, step: usize) -> Opti
             let level = if all_wet { level.max(ground + SHOWN_ABOVE_GROUND_M) } else { level };
             let depth = if level.is_finite() { level - ground } else { -1.0 };
             let (wx_s, wy_s) = ground_field.warped(x, y);
-            let edge = depth.min((field.wet.bicubic(wx_s, wy_s).clamp(0.0, 1.0) - WET_EDGE) * EDGE_M);
+            let mut edge = depth.min((field.wet.bicubic(wx_s, wy_s).clamp(0.0, 1.0) - WET_EDGE) * EDGE_M);
             let (wx, wz) = ((x + GRID_OFFSET - s.height.width() as f32 / 2.0) * CELL_SIZE, (y + GRID_OFFSET - s.height.height() as f32 / 2.0) * CELL_SIZE);
             let shown = if level.is_finite() { level } else { ground - 1.0 };
-            let depth = depth.min(edge.max(0.0) * 6.0);
+            let mut depth = depth.min(edge.max(0.0) * 6.0);
+            if !explored_near(x.round() as i32, y.round() as i32) {
+                edge = -1.0;
+                depth = -1.0;
+            }
             verts.push(WV { p: [wx, shown + SURFACE_LIFT, wz], edge, depth, white, vel, ice });
             grounds.push(bare);
         }
@@ -525,7 +550,7 @@ fn update_water_chunks(
     let n_chunks = cols * rows;
     let mut rebuilt = false;
     let lens = active.map_or(0, |l| l.0.code());
-    let view = (lens, 0);
+    let view = (lens, (s.fog.revision & 0xffff_ffff) as u32);
     let stamps = crate::terrain_render::water_stamps(s);
     let still = *settled == Some(stamps);
     for k in 0..n_chunks {

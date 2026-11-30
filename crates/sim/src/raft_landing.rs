@@ -1,13 +1,50 @@
 include!(concat!(env!("OUT_DIR"), "/raft_landing_constants.rs"));
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
-use crate::buildings::{Building, BuildingId};
+use crate::buildings::{Building, BuildingId, Good};
 use crate::colony::BeaverId;
 use crate::nav::{Gait, Path, Surface};
+use crate::ponds::PondId;
 use crate::water::Cell;
 use crate::SimState;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RaftFlow {
+    pub day: f64,
+    pub from: BuildingId,
+    pub to: BuildingId,
+    pub from_pond: PondId,
+    pub to_pond: PondId,
+    pub good: Good,
+    pub amount: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectedRoute {
+    pub from: BuildingId,
+    pub to: BuildingId,
+    pub from_pond: PondId,
+    pub to_pond: PondId,
+    pub cells: Vec<Cell>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlowEdge {
+    pub from_pond: PondId,
+    pub to_pond: PondId,
+    pub from: BuildingId,
+    pub to: BuildingId,
+    pub good: Good,
+    pub amount: f32,
+    pub trips: u32,
+    pub active: u32,
+}
+
+fn de_flows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RaftFlow>, D::Error> {
+    if crate::save::reading_format() < 21 { Ok(Vec::new()) } else { serde::Deserialize::deserialize(d) }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Raft {
@@ -40,6 +77,8 @@ pub struct PotentialRoute {
 pub struct Fleet {
     pub rafts: Vec<Raft>,
     next: u32,
+    #[serde(default, deserialize_with = "de_flows")]
+    pub flows: Vec<RaftFlow>,
     #[serde(skip)]
     regions: Vec<u32>,
     #[serde(skip)]
@@ -48,6 +87,8 @@ pub struct Fleet {
     regions_key: Option<(u64, u64, u64)>,
     #[serde(skip)]
     pub recent_routes: Vec<(f64, Vec<Cell>)>,
+    #[serde(skip)]
+    pub route_paths: BTreeMap<(BuildingId, BuildingId), Vec<Cell>>,
 }
 
 impl Fleet {
@@ -65,6 +106,19 @@ impl Fleet {
         self.recent_routes.push((day, cells));
         if self.recent_routes.len() > 24 {
             self.recent_routes.remove(0);
+        }
+    }
+    pub fn record_path(&mut self, from: BuildingId, to: BuildingId, cells: Vec<Cell>) {
+        if cells.len() >= 2 {
+            self.route_paths.insert((from, to), cells);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_flow(&mut self, day: f64, from: BuildingId, to: BuildingId, from_pond: PondId, to_pond: PondId, good: Good, amount: f32) {
+        if amount <= 0.0 || from_pond == to_pond { return; }
+        self.flows.push(RaftFlow { day, from, to, from_pond, to_pond, good, amount });
+        if self.flows.len() > 160 {
+            self.flows.drain(..self.flows.len() - 160);
         }
     }
 }
@@ -174,12 +228,16 @@ pub fn route(sim: &SimState, from: Cell, to: &[Cell]) -> Option<Path> {
     Some(Path { steps, cost: total })
 }
 
-pub fn joined(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
-    let (Some(x), Some(y)) = (sim.buildings.building(a), sim.buildings.building(b)) else { return false };
+pub fn joined_cell(sim: &SimState, cell: Cell, dock: BuildingId) -> bool {
+    if !raft_water(sim, cell) { return false; }
+    let Some(b) = sim.buildings.building(dock) else { return false };
     let w = sim.nav.surface.width();
-    let region = |c: Cell| sim.fleet.regions.get(c.1 * w + c.0).copied().unwrap_or(0);
-    let here: Vec<u32> = docks(sim, x).into_iter().map(region).filter(|&r| r != 0).collect();
-    docks(sim, y).into_iter().map(region).any(|r| r != 0 && here.contains(&r))
+    let reg = sim.fleet.regions.get(cell.1 * w + cell.0).copied().unwrap_or(0);
+    reg != 0 && docks(sim, b).into_iter().any(|c| sim.fleet.regions.get(c.1 * w + c.0).copied().unwrap_or(0) == reg)
+}
+
+pub fn joined(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
+    sim.buildings.building(a).is_some_and(|x| docks(sim, x).into_iter().any(|c| joined_cell(sim, c, b)))
 }
 
 fn corner_ok(sim: &SimState, a: Cell, b: Cell) -> bool {
@@ -263,7 +321,7 @@ pub fn free_raft_at(sim: &SimState, dock: BuildingId, at: Cell) -> Option<u32> {
     sim.fleet
         .rafts
         .iter()
-        .filter(|r| r.hauler.is_none() && (r.raft_landing == dock || joined(sim, r.raft_landing, dock)))
+        .filter(|r| r.hauler.is_none() && joined_cell(sim, r.cell, dock))
         .min_by_key(|r| (r.raft_landing != dock, r.cell.0.abs_diff(at.0) + r.cell.1.abs_diff(at.1), r.id))
         .map(|r| r.id)
 }
@@ -375,4 +433,63 @@ fn feasible_route(sim: &SimState, from: BuildingId, to: BuildingId, start: Cell,
         }
     }
     Some(PotentialRoute { from, to, cells, blocked, shallow, land, locks })
+}
+
+pub fn connected_routes(sim: &SimState) -> Vec<ConnectedRoute> {
+    let landings: Vec<(BuildingId, PondId, Vec<Cell>)> = sim.buildings.buildings.iter()
+        .filter(|b| b.is_complete() && b.kind.docks_rafts())
+        .map(|b| (b.id, crate::ponds::pond_of_building(sim, b.id), docks(sim, b)))
+        .filter(|(_, _, d)| !d.is_empty())
+        .collect();
+    let mut best: BTreeMap<(PondId, PondId), (usize, BuildingId, BuildingId, Vec<Cell>)> = BTreeMap::new();
+    for i in 0..landings.len() {
+        let (a_id, a_p, ref a_d) = landings[i];
+        for j in (i + 1)..landings.len() {
+            let (b_id, b_p, ref b_d) = landings[j];
+            if a_p == b_p || !joined(sim, a_id, b_id) { continue; }
+            let path = sim.fleet.route_paths.get(&(a_id, b_id)).cloned()
+                .or_else(|| sim.fleet.route_paths.get(&(b_id, a_id)).map(|p| p.iter().rev().copied().collect()))
+                .or_else(|| route(sim, a_d[0], b_d).map(|p| {
+                    let mut v = vec![a_d[0]];
+                    v.extend(p.steps.into_iter().map(|s| s.0));
+                    v
+                }));
+            let Some(cells) = path else { continue };
+            let key = if a_p < b_p { (a_p, b_p) } else { (b_p, a_p) };
+            let (from, to, cells) = if a_p < b_p { (a_id, b_id, cells) } else { (b_id, a_id, cells.into_iter().rev().collect()) };
+            if best.get(&key).is_none_or(|e| cells.len() < e.0) {
+                best.insert(key, (cells.len(), from, to, cells));
+            }
+        }
+    }
+    best.into_iter().map(|((from_pond, to_pond), (_, from, to, cells))| ConnectedRoute { from, to, from_pond, to_pond, cells }).collect()
+}
+
+pub fn flow_edges(sim: &SimState) -> Vec<FlowEdge> {
+    let cutoff = sim.time_days - 180.0;
+    let mut map: BTreeMap<(PondId, PondId, Good), FlowEdge> = BTreeMap::new();
+    for f in sim.fleet.flows.iter().filter(|f| f.day >= cutoff && f.from_pond != f.to_pond) {
+        let e = map.entry((f.from_pond, f.to_pond, f.good)).or_insert(FlowEdge {
+            from_pond: f.from_pond, to_pond: f.to_pond, from: f.from, to: f.to, good: f.good, amount: 0.0, trips: 0, active: 0,
+        });
+        e.from = f.from;
+        e.to = f.to;
+        e.amount += f.amount;
+        e.trips += 1;
+    }
+    for ag in sim.agents.by_id.values() {
+        if let crate::agents::Task::Raft { from, to, good, leg, .. } = ag.task && leg <= 4 {
+            let (fp, tp) = (crate::ponds::pond_of_building(sim, from), crate::ponds::pond_of_building(sim, to));
+            if fp == tp { continue; }
+            let e = map.entry((fp, tp, good)).or_insert(FlowEdge {
+                from_pond: fp, to_pond: tp, from, to, good, amount: 0.0, trips: 0, active: 0,
+            });
+            e.from = from;
+            e.to = to;
+            e.active += 1;
+        }
+    }
+    let mut out: Vec<_> = map.into_values().collect();
+    out.sort_by(|a, b| (b.active > 0).cmp(&(a.active > 0)).then(b.amount.total_cmp(&a.amount)).then(a.from_pond.cmp(&b.from_pond)).then(a.to_pond.cmp(&b.to_pond)));
+    out
 }

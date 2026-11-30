@@ -90,10 +90,12 @@ impl Mb {
                 bands.push((lo, hi));
             }
         }
-        for (lo, hi) in bands {
+        for (i, (lo, hi)) in bands.into_iter().enumerate() {
+            let (r_lo, r_hi) = (prof[i].0, prof[i + 1].0);
             for j in 0..seg {
                 let (a, b, c, d) = (lo[j], hi[j], lo[j + 1], hi[j + 1]);
-                self.idx.extend_from_slice(&[a, b, c, c, b, d]);
+                if r_lo > 1e-4 { self.idx.extend_from_slice(&[a, b, c]); }
+                if r_hi > 1e-4 { self.idx.extend_from_slice(&[c, b, d]); }
             }
         }
     }
@@ -135,9 +137,9 @@ impl Mb {
             return;
         }
         let m = Mat4::from_rotation_translation(Quat::from_rotation_arc(Vec3::Y, d / len), a);
-        self.lathe(m, &[(0.0, 0.0), (r * 0.8, 0.0)], seg, end, end, false);
-        self.lathe(m, &[(r * 0.8, 0.0), (r, 0.03), (r, len - 0.03), (r * 0.8, len)], seg, bark, bark, false);
-        self.lathe(m, &[(r * 0.8, len), (0.0, len)], seg, end, end, false);
+        self.lathe(m, &[(0.0, 0.0), (r, 0.0)], seg, end, end, false);
+        self.lathe(m, &[(r, 0.0), (r, len)], seg, bark, bark, false);
+        self.lathe(m, &[(r, len), (0.0, len)], seg, end, end, false);
     }
 
     pub fn hex(&mut self, p: [Vec3; 8], ca: [f32; 3], cb: [f32; 3]) {
@@ -226,7 +228,7 @@ impl Mb {
                 pts.push((c + side * hw * co + up * hh * s, c, t));
             }
         }
-        let at = |i: usize, j: usize| pts[i * (seg + 1) + j % (seg + 1)].0;
+        let at = |i: usize, j: usize| pts[i * (seg + 1) + j % seg].0;
         for i in 0..n {
             for j in 0..=seg {
                 let (p, c, t) = pts[i * (seg + 1) + j];
@@ -304,6 +306,55 @@ impl Mb {
         }
     }
 
+    pub fn crease(&mut self, from: usize, cos_limit: f32) {
+        let len = self.pos.len();
+        if from >= len {
+            return;
+        }
+        let key = |p: [f32; 3]| [(p[0] * 1e4).round() as i32, (p[1] * 1e4).round() as i32, (p[2] * 1e4).round() as i32];
+        let mut keep = Vec::with_capacity(self.idx.len());
+        let mut tris = Vec::new();
+        let mut buckets: std::collections::HashMap<[i32; 3], Vec<Vec3>> = std::collections::HashMap::new();
+        for t in self.idx.chunks_exact(3) {
+            let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
+            if a < from || b < from || c < from {
+                keep.extend_from_slice(t);
+                continue;
+            }
+            let (pa, pb, pc) = (Vec3::from(self.pos[a]), Vec3::from(self.pos[b]), Vec3::from(self.pos[c]));
+            let area_n = (pb - pa).cross(pc - pa);
+            if area_n.length_squared() < 1e-12 {
+                continue;
+            }
+            for i in [a, b, c] {
+                buckets.entry(key(self.pos[i])).or_default().push(area_n);
+            }
+            tris.push(([a, b, c], area_n.normalize()));
+        }
+        let old_pos = self.pos.split_off(from);
+        let old_nor = self.nor.split_off(from);
+        let old_col = self.col.split_off(from);
+        self.idx = keep;
+        for (tri, fnrm) in tris {
+            let base = self.pos.len() as u32;
+            for i in tri {
+                let k = i - from;
+                let p = old_pos[k];
+                let sum = buckets.get(&key(p)).map_or(fnrm, |list| {
+                    list.iter().filter(|n| n.normalize_or_zero().dot(fnrm) >= cos_limit).copied().sum::<Vec3>()
+                });
+                let mut n = sum.normalize_or(fnrm);
+                if n.dot(Vec3::from(old_nor[k])) < 0.0 {
+                    n = -n;
+                }
+                self.pos.push(p);
+                self.nor.push(n.to_array());
+                self.col.push(old_col[k]);
+            }
+            self.idx.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+    }
+
     pub fn place(&mut self, from: usize, m: Mat4) {
         let nm = Mat3::from_mat4(m).inverse().transpose();
         for i in from..self.pos.len() {
@@ -314,11 +365,22 @@ impl Mb {
 
     pub fn quad2(&mut self, q: [Vec3; 4], col: [f32; 3]) {
         let (m, nm) = (Mat4::IDENTITY, Mat3::IDENTITY);
-        let base = self.pos.len() as u32;
-        for p in q {
-            self.push(&m, &nm, p, Vec3::Y, col);
-        }
-        self.idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3, base, base + 2, base + 1, base, base + 3, base + 2]);
+        let n = (q[1] - q[0]).cross(q[3] - q[0]).normalize_or(Vec3::Y);
+        let a = self.pos.len() as u32;
+        for p in q { self.push(&m, &nm, p, n, col); }
+        let b = self.pos.len() as u32;
+        for p in q { self.push(&m, &nm, p, -n, col); }
+        self.idx.extend_from_slice(&[a, a + 1, a + 2, a, a + 2, a + 3, b, b + 2, b + 1, b, b + 3, b + 2]);
+    }
+
+    pub fn tri2(&mut self, t: [Vec3; 3], col: [f32; 3]) {
+        let (m, nm) = (Mat4::IDENTITY, Mat3::IDENTITY);
+        let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or(Vec3::Y);
+        let a = self.pos.len() as u32;
+        for p in t { self.push(&m, &nm, p, n, col); }
+        let b = self.pos.len() as u32;
+        for p in t { self.push(&m, &nm, p, -n, col); }
+        self.idx.extend_from_slice(&[a, a + 1, a + 2, b, b + 2, b + 1]);
     }
 
     pub fn weather(&mut self, to: [f32; 3], t: f32) {

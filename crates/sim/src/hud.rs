@@ -13,7 +13,6 @@ pub const FULL_SHARE: f32 = 0.98;
 pub const WEAK_DAM: f32 = 0.6;
 pub const FIX_BEAVERS: usize = 2;
 pub const FOOD_GATHER_RADIUS: usize = 80;
-pub const WINTER_RESERVE_DAYS: f32 = crate::calendar::SEASON_DAYS as f32;
 
 pub fn idle_beavers(sim: &SimState) -> Vec<BeaverId> {
     sim.colony.beavers.iter()
@@ -71,14 +70,28 @@ pub fn available_good(sim: &SimState, g: Good) -> f32 {
     sim.buildings.stores.amount(g) + piles
 }
 
-pub fn food_days_breakdown(sim: &SimState) -> Breakdown {
-    let (stock, need, gain, rate) = (sim.buildings.stores.amount(Good::food()), food_need_per_day(sim), sim.ledger.in_per_day(Good::food()), food_spoilage(sim));
-    let mut rows = vec![row("Stock", stock, Source::None), row("Gathered", gain, Source::None)];
+pub fn pond_food_need_per_day(sim: &SimState, pond: crate::ponds::PondId) -> f32 {
+    sim.colony.daily_food_need_pond(&sim.ponds, pond)
+}
+
+pub fn pond_food_days_left(sim: &SimState, pond: crate::ponds::PondId) -> f32 {
+    let (stock, _) = crate::ponds::pond_stock(sim, pond, Good::food());
+    food_runout_days(stock, pond_food_need_per_day(sim, pond), sim.ledger.pond_in_per_day(pond, Good::food()), food_spoilage(sim))
+}
+
+pub fn pond_food_days_breakdown(sim: &SimState, pond: crate::ponds::PondId) -> Breakdown {
+    let (stock, _) = crate::ponds::pond_stock(sim, pond, Good::food());
+    let (stored, _) = crate::ponds::pond_stored(sim, pond, Good::food());
+    let (need, gain, rate) = (pond_food_need_per_day(sim, pond), sim.ledger.pond_in_per_day(pond, Good::food()), food_spoilage(sim));
+    let mut rows = vec![row("Stock", stock, Source::None), row("In / day", gain, Source::None)];
     for (st, label) in [(Stage::Adult, "Adults"), (Stage::Yearling, "Yearlings"), (Stage::Kit, "Kits")] {
-        let eat: f32 = sim.colony.beavers.iter().filter(|b| b.stage == st).map(|b| crate::tuning::colony::HUNGER_PER_DAY * crate::growth::hunger_x(b) * b.stage.food_weight()).sum();
+        let eat: f32 = sim.colony.beavers.iter()
+            .filter(|b| b.stage == st && crate::ponds::pond_of_beaver(sim, b.id) == pond)
+            .map(|b| crate::tuning::colony::HUNGER_PER_DAY * crate::growth::hunger_x(b) * b.stage.food_weight())
+            .sum();
         if eat > 0.0 { rows.push(row(label, -eat, Source::None)); }
     }
-    let spoilage = stock * rate;
+    let spoilage = stored * rate;
     if spoilage > 0.0 { rows.push(row("Spoilage now", -spoilage, Source::None)); }
     Breakdown::new(food_runout_days(stock, need, gain, rate), rows)
 }
@@ -127,7 +140,7 @@ pub enum Severity { Urgent, Warning }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Fix {
-    Gather { kind: ResourceKind, n: usize },
+    Gather { pond: crate::ponds::PondId, kind: ResourceKind, n: usize },
     Place(BuildingKind),
     OpenBuilding { building: BuildingId },
     RepairBuilding { building: BuildingId },
@@ -141,9 +154,9 @@ pub enum Fix {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProblemKind {
-    Food, WinterFood, Idle, NoBuilders, NoStorage, StoreFull, WeakDam, Maintenance, Stranger,
+    Food, Idle, NoBuilders, NoStorage, StoreFull, WeakDam, Maintenance, Stranger,
     ForestFalling, HighAndDry, Flooded, CanalDry, CanalSilting, PondDraining, Wolf, NoWork,
-    NoFreeLodge, Overcrowded, NoPlantArea,
+    NoFreeLodge, Overcrowded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -167,28 +180,29 @@ fn prob(kind: ProblemKind, severity: Severity, value: f32, cause: Breakdown, sub
 
 pub fn food_need_per_day(sim: &SimState) -> f32 { sim.colony.daily_food_need() }
 pub(crate) fn gathered_good(role: Job) -> Option<Good> { crate::jobs::gather_kind(role)?.good() }
-fn store_full(sim: &SimState, g: Good) -> bool {
-    let cap = sim.buildings.stores.capacity(g);
-    cap > 0.0 && sim.buildings.stores.amount(g) >= cap * FULL_SHARE
+fn pond_store_full(sim: &SimState, pond: crate::ponds::PondId, g: Good) -> bool {
+    let (have, cap) = crate::ponds::pond_stored(sim, pond, g);
+    cap > 0.0 && have >= cap * FULL_SHARE
 }
 
-fn gatherers(sim: &SimState, n: usize) -> Vec<BeaverId> {
-    let home = crate::agents::colony_home(sim).unwrap_or((0, 0));
-    let mut v: Vec<_> = sim.colony.beavers.iter().filter(|b| b.can_work())
+fn gatherers_in_pond(sim: &SimState, pond: crate::ponds::PondId, n: usize) -> Vec<BeaverId> {
+    let home = crate::ponds::pond_focus(sim, pond).or_else(|| crate::agents::colony_home(sim)).unwrap_or((0, 0));
+    let mut v: Vec<_> = sim.colony.beavers.iter()
+        .filter(|b| b.can_work() && crate::ponds::pond_of_beaver(sim, b.id) == pond)
         .filter_map(|b| sim.agents.get(b.id).map(|a| (crate::jobs::is_busy(sim, b.id), a.cell.0.abs_diff(home.0) + a.cell.1.abs_diff(home.1), b.id)))
         .collect();
     v.sort();
     v.into_iter().take(n).map(|t| t.2).collect()
 }
 
-fn food_fix(sim: &SimState) -> Fix {
-    let workers = sim.colony.beavers.iter().filter(|b| b.can_work()).count();
-    let n = gatherers(sim, workers.div_ceil(4).max(FIX_BEAVERS)).len();
-    if let Some(home) = crate::agents::colony_home(sim).filter(|_| n > 0) {
+fn food_fix_pond(sim: &SimState, pond: crate::ponds::PondId) -> Fix {
+    let workers = sim.colony.beavers.iter().filter(|b| b.can_work() && crate::ponds::pond_of_beaver(sim, b.id) == pond).count();
+    let n = gatherers_in_pond(sim, pond, workers.div_ceil(4).max(FIX_BEAVERS)).len();
+    if let Some(home) = crate::ponds::pond_focus(sim, pond).filter(|_| n > 0) {
         let r = FOOD_GATHER_RADIUS;
         let area = crate::work::Area { min: (home.0.saturating_sub(r), home.1.saturating_sub(r)), max: (home.0 + r, home.1 + r) };
         if crate::agents::gathering_available(sim, Assignment::Area(ResourceKind::food_plant(false), area)) {
-            return Fix::Gather { kind: ResourceKind::food_plant(false), n };
+            return Fix::Gather { pond, kind: ResourceKind::food_plant(false), n };
         }
     }
     Fix::Focus
@@ -196,8 +210,11 @@ fn food_fix(sim: &SimState) -> Fix {
 
 fn no_work_problems(sim: &SimState, out: &mut Vec<Problem>) {
     for role in Job::by_priority() {
-        if gathered_good(role).is_some_and(|g| store_full(sim, g)) { continue; }
-        let fit: Vec<_> = sim.colony.beavers.iter().filter(|b| b.can_work() && !b.resting && crate::jobs::role_of(sim, b.id) == Some(role)).collect();
+        let g = gathered_good(role);
+        let fit: Vec<_> = sim.colony.beavers.iter()
+            .filter(|b| b.can_work() && !b.resting && crate::jobs::role_of(sim, b.id) == Some(role)
+                && g.is_none_or(|good| !pond_store_full(sim, crate::ponds::pond_of_beaver(sim, b.id), good)))
+            .collect();
         let waits: Vec<_> = fit.iter().filter_map(|b| crate::jobs::waiting(sim, b.id)).collect();
         if fit.is_empty() || waits.len() != fit.len() { continue; }
         let mut counts: Vec<(crate::jobs::Wait, usize)> = Vec::new();
@@ -215,25 +232,27 @@ fn no_work_problems(sim: &SimState, out: &mut Vec<Problem>) {
 pub fn problems(sim: &SimState) -> Vec<Problem> {
     let mut out = Vec::new();
     if !sim.colony.is_founded() { return out; }
-    let (idle, pop, need, gain) = (idle_beavers(sim), sim.colony.population(), food_need_per_day(sim), sim.ledger.in_per_day(Good::food()));
+    let idle = idle_beavers(sim);
+    let active = crate::ponds::active_ponds(sim);
 
-    if pop > 0 && need > gain {
-        let days = food_days_left(sim);
-        if days < FOOD_WARN_DAYS {
-            out.push(prob(ProblemKind::Food, if days < FOOD_WARN_DAYS / 3.0 { Severity::Urgent } else { Severity::Warning },
-                days.floor(), food_days_breakdown(sim), Some(Subject::Good(Good::food())), food_fix(sim), None));
-        }
-    }
-    if !out.iter().any(|p| p.kind == ProblemKind::Food) && crate::calendar::Season::at(sim.time_days) == crate::calendar::Season::Autumn {
-        let (stock, target, cap) = (sim.buildings.stores.amount(Good::food()), need * WINTER_RESERVE_DAYS, sim.buildings.stores.capacity(Good::food()));
-        if need > 0.0 && stock < target {
-            let (gathering, store) = (food_fix(sim), BuildingKind::store_for(Good::food()));
-            let add = cap < target && store.is_some() && !sim.buildings.buildings.iter().any(|b| Some(b.kind) == store && !b.is_complete());
-            let mut p = prob(ProblemKind::WinterFood, Severity::Warning, stock / need,
-                Breakdown::new(stock / need, vec![row("Stored food", stock, Source::None), row("Storage capacity", cap, Source::None), row("Winter reserve goal", target, Source::None), row("Daily appetite", need, Source::None)]),
-                Some(Subject::Good(Good::food())), match store { Some(k) if add => place_fix(sim, k), _ => gathering }, None);
-            if add && gathering != Fix::Focus { p.alt_fix = Some(gathering); }
-            out.push(p);
+    for &pid in &active {
+        let pop = sim.colony.beavers.iter().filter(|b| crate::ponds::pond_of_beaver(sim, b.id) == pid).count();
+        if pop == 0 { continue; }
+        let need = pond_food_need_per_day(sim, pid);
+        let gain = sim.ledger.pond_in_per_day(pid, Good::food());
+        if need > gain {
+            let days = pond_food_days_left(sim, pid);
+            if days < FOOD_WARN_DAYS {
+                out.push(prob(
+                    ProblemKind::Food,
+                    if days < FOOD_WARN_DAYS / 3.0 { Severity::Urgent } else { Severity::Warning },
+                    days.floor(),
+                    pond_food_days_breakdown(sim, pid),
+                    Some(Subject::Pond(pid)),
+                    food_fix_pond(sim, pid),
+                    crate::ponds::pond_focus(sim, pid),
+                ));
+            }
         }
     }
 
@@ -249,7 +268,6 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
     }
 
     canal_problems(sim, &mut out);
-    nursery_problems(sim, &mut out);
 
     if let Some(b) = sim.buildings.buildings.iter()
         .filter(|b| b.is_complete() && !b.kind.is_waterworks() && b.condition < 0.55
@@ -277,16 +295,20 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
             Breakdown::new(drowned.len() as f32, rows), Some(Subject::Building(first.kind)), Fix::Focus, Some(first.pos)));
     }
 
-    let free_roaming_builder = sim.agents.by_id.values().any(|a| a.assignment == Some(Assignment::Build(None)));
-    let stalled: Vec<BuildingId> = if free_roaming_builder {
-        Vec::new()
-    } else {
-        sim.work.places.iter()
-            .filter(|p| crate::agents::place_needs_builders(sim, p.building)
+    let stalled: Vec<BuildingId> = sim.work.places.iter()
+        .filter(|p| {
+            let bp = crate::ponds::pond_of_building(sim, p.building);
+            let roaming = sim.agents.by_id.values().any(|a| {
+                a.assignment == Some(Assignment::Build(None))
+                    && (bp == crate::ponds::PondId::HOME || crate::ponds::pond_of_beaver(sim, a.id) == bp)
+                    && crate::agents::place_in_lodge_range(sim, a.id, p.building)
+            });
+            !roaming
+                && crate::agents::place_needs_builders(sim, p.building)
                 && crate::agents::site_workers(sim, p.building) == 0
-                && crate::jobs::place_wait(sim, p, false).is_none())
-            .map(|p| p.building).collect()
-    };
+                && crate::jobs::place_wait(sim, p, false).is_none()
+        })
+        .map(|p| p.building).collect();
     if let Some(&first) = stalled.first() {
         let build = Job::with_duty(crate::content::Duty::Build);
         let pond = crate::ponds::pond_of_building(sim, first);
@@ -318,29 +340,47 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
 
     no_work_problems(sim, &mut out);
 
-    let mut missing_stores = Vec::new();
-    for g in [crate::dams::material(), Good::food()] {
-        if sim.buildings.stores.capacity(g) <= crate::work::EPS && let Some(k) = BuildingKind::store_for(g) && !missing_stores.contains(&k) {
-            missing_stores.push(k);
+    for &pid in &active {
+        let pop = sim.colony.beavers.iter().filter(|b| crate::ponds::pond_of_beaver(sim, b.id) == pid).count();
+        if pop == 0 { continue; }
+        let mut missing_stores = Vec::new();
+        for g in [crate::dams::material(), Good::food()] {
+            if crate::ponds::pond_stored(sim, pid, g).1 <= crate::work::EPS && let Some(k) = BuildingKind::store_for(g) && !missing_stores.contains(&k) {
+                missing_stores.push(k);
+            }
+        }
+        if !missing_stores.is_empty() {
+            let mut rows: Vec<BreakdownRow> = missing_stores.iter().map(|k| row(k.name(), 0.0, Source::None)).collect();
+            if active.len() > 1 {
+                rows.insert(0, row(crate::ponds::pond_label(sim, pid), pop as f32, Source::None));
+            }
+            let mut p = prob(ProblemKind::NoStorage, Severity::Urgent, missing_stores.len() as f32, Breakdown::new(0.0, rows),
+                Some(Subject::Building(missing_stores[0])), place_fix(sim, missing_stores[0]), crate::ponds::pond_focus(sim, pid));
+            p.alt_fix = missing_stores.get(1).map(|&k| place_fix(sim, k));
+            out.push(p);
         }
     }
-    if !missing_stores.is_empty() {
-        let rows = missing_stores.iter().map(|k| row(k.name(), 0.0, Source::None)).collect();
-        let mut p = prob(ProblemKind::NoStorage, Severity::Urgent, missing_stores.len() as f32, Breakdown::new(0.0, rows),
-            Some(Subject::Building(missing_stores[0])), place_fix(sim, missing_stores[0]), None);
-        p.alt_fix = missing_stores.get(1).map(|&k| place_fix(sim, k));
-        out.push(p);
-    }
 
-    for g in Good::all() {
-        let (have, cap, arr) = (sim.buildings.stores.amount(g), sim.buildings.stores.capacity(g), sim.ledger.in_per_day(g));
-        let held = sim.colony.beavers.iter().any(|b| crate::jobs::role_of(sim, b.id).and_then(gathered_good) == Some(g) && crate::jobs::waiting(sim, b.id).is_some());
-        if store_full(sim, g) && (arr > 0.0 || held) {
-            let pct = (have / cap * 100.0).round();
-            out.push(prob(ProblemKind::StoreFull, Severity::Warning, pct,
-                Breakdown::new(pct, vec![row("Stored", have, Source::None), row("Room", cap, Source::None), row("Arriving", arr, Source::None)]),
-                Some(Subject::Good(g)), BuildingKind::store_for(g).map_or(Fix::Focus, |k| place_fix(sim, k)), None));
-            break;
+    for &pid in &active {
+        for g in Good::all() {
+            let (have, cap) = crate::ponds::pond_stored(sim, pid, g);
+            let arr = sim.ledger.pond_in_per_day(pid, g);
+            let held = sim.colony.beavers.iter().any(|b| {
+                crate::ponds::pond_of_beaver(sim, b.id) == pid
+                    && crate::jobs::role_of(sim, b.id).and_then(gathered_good) == Some(g)
+                    && crate::jobs::waiting(sim, b.id).is_some()
+            });
+            if pond_store_full(sim, pid, g) && (arr > 0.0 || held) {
+                let pct = (have / cap * 100.0).round();
+                let mut rows = vec![row("Stored", have, Source::None), row("Room", cap, Source::None), row("In / day", arr, Source::None)];
+                if active.len() > 1 {
+                    rows.insert(0, row(crate::ponds::pond_label(sim, pid), pct, Source::None));
+                }
+                out.push(prob(ProblemKind::StoreFull, Severity::Warning, pct,
+                    Breakdown::new(pct, rows),
+                    Some(Subject::Good(g)), BuildingKind::store_for(g).map_or(Fix::Focus, |k| place_fix(sim, k)), crate::ponds::pond_focus(sim, pid)));
+                break;
+            }
         }
     }
 
@@ -419,8 +459,9 @@ fn place_fix(sim: &SimState, mut kind: BuildingKind) -> Fix {
 pub fn apply_fix(sim: &mut SimState, fix: Fix) -> Result<(), String> {
     let err = |e: crate::SimError| e.to_string();
     match fix {
-        Fix::Gather { kind, n } => {
-            let (who, home) = (gatherers(sim, n.max(1)), crate::agents::colony_home(sim).ok_or("the colony has no home")?);
+        Fix::Gather { pond, kind, n } => {
+            let who = gatherers_in_pond(sim, pond, n.max(1));
+            let home = crate::ponds::pond_focus(sim, pond).or_else(|| crate::agents::colony_home(sim)).ok_or("the pond has no home")?;
             if who.is_empty() { return Err("no beaver is free to gather".into()); }
             let r = FOOD_GATHER_RADIUS;
             let area = crate::work::Area { min: (home.0.saturating_sub(r), home.1.saturating_sub(r)), max: (home.0 + r, home.1 + r) };
@@ -434,37 +475,13 @@ pub fn apply_fix(sim: &mut SimState, fix: Fix) -> Result<(), String> {
     }
 }
 
-fn nursery_problems(sim: &SimState, out: &mut Vec<Problem>) {
-    for b in &sim.buildings.buildings {
-        if !b.operational() || !b.kind.seats(crate::content::Duty::Forest) { continue; }
-        let nursery = sim.work.nursery(b.id);
-        let mut counts = [0.0f32; 3];
-        for (k, amt) in sim.buildings.stores.kinds_at(b.id, Good::seedling()) {
-            counts[k.map_or(crate::inventory::SeedlingSort::Tree, crate::inventory::Species::sort).index()] += amt;
-        }
-        let mut rows = Vec::new();
-        let mut total = 0.0f32;
-        for sort in crate::inventory::SeedlingSort::ALL {
-            let have = counts[sort.index()];
-            if nursery.area(sort).is_none() && have >= 1.0 - crate::work::EPS {
-                total += have;
-                rows.push(row(sort.name(), have, Source::Building(b.id)));
-            }
-        }
-        if !rows.is_empty() {
-            out.push(prob(ProblemKind::NoPlantArea, Severity::Warning, total.round(),
-                Breakdown::new(total, rows), Some(Subject::Building(b.kind)),
-                Fix::OpenBuilding { building: b.id }, Some(b.pos)));
-        }
-    }
-}
-
 fn canal_problems(sim: &SimState, out: &mut Vec<Problem>) {
     for b in &sim.buildings.buildings {
         if let Some(k) = b.canal.as_deref() && let Some(s) = k.status.as_ref() {
-            let at = Some(k.gate.cell);
+            let at = Some(k.gates.first().map_or(b.pos, |g| g.cell));
+            let shut = k.gates.iter().any(|g| g.built && g.setting == crate::gates::GateSetting::Shut);
             let dry = k.history.iter().rev().take(3).filter(|d| d.floatable <= 0.0).count();
-            if s.dug * 2 >= s.cells.max(1) && k.gate.setting != crate::gates::GateSetting::Shut && s.floatable == 0 && dry >= 3 {
+            if s.dug * 2 >= s.cells.max(1) && !shut && s.floatable == 0 && dry >= 3 {
                 out.push(prob(ProblemKind::CanalDry, Severity::Warning, 0.0, Breakdown::new(0.0, vec![row("Floats a load", 0.0, Source::Building(b.id))]),
                     Some(Subject::Building(BuildingKind::canal())), Fix::OpenBuilding { building: b.id }, at));
             }

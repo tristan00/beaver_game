@@ -1,9 +1,8 @@
 include!(concat!(env!("OUT_DIR"), "/work_constants.rs"));
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::buildings::{Amount, BuildingId, BuildingKind, Good};
 use crate::colony::BeaverId;
-use crate::inventory::SeedlingSort;
 use crate::jobs::Job;
 use crate::water::Cell;
 
@@ -34,12 +33,11 @@ impl Area {
 pub struct Slot {
     pub role: Job,
     pub beaver: Option<BeaverId>,
-    pub off: bool,
 }
 
 impl Slot {
     pub fn empty(role: Job) -> Self {
-        Slot { role, beaver: None, off: false }
+        Slot { role, beaver: None }
     }
 }
 
@@ -64,7 +62,7 @@ impl Workplace {
         self.site.as_ref().is_some_and(|s| !s.is_done())
     }
     pub fn open_seat(&self, want: impl Fn(Job) -> bool) -> Option<(usize, Job)> {
-        let i = self.slots.iter().position(|s| s.beaver.is_none() && !s.off && want(s.role))?;
+        let i = self.slots.iter().position(|s| s.beaver.is_none() && want(s.role))?;
         Some((i, self.slots[i].role))
     }
 }
@@ -128,46 +126,16 @@ pub enum WorkError {
     InvalidAmount,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Nursery {
-    pub areas: [Option<Area>; 3],
-    pub priority: SeedlingSort,
-}
-
-impl Default for Nursery {
-    fn default() -> Self {
-        Self { areas: [None; 3], priority: SeedlingSort::Tree }
-    }
-}
-
-impl Nursery {
-    pub fn area(&self, s: SeedlingSort) -> Option<Area> {
-        self.areas[s.index()]
-    }
-    pub fn order(&self) -> [SeedlingSort; 3] {
-        match self.priority {
-            SeedlingSort::Tree => [SeedlingSort::Tree, SeedlingSort::Land, SeedlingSort::Water],
-            SeedlingSort::Land => [SeedlingSort::Land, SeedlingSort::Tree, SeedlingSort::Water],
-            SeedlingSort::Water => [SeedlingSort::Water, SeedlingSort::Tree, SeedlingSort::Land],
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Work {
     pub places: Vec<Workplace>,
     pub balanced: BTreeSet<BuildingId>,
     pub fills: BTreeSet<BuildingId>,
-    #[serde(default)]
-    pub nurseries: BTreeMap<BuildingId, Nursery>,
     pub supplies: Option<Cell>,
     pub piles: crate::piles::Piles,
 }
 
 impl Work {
-    pub fn nursery(&self, b: BuildingId) -> Nursery {
-        self.nurseries.get(&b).copied().unwrap_or_default()
-    }
     pub fn place(&self, b: BuildingId) -> Option<&Workplace> {
         self.places.iter().find(|p| p.building == b)
     }

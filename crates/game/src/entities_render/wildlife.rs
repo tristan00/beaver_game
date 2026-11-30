@@ -1,6 +1,6 @@
 use super::meshgen::{build_mesh, hex, mix, v, Mb};
 use super::sim_view::cell_xz;
-use super::wolf::{ax, coat as base_coat, ease_toward, env_floats, gait_mix, gallery_env, ground_pt, lerp_t, quadruped_feet, quadruped_legs, GaitTable, WolfTrack};
+use super::wolf::{ax, coat as base_coat, ease_toward, env_floats, gait_mix, gallery_env, ground_pt, lerp_t, quadruped_feet, quadruped_legs, terrain_slope, GaitTable, WolfTrack};
 use super::Models;
 use crate::seasonal::smooth as smooth01;
 use crate::state::Sim;
@@ -54,6 +54,7 @@ pub(super) struct WildMeshes {
     rabbit_head: Handle<Mesh>,
     rabbit_ear: Handle<Mesh>,
     rabbit_hind: Handle<Mesh>,
+    rabbit_foot: Handle<Mesh>,
     rabbit_front: Handle<Mesh>,
     bird_body: [Handle<Mesh>; 2],
     bird_head: [Handle<Mesh>; 2],
@@ -66,6 +67,8 @@ pub(super) struct WildMeshes {
 struct Beast {
     kind: Kind,
     size: f32,
+    blob: Entity,
+    blob_base: Vec3,
     parts: [Entity; 14],
     phase: f32,
     moving: f32,
@@ -77,6 +80,8 @@ struct Beast {
     feed: f32,
     rest: f32,
     down: f32,
+    bank: f32,
+    last_yaw: f32,
     seed: f32,
 }
 
@@ -116,16 +121,23 @@ fn deer_body(mb: &mut Mb) {
 fn deer_neck(mb: &mut Mb) {
     let (up, start) = (D_HEAD, mb.len());
     mb.loft(&[(v(0.0, -0.08, -0.1), 0.03, 0.03), (v(0.0, -0.04, -0.05), 0.11, 0.16), (up * 0.3, 0.09, 0.12), (up * 0.7, 0.075, 0.09), (up * 1.0, 0.07, 0.08), (up * 1.08, 0.03, 0.03)], 12, [0.0; 3]);
-    mb.paint(start, |p, n, _| if n.z > 0.5 && p.y > 0.3 { hex(0xe9e1d3) } else { deer_coat(p, n) });
+    mb.paint(start, |p, n, _| {
+        let throat = smooth01(0.32, 0.65, n.z) * smooth01(0.18, 0.42, p.y);
+        mix(deer_coat(p, n), hex(0xe9e1d3), throat)
+    });
 }
 
 fn deer_head(mb: &mut Mb, antlers: bool) {
     let (brown, dark, pale, start) = (hex(0x8a5d3a), hex(0x4a3324), hex(0xe9e1d3), mb.len());
     mb.ellipsoid_g(v(0.0, 0.04, 0.04), v(0.085, 0.09, 0.11), brown, brown, 12, 8);
     mb.loft(&[(v(0.0, 0.05, 0.04), 0.03, 0.03), (v(0.0, 0.04, 0.09), 0.075, 0.075), (v(0.0, 0.0, 0.2), 0.055, 0.055), (v(0.0, -0.03, 0.28), 0.045, 0.042), (v(0.0, -0.035, 0.31), 0.02, 0.02)], 10, brown);
-    mb.paint(start, |p, n, c| if n.y < -0.3 && p.z > 0.08 { pale } else { mix(c, deer_coat(p, n), 0.4) });
-    mb.ellipsoid(v(0.0, -0.02, 0.305), v(0.035, 0.028, 0.02), hex(0x161210));
-    mb.ellipsoid_r(v(0.0, -0.005, 0.25), v(0.05, 0.04, 0.03), Quat::IDENTITY, pale);
+    mb.paint(start, |p, n, c| {
+        let base = mix(c, deer_coat(p, n), 0.4);
+        let chin = smooth01(-0.15, -0.45, n.y) * smooth01(0.06, 0.14, p.z);
+        let ring = smooth01(0.22, 0.27, p.z) * (1.0 - smooth01(0.285, 0.305, p.z)) * 0.72;
+        mix(base, pale, chin.max(ring))
+    });
+    mb.ellipsoid(v(0.0, -0.022, 0.305), v(0.034, 0.026, 0.02), hex(0x161210));
     for s in [-1.0f32, 1.0] {
         mb.ellipsoid(v(0.07 * s, 0.06, 0.08), v(0.022, 0.022, 0.025), hex(0x120e0c));
         mb.ellipsoid(v(0.072 * s, 0.067, 0.09), v(0.006, 0.006, 0.006), hex(0xffffff));
@@ -158,9 +170,13 @@ fn deer_tail(mb: &mut Mb) {
 fn deer_upper(mb: &mut Mb, front: bool) {
     let (len, start) = (if front { D_FRONT.0 } else { D_HIND.0 }, mb.len());
     if front {
-        mb.loft(&[(v(0.0, 0.07, 0.02), 0.02, 0.02), (v(0.0, 0.03, 0.01), 0.07, 0.1), (v(0.0, -0.14, 0.0), 0.06, 0.08), (v(0.0, -len, 0.0), 0.035, 0.04), (v(0.0, -len - 0.04, 0.0), 0.015, 0.015)], 10, [0.0; 3]);
+        mb.ellipsoid_g(v(0.0, 0.02, 0.01), v(0.074, 0.10, 0.105), [0.0; 3], [0.0; 3], 10, 6);
+        mb.loft(&[(v(0.0, 0.07, 0.02), 0.02, 0.02), (v(0.0, 0.03, 0.01), 0.07, 0.1), (v(0.0, -0.14, 0.0), 0.06, 0.08), (v(0.0, -len, 0.0), 0.036, 0.042), (v(0.0, -len - 0.04, 0.0), 0.015, 0.015)], 10, [0.0; 3]);
+        mb.ellipsoid_g(v(0.0, -len, 0.0), v(0.038, 0.04, 0.044), [0.0; 3], [0.0; 3], 7, 4);
     } else {
-        mb.loft(&[(v(0.0, 0.09, -0.02), 0.02, 0.02), (v(0.0, 0.04, -0.03), 0.085, 0.14), (v(0.0, -0.14, 0.0), 0.075, 0.11), (v(0.0, -len, 0.02), 0.04, 0.045), (v(0.0, -len - 0.04, 0.02), 0.015, 0.015)], 10, [0.0; 3]);
+        mb.ellipsoid_g(v(0.0, 0.02, -0.02), v(0.09, 0.13, 0.145), [0.0; 3], [0.0; 3], 10, 6);
+        mb.loft(&[(v(0.0, 0.09, -0.02), 0.02, 0.02), (v(0.0, 0.04, -0.03), 0.085, 0.14), (v(0.0, -0.14, 0.0), 0.075, 0.11), (v(0.0, -len, 0.0), 0.042, 0.048), (v(0.0, -len - 0.04, 0.0), 0.015, 0.015)], 10, [0.0; 3]);
+        mb.ellipsoid_g(v(0.0, -len, 0.0), v(0.044, 0.046, 0.052), [0.0; 3], [0.0; 3], 7, 4);
     }
     mb.paint(start, |p, n, _| coat(p, n, hex(0x7a5233), hex(0xa2724a), hex(0xa98058)));
 }
@@ -168,11 +184,11 @@ fn deer_upper(mb: &mut Mb, front: bool) {
 fn deer_lower(mb: &mut Mb, front: bool) {
     let (len, leg, start) = (if front { D_FRONT.1 } else { D_HIND.1 }, hex(0xb08a64), mb.len());
     if front {
-        mb.loft(&[(v(0.0, 0.04, 0.0), 0.015, 0.015), (v(0.0, 0.0, 0.0), 0.035, 0.04), (v(0.0, -0.2, 0.0), 0.026, 0.03), (v(0.0, -len + 0.08, 0.0), 0.022, 0.026), (v(0.0, -len + 0.04, 0.01), 0.028, 0.03), (v(0.0, -len + 0.02, 0.01), 0.01, 0.01)], 8, leg);
+        mb.loft(&[(v(0.0, 0.04, 0.0), 0.015, 0.015), (v(0.0, 0.0, 0.0), 0.036, 0.042), (v(0.0, -0.2, 0.0), 0.026, 0.03), (v(0.0, -len + 0.08, 0.0), 0.022, 0.026), (v(0.0, -len + 0.04, 0.01), 0.028, 0.03), (v(0.0, -len + 0.02, 0.01), 0.01, 0.01)], 8, leg);
     } else {
-        mb.loft(&[(v(0.0, 0.04, 0.01), 0.015, 0.015), (v(0.0, 0.0, 0.0), 0.04, 0.05), (v(0.0, -0.22, -0.1), 0.026, 0.035), (v(0.0, -len + 0.08, -0.01), 0.022, 0.026), (v(0.0, -len + 0.04, 0.0), 0.028, 0.03), (v(0.0, -len + 0.02, 0.0), 0.01, 0.01)], 8, leg);
+        mb.loft(&[(v(0.0, 0.04, 0.0), 0.015, 0.015), (v(0.0, 0.0, 0.0), 0.042, 0.05), (v(0.0, -0.22, -0.1), 0.026, 0.035), (v(0.0, -len + 0.08, -0.01), 0.022, 0.026), (v(0.0, -len + 0.04, 0.0), 0.028, 0.03), (v(0.0, -len + 0.02, 0.0), 0.01, 0.01)], 8, leg);
     }
-    mb.paint(start, |p, n, c| mix(coat(p, n, hex(0x7a5233), hex(0xa2724a), hex(0xa98058)), c, smooth01(-0.02, -0.15, p.y)));
+    mb.paint(start, |p, n, c| mix(coat(p, n, hex(0x7a5233), hex(0xa2724a), hex(0xa98058)), c, smooth01(-0.04, -0.28, p.y)));
     mb.ellipsoid(v(0.0, -len + 0.022, 0.02), v(0.03, 0.024, 0.04), hex(0x1d1713));
 }
 
@@ -198,16 +214,21 @@ fn rabbit_head(mb: &mut Mb) {
 }
 
 fn rabbit_ear(mb: &mut Mb) {
-    mb.ellipsoid_r(v(0.0, 0.17, 0.0), v(0.05, 0.18, 0.022), Quat::IDENTITY, hex(0x7a6752));
-    mb.ellipsoid_r(v(0.0, 0.17, 0.014), v(0.032, 0.14, 0.01), Quat::IDENTITY, hex(0xc9a29a));
-    mb.ellipsoid_r(v(0.0, 0.32, 0.0), v(0.03, 0.035, 0.018), Quat::IDENTITY, hex(0x3b2f25));
+    let start = mb.len();
+    mb.ellipsoid_r(v(0.0, 0.17, -0.003), v(0.05, 0.18, 0.02), Quat::IDENTITY, hex(0x7a6752));
+    mb.paint(start, |p, _, c| mix(c, hex(0x3b2f25), smooth01(0.25, 0.34, p.y)));
+    mb.ellipsoid_r(v(0.0, 0.165, 0.015), v(0.031, 0.135, 0.008), Quat::IDENTITY, hex(0xc9a29a));
 }
 
 fn rabbit_hind(mb: &mut Mb) {
     let start = mb.len();
-    mb.ellipsoid_g(v(0.0, -0.04, 0.0), v(0.075, 0.14, 0.14), [0.0; 3], [0.0; 3], 10, 7);
+    mb.ellipsoid_g(v(0.0, -0.05, 0.0), v(0.075, 0.14, 0.14), [0.0; 3], [0.0; 3], 10, 7);
     mb.paint(start, |p, n, _| coat(p, n, hex(0x6d5b48), hex(0x8d7a64), hex(0x9a8670)));
-    mb.ellipsoid_r(v(0.0, -0.235, 0.05), v(0.05, 0.03, 0.15), Quat::IDENTITY, hex(0xc8bba8));
+}
+
+fn rabbit_foot(mb: &mut Mb) {
+    mb.cyl(v(0.0, 0.02, 0.0), v(0.0, -0.075, 0.02), 0.038, 0.032, hex(0x8d7a64), hex(0xc8bba8), 6);
+    mb.ellipsoid_r(v(0.0, -0.085, 0.07), v(0.05, 0.03, 0.145), Quat::IDENTITY, hex(0xc8bba8));
 }
 
 fn rabbit_front(mb: &mut Mb) {
@@ -232,15 +253,23 @@ fn bird_body(mb: &mut Mb, look: usize) {
 fn bird_head(mb: &mut Mb, look: usize) {
     let ((top, side, belly, dark), start) = (plumage(look), mb.len());
     mb.ellipsoid_g(v(0.0, 0.06, 0.06), v(0.14, 0.14, 0.15), [0.0; 3], [0.0; 3], 12, 8);
-    mb.paint(start, |p, n, _| if look == 0 && n.y < -0.2 { belly } else if look == 1 { mix(dark, side, 0.25) } else { coat(p, n, top, side, side) });
+    mb.paint(start, |p, n, _| {
+        if look == 0 {
+            let collar = (1.0 - smooth01(0.025, 0.055, (p.y + 0.025).abs())) * smooth01(-0.2, 0.3, n.z);
+            let base = if n.y < -0.18 { belly } else { coat(p, n, top, side, side) };
+            mix(base, dark, collar * 0.92)
+        } else {
+            mix(dark, side, 0.25)
+        }
+    });
     if look == 0 {
         mb.cyl(v(0.0, 0.16, 0.02), v(0.0, 0.27, -0.1), 0.07, 0.01, top, top, 6);
-        mb.ellipsoid_r(v(0.0, -0.04, 0.06), v(0.15, 0.03, 0.12), Quat::IDENTITY, dark);
     }
     let beak = if look == 0 { hex(0x1c1c1c) } else { hex(0xd9a520) };
     mb.cyl(v(0.0, 0.04, 0.17), v(0.0, 0.02, 0.33), 0.045, 0.004, beak, beak, 6);
     for s in [-1.0f32, 1.0] {
         mb.ellipsoid(v(0.095 * s, 0.09, 0.12), v(0.025, 0.025, 0.025), hex(0x0d0d0d));
+        mb.ellipsoid(v(0.104 * s, 0.098, 0.132), v(0.008, 0.008, 0.008), hex(0xffffff));
         if look == 1 { mb.ellipsoid(v(0.1 * s, 0.11, 0.12), v(0.02, 0.008, 0.02), hex(0xf0ece4)); }
     }
 }
@@ -256,15 +285,28 @@ fn bird_wing(mb: &mut Mb, look: usize, s: f32) {
     mb.ellipsoid_r(v(0.22 * s, 0.0, -0.04), v(0.24, 0.025, 0.14), Quat::from_rotation_y(0.15 * s), top);
     mb.ellipsoid_r(v(0.37 * s, 0.0, -0.1), v(0.13, 0.018, 0.08), Quat::from_rotation_y(0.5 * s), dark);
     mb.paint(start, |p, _, c| {
-        if look == 0 && (p.x.abs() * 40.0).sin() > 0.75 && p.x.abs() > 0.12 { dark } else if p.x.abs() < 0.12 { mix(c, side, 0.5) } else { c }
+        let ax_x = p.x.abs();
+        if look == 0 {
+            let bar = 1.0 - smooth01(0.02, 0.045, (ax_x - 0.25).abs());
+            let white = (1.0 - smooth01(0.015, 0.035, (ax_x - 0.19).abs())) * smooth01(-0.08, -0.14, p.z);
+            let base = if ax_x < 0.12 { mix(c, side, 0.45) } else { c };
+            mix(mix(base, dark, bar * 0.75), hex(0xf2f2f2), white * 0.85)
+        } else if ax_x < 0.12 {
+            mix(c, side, 0.5)
+        } else {
+            c
+        }
     });
 }
 
 fn bird_leg(mb: &mut Mb) {
     let leg = hex(0x5b4a3e);
-    mb.cyl(v(0.0, 0.02, 0.0), v(0.0, -0.3, 0.02), 0.016, 0.012, leg, leg, 5);
-    for a in [-0.5f32, 0.0, 0.5] { mb.cyl(v(0.0, -0.3, 0.02), v(0.08 * a.sin(), -0.3, 0.02 + 0.08 * a.cos()), 0.01, 0.006, leg, leg, 4); }
-    mb.cyl(v(0.0, -0.3, 0.02), v(0.0, -0.3, -0.05), 0.01, 0.006, leg, leg, 4);
+    let knee = v(0.0, -0.11, -0.045);
+    let foot = v(0.0, -0.3, 0.025);
+    mb.cyl(v(0.0, 0.02, 0.0), knee, 0.017, 0.013, leg, leg, 5);
+    mb.cyl(knee, foot, 0.013, 0.011, leg, leg, 5);
+    for a in [-0.5f32, 0.0, 0.5] { mb.cyl(foot, foot + v(0.08 * a.sin(), 0.0, 0.08 * a.cos()), 0.01, 0.006, leg, leg, 4); }
+    mb.cyl(foot, foot + v(0.0, 0.0, -0.06), 0.01, 0.006, leg, leg, 4);
 }
 
 fn init_meshes(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
@@ -280,6 +322,7 @@ fn init_meshes(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
         rabbit_head: build_mesh(&mut meshes, rabbit_head),
         rabbit_ear: build_mesh(&mut meshes, rabbit_ear),
         rabbit_hind: build_mesh(&mut meshes, rabbit_hind),
+        rabbit_foot: build_mesh(&mut meshes, rabbit_foot),
         rabbit_front: build_mesh(&mut meshes, rabbit_front),
         bird_body: [build_mesh(&mut meshes, |m| bird_body(m, 0)), build_mesh(&mut meshes, |m| bird_body(m, 1))],
         bird_head: [build_mesh(&mut meshes, |m| bird_head(m, 0)), build_mesh(&mut meshes, |m| bird_head(m, 1))],
@@ -293,14 +336,14 @@ fn spawn(commands: &mut Commands, wm: &WildMeshes, m: &Models, kind: Kind, id: u
     let part = |commands: &mut Commands, h: &Handle<Mesh>, pos: Vec3, parent: Entity| {
         commands.spawn((Mesh3d(h.clone()), MeshMaterial3d(m.white.clone()), Transform::from_translation(pos), ChildOf(parent))).id()
     };
-    let (base, blob) = match kind {
-        Kind::Deer => (DEER_SIZE, Vec3::new(0.32, 1.0, 1.0)),
-        Kind::Rabbit => (RABBIT_SIZE, Vec3::new(0.35, 1.0, 0.6)),
-        Kind::Bird => (BIRD_SIZE, Vec3::new(0.25, 1.0, 0.35)),
+    let (base, blob_base) = match kind {
+        Kind::Deer => (DEER_SIZE, Vec3::new(0.28, 1.0, 0.9)),
+        Kind::Rabbit => (RABBIT_SIZE, Vec3::new(0.3, 1.0, 0.52)),
+        Kind::Bird => (BIRD_SIZE, Vec3::new(0.22, 1.0, 0.3)),
     };
     let size = base * (0.9 + 0.2 * hash(id));
     let root = commands.spawn((at.with_scale(Vec3::splat(size)), Visibility::Inherited)).id();
-    commands.spawn((Mesh3d(m.blob.clone()), MeshMaterial3d(m.blob_mat.clone()), Transform::from_xyz(0.0, 0.03, 0.0).with_scale(blob), ChildOf(root)));
+    let blob = commands.spawn((Mesh3d(m.blob.clone()), MeshMaterial3d(m.blob_mat.clone()), Transform::from_xyz(0.0, 0.03, 0.0).with_scale(blob_base), bevy::light::NotShadowCaster, ChildOf(root))).id();
     let mut parts = [Entity::PLACEHOLDER; 14];
     let body = commands.spawn((Transform::default(), Visibility::Inherited, ChildOf(root))).id();
     parts[0] = body;
@@ -324,6 +367,7 @@ fn spawn(commands: &mut Commands, wm: &WildMeshes, m: &Models, kind: Kind, id: u
                 parts[2 + k] = part(commands, &wm.rabbit_ear, R_EAR * Vec3::new(s, 1.0, 1.0), parts[1]);
                 parts[4 + k] = part(commands, &wm.rabbit_hind, R_HIND[k], body);
                 parts[6 + k] = part(commands, &wm.rabbit_front, R_FRONT[k], body);
+                parts[8 + k] = part(commands, &wm.rabbit_foot, v(0.0, -0.15, -0.02), parts[4 + k]);
             }
         }
         Kind::Bird => {
@@ -337,9 +381,10 @@ fn spawn(commands: &mut Commands, wm: &WildMeshes, m: &Models, kind: Kind, id: u
             }
         }
     }
+    let init_yaw = at.rotation.to_euler(EulerRot::YXZ).0;
     commands.entity(root).insert(Beast {
-        kind, size, parts, phase: hash(id ^ 77), moving: 0.0, gait: Vec3::X, speed: 0.0, last: None,
-        alt: 0.0, flap: 0.0, feed: 0.0, rest: 0.0, down: 0.0, seed: hash(id ^ 0xbeef) * 100.0,
+        kind, size, blob, blob_base, parts, phase: hash(id ^ 77), moving: 0.0, gait: Vec3::X, speed: 0.0, last: None,
+        alt: 0.0, flap: 0.0, feed: 0.0, rest: 0.0, down: 0.0, bank: 0.0, last_yaw: init_yaw, seed: hash(id ^ 0xbeef) * 100.0,
     });
     root
 }
@@ -371,20 +416,21 @@ fn carcass_key(c: &sim::wildlife::Carcass) -> u64 {
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn drive(
-    mut commands: Commands, sim: Res<Sim>, time: Res<Time>, clock: Option<Res<crate::sim_driver::SimClock>>,
+    mut commands: Commands, sim: Res<Sim>, time: Res<Time>, render: Res<super::RenderClock>, clock: Option<Res<crate::sim_driver::SimClock>>,
     meshes: Option<Res<WildMeshes>>, models: Option<Res<Models>>, mut epoch: Local<Option<u64>>,
     mut beasts: Query<(Entity, &mut Beast, &mut Transform, &mut Visibility, Option<&mut WolfTrack>, Option<&Wild>, Option<&Carcass>, Option<&GalleryBeast>)>,
     mut parts: Query<&mut Transform, Without<Beast>>,
 ) {
     let _p = ::sim::prof::scope("game/wildlife");
     let (Some(wm), Some(m)) = (meshes, models) else { return };
-    let (s, wl, dt, t) = (&sim.0, &sim.0.wildlife, time.delta_secs().clamp(1e-4, 0.1), time.elapsed_secs());
+    let (s, wl, raw_dt) = (&sim.0, &sim.0.wildlife, time.delta_secs().clamp(1e-4, 0.1));
     let fresh = *epoch != Some(s.instance);
     *epoch = Some(s.instance);
     let smoothing = clock.as_ref().map_or(1.0, |c| c.speed.smoothing());
     let now = clock.as_ref().map_or(s.time_days, |c| c.render_days(s.time_days));
     let (mut seen, mut seen_dead) = (Vec::with_capacity(wl.animals.len()), Vec::with_capacity(wl.carcasses.len()));
     for (e, mut b, mut tr, mut vis, track, wild, carcass, gallery) in &mut beasts {
+        let (t, dt) = if gallery.is_some() { (time.elapsed_secs(), raw_dt) } else { (render.0, render.1) };
         let (speed, doing, dead, alt) = if let Some(g) = gallery {
             (g.speed, g.doing, g.dead, Some(g.alt))
         } else if fresh {
@@ -398,13 +444,21 @@ fn drive(
         } else if let (Some(&Wild(id)), Some(mut track)) = (wild, track) {
             let Some(a) = wl.get(id) else { commands.entity(e).despawn(); continue; };
             seen.push(id);
-            let (xz, going) = track.advance(s, &a.track, a.pos, 60.0, 6.0, now, dt, smoothing);
+            let (xz, going) = track.advance(s, &a.track, a.pos, 60.0, 6.0, now, dt.max(1e-4), smoothing);
             tr.translation = ground_pt(s, xz);
-            let raw = b.last.map_or(0.0, |l| l.distance(xz) / dt);
-            b.last = Some(xz);
-            b.speed += (raw - b.speed) * crate::sim_driver::ease_k(dt, 6.0, smoothing);
-            let want = Quat::from_rotation_y(going.map_or(a.heading, |d| d.x.atan2(d.y)));
-            tr.rotation = tr.rotation.slerp(want, crate::sim_driver::ease_k(dt, 8.0, smoothing));
+            if dt > 0.0 {
+                let dist = b.last.map_or(0.0, |l| l.distance(xz));
+                b.last = Some(xz);
+                let raw = if dist < 6.0 { dist / dt } else { 0.0 };
+                b.speed += (raw - b.speed) * crate::sim_driver::ease_k(dt, 6.0, smoothing);
+                let yaw = going.map_or(a.heading, |d| d.x.atan2(d.y));
+                let dyaw = (yaw - b.last_yaw + PI).rem_euclid(TAU) - PI;
+                b.last_yaw = yaw;
+                let want_bank = if b.kind == Kind::Bird && b.alt > 0.2 { (-dyaw / dt.max(1e-3) * 0.22).clamp(-0.55, 0.55) } else { 0.0 };
+                b.bank += (want_bank - b.bank) * (1.0 - (-dt * 5.0).exp());
+                let tilt = if b.kind != Kind::Bird { terrain_slope(&s.height, xz, yaw) } else { Quat::from_rotation_z(b.bank) };
+                tr.rotation = tr.rotation.slerp(Quat::from_rotation_y(yaw) * tilt, crate::sim_driver::ease_k(dt, 8.0, smoothing));
+            }
             (b.speed, a.doing, false, None)
         } else { continue; };
         if gallery.is_none() {
@@ -485,6 +539,7 @@ fn animate(b: &mut Beast, speed: f32, doing: Doing, dead: bool, alt: Option<f32>
                 set(2 + k, Transform::from_translation(R_EAR * Vec3::new(s, 1.0, 1.0)).with_rotation(Quat::from_rotation_z(-0.12 * s) * pose.ears[k]));
                 set(4 + k, Transform::from_translation(R_HIND[k]).with_rotation(ax(pose.hind[k])));
                 set(6 + k, Transform::from_translation(R_FRONT[k]).with_rotation(ax(pose.front[k])));
+                set(8 + k, Transform::from_xyz(0.0, -0.15, -0.02).with_rotation(ax((-pose.hind[k] * 0.65).clamp(-0.55, 0.55))));
             }
         }
         Kind::Bird => {
@@ -505,9 +560,14 @@ fn animate(b: &mut Beast, speed: f32, doing: Doing, dead: bool, alt: Option<f32>
             set(0, pose.body);
             set(1, Transform::from_translation(B_HEAD).with_rotation(pose.head));
             set(2, Transform::from_translation(B_TAIL).with_rotation(pose.tail));
+            let wing_scale = Vec3::new(1.0 + 0.48 * air, 1.0, 1.0 + 0.16 * air);
             for k in 0..2 {
-                set(3 + k, Transform::from_translation(B_WINGS[k]).with_rotation(pose.wings[k]));
+                set(3 + k, Transform::from_translation(B_WINGS[k]).with_rotation(pose.wings[k]).with_scale(wing_scale));
                 set(5 + k, Transform::from_translation(B_LEGS[k]).with_rotation(ax(pose.legs[k])));
+            }
+            if let Ok(mut bt) = parts.get_mut(b.blob) {
+                let s = (1.0 - b.alt / FLY_HEIGHT).clamp(0.0, 1.0) * (1.0 - air * 0.7);
+                bt.scale = b.blob_base * s;
             }
         }
     }
@@ -562,14 +622,14 @@ fn deer_gait(b: &Beast, speed: f32, tt: f32) -> DeerPose {
 
 fn deer_graze(tt: f32) -> DeerPose {
     let up = smooth01(0.78, 0.9, (tt * 0.45).sin() * 0.5 + 0.5);
-    let body = Transform::from_xyz(0.0, -0.06 * (1.0 - up), 0.0).with_rotation(ax(0.15 * (1.0 - up)));
+    let body = Transform::from_xyz(0.0, -0.14 * (1.0 - up), 0.0).with_rotation(ax(0.28 * (1.0 - up)));
     let mut feet = D_LEGS.map(|p| Vec2::new(0.0, p.z));
-    feet[0].y += 0.1;
-    feet[1].y += 0.04;
+    feet[0].y += 0.22 * (1.0 - up);
+    feet[1].y -= 0.08 * (1.0 - up);
     DeerPose {
         body,
-        neck: Quat::from_rotation_y(up * (tt * 0.5).sin() * 0.5) * ax(1.85 * (1.0 - up) - 0.05 * up),
-        head: ax(-0.55 * (1.0 - up) + (tt * 5.0).sin() * 0.06 * (1.0 - up) + 0.12 * up) * Quat::from_rotation_z((tt * 4.0).sin() * 0.04 * up),
+        neck: Quat::from_rotation_y(up * (tt * 0.5).sin() * 0.5) * ax(1.78 * (1.0 - up) - 0.05 * up),
+        head: ax(-0.34 * (1.0 - up) + (tt * 5.0).sin() * 0.06 * (1.0 - up) + 0.12 * up) * Quat::from_rotation_z((tt * 4.0).sin() * 0.04 * up),
         tail: Quat::from_rotation_z((tt * 2.5).sin() * 0.2),
         ears: [ear_flick(tt, 0), ear_flick(tt, 1)],
         legs: deer_legs(body, feet),
@@ -583,17 +643,25 @@ fn deer_lie(tt: f32) -> DeerPose {
         head: ax(0.2) * Quat::from_rotation_z((tt * 3.5).sin() * 0.04),
         tail: Quat::IDENTITY,
         ears: [ear_flick(tt, 0), ear_flick(tt, 1)],
-        legs: [(-1.25, 2.75), (-1.1, 2.6), (-1.35, 2.75), (-1.2, 2.6)],
+        legs: [(-1.42, 2.82), (-1.28, 2.7), (-1.38, 2.78), (-1.22, 2.62)],
     }
 }
 
 fn deer_down(tt: f32, dead: bool) -> DeerPose {
     let kick = if dead { 0.0 } else { 1.0 };
+    let base = [(-0.32, 0.55), (-0.12, 0.28), (0.30, -0.42), (0.12, -0.22)];
     let legs = std::array::from_fn(|k| {
-        let w = (tt * 9.0 + k as f32 * 1.7).sin() * 0.35 * kick;
-        (0.3 + w + if k < 2 { -0.4 } else { 0.2 }, -0.3 - w * 0.5)
+        let w = (tt * 9.0 + k as f32 * 1.7).sin() * 0.26 * kick;
+        (base[k].0 + w, base[k].1 - w * 0.4)
     });
-    DeerPose { body: on_side(D_CENTRE, 0.17), neck: ax(-0.5 + 0.15 * kick * (tt * 6.0).sin()), head: ax(0.3), tail: Quat::IDENTITY, ears: [ax(-0.6); 2], legs }
+    DeerPose {
+        body: on_side(D_CENTRE, 0.15),
+        neck: Quat::from_rotation_y(0.24 + 0.12 * kick * (tt * 6.0).sin()) * ax(0.42),
+        head: Quat::from_rotation_y(0.15) * ax(0.14),
+        tail: Quat::IDENTITY,
+        ears: [ax(-0.6); 2],
+        legs,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -661,7 +729,7 @@ impl BirdPose {
     }
 }
 
-fn folded() -> [Quat; 2] { [-1.0f32, 1.0].map(|s| Quat::from_rotation_y(s * 1.45) * ax(-0.08) * Quat::from_rotation_z(s * 0.1)) }
+fn folded() -> [Quat; 2] { [-1.0f32, 1.0].map(|s| Quat::from_rotation_y(s * 1.42) * ax(0.12) * Quat::from_rotation_z(-s * 0.28)) }
 
 fn glance(tt: f32, rate: f32, reach: f32) -> Quat {
     let (n, f) = ((tt * rate).floor(), smooth01(0.0, 0.12, (tt * rate).fract()));
@@ -692,7 +760,7 @@ fn bird_perch(tt: f32) -> BirdPose {
 fn bird_fly(flap: f32, glide: bool, tt: f32) -> BirdPose {
     let a = if glide { 0.12 + 0.06 * (tt * 3.0).sin() } else { 0.85 * (TAU * flap).sin() + 0.1 };
     let wings = [-1.0f32, 1.0].map(|s| Quat::from_rotation_z(s * a) * ax(0.1 * (TAU * flap).cos()));
-    BirdPose { body: Transform::from_xyz(0.0, if glide { 0.0 } else { -0.06 * (TAU * flap).sin() }, 0.0).with_rotation(ax(-0.05)), head: ax(-0.1), tail: ax(0.1), wings, legs: [1.3; 2] }
+    BirdPose { body: Transform::from_xyz(0.0, if glide { 0.0 } else { -0.06 * (TAU * flap).sin() }, 0.0).with_rotation(ax(-0.05)), head: ax(-0.1), tail: ax(0.1), wings, legs: [1.55; 2] }
 }
 
 fn bird_down() -> BirdPose {

@@ -111,9 +111,15 @@ pub fn pose_of(sim: &SimState, ag: &Agent, moving: bool) -> Pose {
         },
         Task::Work { kind: WorkKind::Build | WorkKind::Dam | WorkKind::Gate, .. } => Pose::Work,
         Task::Work { kind: WorkKind::Mend, .. } => Pose::Mend,
-        Task::Work { kind: WorkKind::Dig, .. } | Task::Plant { .. } => Pose::Dig,
-        Task::Seed { .. } => Pose::Forage,
+        Task::Work { kind: WorkKind::Dig, .. } => Pose::Dig,
         Task::Watch { .. } => Pose::Watch,
+        Task::Farm { job, .. } => match job {
+            sim::agents::FarmJob::FetchMud { .. }
+            | sim::agents::FarmJob::Deposit { .. }
+            | sim::agents::FarmJob::Plant { from: Some(_), .. } => Pose::Handle,
+            sim::agents::FarmJob::Plant { from: None, .. } => Pose::Dig,
+            sim::agents::FarmJob::Gather { .. } | sim::agents::FarmJob::Tend { .. } => Pose::Forage,
+        },
         _ if in_water => Pose::Swim,
         Task::Move { .. } | Task::Raft { leg: 2 | 4, .. } => Pose::Handle,
         Task::Raft { .. } => Pose::Swim,
@@ -157,8 +163,12 @@ pub fn facing_of(sim: &SimState, ag: &Agent) -> Option<f32> {
     if let Some(&(n, _)) = ag.path.as_ref().and_then(|p| p.steps.first()) {
         return toward((n.0 as f32 + 0.5, n.1 as f32 + 0.5));
     }
+    let building = |id| sim.buildings.building(id).and_then(|b| {
+        let (w, h) = b.kind.spec().footprint;
+        toward((b.pos.0 as f32 + w as f32 / 2.0, b.pos.1 as f32 + h as f32 / 2.0))
+    });
     match &ag.task {
-        Task::Collect { target, .. } | Task::Seed { target, .. } => {
+        Task::Collect { target, .. } => {
             sim.resources.get(*target).and_then(|r| {
                 let (mut x, mut z) = (r.cell.0 as f32 + 0.5, r.cell.1 as f32 + 0.5);
                 if r.kind.is_felled() && r.has_yield() {
@@ -169,11 +179,15 @@ pub fn facing_of(sim: &SimState, ag: &Agent) -> Option<f32> {
                 toward((x, z))
             })
         }
-        Task::Work { cell: Some(c), .. } | Task::Plant { cell: c, .. } => toward((c.0 as f32 + 0.5, c.1 as f32 + 0.5)),
-        Task::Work { site, .. } => sim.buildings.building(*site).and_then(|b| {
-            let (w, h) = b.kind.spec().footprint;
-            toward((b.pos.0 as f32 + w as f32 / 2.0, b.pos.1 as f32 + h as f32 / 2.0))
-        }),
+        Task::Work { cell: Some(c), .. } => toward((c.0 as f32 + 0.5, c.1 as f32 + 0.5)),
+        Task::Work { site, .. } => building(*site),
+        Task::Farm { seedbed, job, .. } => match job {
+            sim::agents::FarmJob::Plant { cell, from: None, .. } | sim::agents::FarmJob::Tend { cell, .. } => toward((cell.0 as f32 + 0.5, cell.1 as f32 + 0.5)),
+            sim::agents::FarmJob::Gather { target, .. } => sim.resources.get(*target).and_then(|r| toward((r.cell.0 as f32 + 0.5, r.cell.1 as f32 + 0.5))),
+            sim::agents::FarmJob::Deposit { .. } => building(*seedbed),
+            sim::agents::FarmJob::Plant { from: Some(sb), .. } => building(*sb),
+            sim::agents::FarmJob::FetchMud { .. } => None,
+        },
         _ => None,
     }
 }

@@ -35,7 +35,6 @@ pub const MUD_DARK: Rgb = rgb(0x4D3520);
 pub const MUD_WET: Rgb = rgb(0x3A2818);
 pub const LEAF: Rgb = rgb(0x5E9E45);
 pub const LEAF_LIGHT: Rgb = rgb(0x8CC063);
-pub const MARKER_LEAF: Rgb = rgb(0xE8752A);
 pub const DECAY: Rgb = rgb(0x6E665C);
 
 pub const fn pack(c: Rgb) -> u32 {

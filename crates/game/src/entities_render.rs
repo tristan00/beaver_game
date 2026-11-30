@@ -1,5 +1,6 @@
 mod deposits;
 mod effects;
+mod fields;
 mod gallery;
 mod islands;
 mod meshgen;
@@ -65,13 +66,13 @@ impl Plugin for EntitiesRenderPlugin {
                 (
                     update_clock, sim_sync::sync_sim_beavers, sim_sync::sync_bodies,
                     sim_sync::sync_sim_resources, sim_sync::sync_sim_buildings, sim_sync::sync_sim_dams,
-                    sim_sync::sync_dam_ghosts, sim_sync::sync_ground_goods,
+                    sim_sync::sync_dam_ghosts, sim_sync::sync_ground_goods, fields::sync_sim_fields,
                     gallery::spawn_gallery, gallery::shuffle_gallery, gallery::select_home, gallery::select_debug,
                     attach_rigs, animate_beavers, canopy_key, update_tree_lod, update_structure_lod, sway_trees, topple_trees,
                 ).chain().after(crate::terrain_render::update_season),
             )
             .add_systems(Update, (effects::grow, effects::puffs, effects::falls).chain().after(topple_trees))
-            .add_systems(Update, update_plant_season.after(update_tree_lod))
+            .add_systems(Update, (update_plant_season, hide_flora_under_ecology).chain().after(update_tree_lod))
             .add_systems(Update, (raft_landing::sync_locks, raft_landing::sync_rafts, raft_landing::animate_locks).chain().after(sim_sync::sync_sim_dams));
     }
 }
@@ -109,13 +110,15 @@ struct Models {
     rot: [Handle<StandardMaterial>; 2],
     trees: Vec<Handle<Mesh>>,
     cutaway_trees: Vec<Handle<Mesh>>,
-    snag: Handle<Mesh>,
+    snags: [[Handle<Mesh>; 2]; 2],
     body: Handle<Mesh>,
     head: Handle<Mesh>,
+    ear: Handle<Mesh>,
     tail: Handle<Mesh>,
     upper: [Handle<Mesh>; 2],
     lower: [Handle<Mesh>; 2],
     lids: Handle<Mesh>,
+    droop: Handle<Mesh>,
     chips: Handle<Mesh>,
     dig_clods: Handle<Mesh>,
     forage_bits: Handle<Mesh>,
@@ -129,15 +132,16 @@ struct Models {
     pebble_heaps: Vec<Handle<Mesh>>,
     gravel_bars: Vec<Handle<Mesh>>,
     boulders: Vec<Handle<Mesh>>,
-    mud_heap: Handle<Mesh>,
+    mud_heaps: [Handle<Mesh>; 3],
     river_mud: Handle<Mesh>,
     wet: Handle<StandardMaterial>,
+    damp: Handle<StandardMaterial>,
     far: Handle<Mesh>,
     wake: Handle<Mesh>,
     blob: Handle<Mesh>,
     structs: HashMap<(sim::buildings::BuildingKind, u8, u8, bool), Handle<Mesh>>,
     reinforcements: HashMap<(sim::buildings::BuildingKind, bool), Handle<Mesh>>,
-    dams: HashMap<(u8, u32, u32, structures::DamStage, bool, bool), Handle<Mesh>>,
+    dams: HashMap<(u8, u32, u32, structures::DamStage, bool, u8, bool), Handle<Mesh>>,
     gate_frame: Handle<Mesh>,
     basin_rim: Handle<Mesh>,
 }
@@ -162,10 +166,13 @@ struct TreeLod { species: sim::trees::Tree, lod: u8, season: Season, cutaway: bo
 pub(super) struct BuildingLod { pub kind: sim::buildings::BuildingKind, pub stage: u8, pub look_bits: u8, pub far: bool }
 
 #[derive(Component)]
-pub(super) struct DamLod { pub steps: u8, pub len: u32, pub variant: u32, pub stage: structures::DamStage, pub faced: bool, pub far: bool }
+pub(super) struct DamLod { pub steps: u8, pub len: u32, pub variant: u32, pub stage: structures::DamStage, pub faced: bool, pub season: u8, pub far: bool }
 
 #[derive(Component)]
-struct PlantLook { plant: sim::plants::Plant, season: Season }
+struct PlantLook { plant: sim::plants::Plant, season: Season, base_rot: Quat, base_y: f32 }
+
+#[derive(Component)]
+pub(super) struct SnagLook { pub variant: usize, pub winter: bool }
 
 #[derive(Component)]
 struct FelledLook { species: sim::trees::Tree, season: Season, logs: u8, branches: bool, snag: bool }
@@ -221,9 +228,9 @@ impl Default for Look {
 
 #[derive(Component)]
 pub(crate) struct BeaverRig {
-    body: Entity, body_mesh: Entity, far: Entity, parts: [Entity; 6], lowers: [Entity; 4],
+    body: Entity, body_mesh: Entity, far: Entity, parts: [Entity; 6], lowers: [Entity; 4], ears: [Entity; 2],
     mouth: Entity, paws: Entity, lids: Entity, chips: Entity, grey: Entity, wake: Entity, blob: Entity,
-    from: Rig, last_rig: Rig, cur: Pose, blend: f32, pose_t: f32, near: bool, wet_mat: bool, init: bool,
+    from: Rig, last_rig: Rig, cur: Pose, blend: f32, pose_t: f32, near: bool, wet_mat: bool, init: bool, lids_droop: bool,
     shown: (Option<sim::buildings::Good>, Option<sim::buildings::Good>),
     fx_kind: u8,
     stride: f32, speed: f32, last_pos: Option<Vec3>,
@@ -236,13 +243,13 @@ pub fn age_scale_days(age_days: f32) -> f32 {
 }
 
 fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let tint = |m: &mut Assets<StandardMaterial>, r: f32, g: f32, b: f32| {
-        m.add(StandardMaterial { base_color: Color::linear_rgb(ENTITY_GAIN * r, ENTITY_GAIN * g, ENTITY_GAIN * b), perceptual_roughness: 1.0, reflectance: 0.0, ..default() })
+    let tint = |m: &mut Assets<StandardMaterial>, r: f32, g: f32, b: f32, rough: f32, refl: f32| {
+        m.add(StandardMaterial { base_color: Color::linear_rgb(ENTITY_GAIN * r, ENTITY_GAIN * g, ENTITY_GAIN * b), perceptual_roughness: rough, reflectance: refl, ..default() })
     };
     let blend = |m: &mut Assets<StandardMaterial>, c: Color| m.add(StandardMaterial { base_color: c, alpha_mode: AlphaMode::Blend, unlit: true, ..default() });
-    let white = tint(&mut materials, 1.0, 1.0, 1.0);
+    let white = tint(&mut materials, 1.0, 1.0, 1.0, 0.86, 0.14);
     let fur: [[[Handle<StandardMaterial>; 5]; 5]; 2] = std::array::from_fn(|wet| {
-        let (gain, rough, refl) = if wet == 1 { (0.84, 0.42, 0.25) } else { (1.0, 1.0, 0.0) };
+        let (gain, rough, refl) = if wet == 1 { (0.84, 0.40, 0.26) } else { (1.0, 0.94, 0.06) };
         std::array::from_fn(|si| {
             let shade = si as f32 * 0.5 - 1.0;
             std::array::from_fn(|wi| {
@@ -257,24 +264,27 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
             })
         })
     });
-    let tree_tints = [[1.0, 1.0, 1.0], [0.86, 0.96, 0.84], [1.05, 0.95, 0.80], [0.80, 0.88, 0.86]].map(|[r, g, b]| tint(&mut materials, r, g, b));
-    let old_tree = tint(&mut materials, 0.86, 0.90, 0.82);
-    let blob_mat = blend(&mut materials, Color::srgba(0.42, 0.353, 0.541, 0.40));
-    let wake_mat = blend(&mut materials, Color::srgba(0.95, 1.0, 0.98, 0.55));
-    let wear = [[0.86, 0.84, 0.8], [0.72, 0.7, 0.66], [0.58, 0.56, 0.54]].map(|[r, g, b]| tint(&mut materials, r, g, b));
-    let rot = [[0.84, 0.86, 0.66], [0.56, 0.6, 0.42]].map(|[r, g, b]| tint(&mut materials, r, g, b));
-    let wet = materials.add(StandardMaterial { base_color: Color::linear_rgb(ENTITY_GAIN, ENTITY_GAIN, ENTITY_GAIN), perceptual_roughness: 0.32, reflectance: 0.3, ..default() });
+    let tree_tints = [[1.0, 1.0, 1.0], [0.86, 0.96, 0.84], [1.05, 0.95, 0.80], [0.80, 0.88, 0.86]].map(|[r, g, b]| tint(&mut materials, r, g, b, 0.90, 0.08));
+    let old_tree = tint(&mut materials, 0.86, 0.90, 0.82, 0.90, 0.08);
+    let blob_mat = blend(&mut materials, Color::srgba(0.28, 0.24, 0.36, 0.10));
+    let wake_mat = blend(&mut materials, Color::srgba(0.88, 0.96, 0.98, 0.34));
+    let wear = [[0.86, 0.84, 0.8], [0.72, 0.7, 0.66], [0.58, 0.56, 0.54]].map(|[r, g, b]| tint(&mut materials, r, g, b, 0.90, 0.08));
+    let rot = [[0.84, 0.86, 0.66], [0.56, 0.6, 0.42]].map(|[r, g, b]| tint(&mut materials, r, g, b, 0.92, 0.06));
+    let wet = materials.add(StandardMaterial { base_color: Color::linear_rgb(ENTITY_GAIN, ENTITY_GAIN, ENTITY_GAIN), perceptual_roughness: 0.36, reflectance: 0.26, ..default() });
+    let damp = materials.add(StandardMaterial { base_color: Color::linear_rgb(ENTITY_GAIN, ENTITY_GAIN, ENTITY_GAIN), perceptual_roughness: 0.74, reflectance: 0.10, ..default() });
     let trees = sim::trees::Tree::all().flat_map(|sp| Season::all().flat_map(move |s| (0..3u8).map(move |l| (sp, s, l)))).map(|(sp, s, l)| meshes.add(trees::tree_mesh(sp, s, l))).collect();
     commands.insert_resource(Models {
-        white, fur, tree_tints, old_tree, blob_mat, wake_mat, wear, rot, wet, trees,
+        white, fur, tree_tints, old_tree, blob_mat, wake_mat, wear, rot, wet, damp, trees,
         cutaway_trees: sim::trees::Tree::all().map(|sp| meshes.add(trees::tree_cutaway_mesh(sp))).collect(),
-        snag: meshes.add(trees::snag_mesh()),
+        snags: [[meshes.add(trees::snag_mesh(0, false)), meshes.add(trees::snag_mesh(1, false))], [meshes.add(trees::snag_mesh(0, true)), meshes.add(trees::snag_mesh(1, true))]],
         body: build_mesh(&mut meshes, models::beaver_body),
         head: build_mesh(&mut meshes, models::beaver_head),
+        ear: build_mesh(&mut meshes, models::beaver_ear),
         tail: build_mesh(&mut meshes, models::beaver_tail),
         upper: [build_mesh(&mut meshes, |m| models::beaver_upper(m, true)), build_mesh(&mut meshes, |m| models::beaver_upper(m, false))],
         lower: [build_mesh(&mut meshes, |m| models::beaver_lower(m, true)), build_mesh(&mut meshes, |m| models::beaver_lower(m, false))],
         lids: build_mesh(&mut meshes, models::beaver_lids),
+        droop: build_mesh(&mut meshes, models::beaver_droop),
         chips: build_mesh(&mut meshes, models::gnaw_chips),
         dig_clods: build_mesh(&mut meshes, models::dig_clods),
         forage_bits: build_mesh(&mut meshes, models::forage_bits),
@@ -291,7 +301,7 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
         pebble_heaps: (1..=4).map(|q| meshes.add(deposits::pebble_heap_mesh(q))).collect(),
         gravel_bars: (1..=4).map(|q| meshes.add(deposits::gravel_bar_mesh(q))).collect(),
         boulders: (0..deposits::BOULDER_VARIANTS).map(|v| meshes.add(deposits::boulder_mesh(v))).collect(),
-        mud_heap: meshes.add(deposits::mud_heap_mesh()),
+        mud_heaps: [0, 1, 2].map(|v| meshes.add(deposits::mud_heap_mesh(v))),
         river_mud: meshes.add(deposits::river_mud_mesh()),
         structs: HashMap::new(),
         reinforcements: HashMap::new(),
@@ -323,6 +333,7 @@ fn attach_rigs(mut commands: Commands, models: Option<Res<Models>>, q: Query<(En
         let body = commands.spawn((Transform::default(), Visibility::Inherited, ChildOf(root))).id();
         let body_mesh = commands.spawn((target, Mesh3d(m.body.clone()), MeshMaterial3d(w.clone()), Transform::default(), ChildOf(body))).id();
         let head = commands.spawn((target, Mesh3d(m.head.clone()), MeshMaterial3d(w.clone()), Transform::from_translation(models::HEAD_PIVOT), ChildOf(body))).id();
+        let ears = [-1.0f32, 1.0].map(|s| commands.spawn((target, Mesh3d(m.ear.clone()), MeshMaterial3d(w.clone()), Transform::from_translation(models::EAR_PIVOT * Vec3::new(s, 1.0, 1.0)), ChildOf(head))).id());
         let tail = commands.spawn((target, Mesh3d(m.tail.clone()), MeshMaterial3d(tail_mat), Transform::from_translation(models::TAIL_PIVOT), ChildOf(body))).id();
         let mut uppers = [Entity::PLACEHOLDER; 4];
         let mut lowers = [Entity::PLACEHOLDER; 4];
@@ -333,16 +344,16 @@ fn attach_rigs(mut commands: Commands, models: Option<Res<Models>>, q: Query<(En
         }
         let paws = commands.spawn((Mesh3d(m.paw_loads[0].clone()), MeshMaterial3d(m.white.clone()), Transform::from_translation(models::CHEST_HOLD), Visibility::Hidden, ChildOf(body))).id();
         let mouth = commands.spawn((Mesh3d(m.loads[0].clone()), MeshMaterial3d(m.white.clone()), Transform::from_translation(models::MOUTH), Visibility::Hidden, ChildOf(head))).id();
-        let lids = commands.spawn((Mesh3d(m.lids.clone()), MeshMaterial3d(w.clone()), Transform::default(), Visibility::Hidden, ChildOf(head))).id();
-        let chips = commands.spawn((Mesh3d(m.chips.clone()), MeshMaterial3d(m.white.clone()), Transform::default(), Visibility::Hidden, ChildOf(root))).id();
+        let lids = commands.spawn((Mesh3d(m.lids.clone()), MeshMaterial3d(w.clone()), Transform::from_translation(models::EYE_PIVOT), Visibility::Hidden, ChildOf(head))).id();
+        let chips = commands.spawn((Mesh3d(m.chips.clone()), MeshMaterial3d(m.white.clone()), Transform::default(), Visibility::Hidden, bevy::light::NotShadowCaster, ChildOf(root))).id();
         let grey = commands.spawn((Mesh3d(m.grey.clone()), MeshMaterial3d(m.white.clone()), Transform::default(), Visibility::Hidden, ChildOf(head))).id();
         let far = commands.spawn((target, Mesh3d(m.far.clone()), MeshMaterial3d(w), Transform::default(), Visibility::Hidden, ChildOf(root))).id();
-        let wake = commands.spawn((Mesh3d(m.wake.clone()), MeshMaterial3d(m.wake_mat.clone()), Transform::from_xyz(0.0, 0.04, 1.15), Visibility::Hidden, ChildOf(root))).id();
-        let blob = commands.spawn((Mesh3d(m.blob.clone()), MeshMaterial3d(m.blob_mat.clone()), Transform::from_xyz(0.0, 0.05, 0.0), ChildOf(root))).id();
+        let wake = commands.spawn((Mesh3d(m.wake.clone()), MeshMaterial3d(m.wake_mat.clone()), Transform::from_xyz(0.0, 0.02, 0.88), Visibility::Hidden, bevy::light::NotShadowCaster, ChildOf(root))).id();
+        let blob = commands.spawn((Mesh3d(m.blob.clone()), MeshMaterial3d(m.blob_mat.clone()), Transform::from_xyz(0.0, 0.03, 0.0), bevy::light::NotShadowCaster, ChildOf(root))).id();
         commands.entity(root).insert(BeaverRig {
-            body, body_mesh, far, parts: [head, tail, uppers[0], uppers[1], uppers[2], uppers[3]], lowers,
+            body, body_mesh, far, parts: [head, tail, uppers[0], uppers[1], uppers[2], uppers[3]], lowers, ears,
             mouth, paws, lids, chips, grey, wake, blob,
-            from: Rig::rest(), last_rig: Rig::rest(), cur: sprite.pose, blend: 1.0, pose_t: 0.0, near: true, wet_mat: sprite.wet, init: false, shown: (None, None), fx_kind: 0,
+            from: Rig::rest(), last_rig: Rig::rest(), cur: sprite.pose, blend: 1.0, pose_t: 0.0, near: true, wet_mat: sprite.wet, init: false, lids_droop: false, shown: (None, None), fx_kind: 0,
             stride: sprite.id as f32 * 1.7, speed: 0.0, last_pos: None,
         });
     }
@@ -411,9 +422,9 @@ fn sit_rig(lean: f32, br: f32) -> Rig {
     let rx = Quat::from_rotation_x;
     let mut s = Rig::rest();
     s.pivot_body(HIPS, rx(lean));
-    s.parts[0].0.y += 0.04 + 0.01 * br;
+    s.parts[0].0.y += -0.02 + 0.01 * br;
     s.parts[2].1 = rx(-lean + TAIL_DOWN + 0.1);
-    s.plant_hind_at(0.02, 0.12);
+    s.plant_hind_at(0.02, -0.14);
     s.knees[0] = -0.55;
     s.knees[1] = -0.55;
     s.squash = Vec3::new(0.98, 1.03, 0.98);
@@ -497,9 +508,9 @@ fn hug_walk_rig(ph: f32) -> Rig {
     r.parts[0].1 = rz(0.09 * s) * r.parts[0].1;
     r.parts[1].1 = rx(0.42 + 0.05 * (2.0 * ph).sin()) * rz(-0.07 * s);
     r.parts[2].1 = rx(-lean + TAIL_DOWN + 0.1) * ry(0.18 * s);
-    (r.parts[3].1, r.parts[4].1) = (rx(hug + 0.05 * s), rx(hug - 0.05 * s));
+    (r.parts[3].1, r.parts[4].1) = (rx(hug + 0.05 * s) * ry(0.28), rx(hug - 0.05 * s) * ry(-0.28));
     (r.knees[0], r.knees[1]) = (elbow, elbow);
-    let hz = models::LEG_PIVOTS[2].z + 0.10;
+    let hz = models::LEG_PIVOTS[2].z - 0.08;
     let feet = [0.0f32, 0.5].map(|off| {
         let p = (ph / std::f32::consts::TAU + off).rem_euclid(1.0);
         if p < 0.55 {
@@ -510,7 +521,7 @@ fn hug_walk_rig(ph: f32) -> Rig {
         }
     });
     r.plant_hind(feet);
-    r.hold = Rig::paw_tip(hug, elbow) + Vec3::new(0.0, -0.10, 0.04);
+    r.hold = Rig::paw_tip(hug, elbow) + Vec3::new(0.0, -0.08, -0.02);
     r
 }
 
@@ -590,8 +601,15 @@ fn pose_rig(pose: Pose, t: f32, pt: f32, id: f32, g: Gait, look: &Look) -> Rig {
             r.squash = Vec3::new(1.0, 1.0 - 0.03 * c2, 1.0 + 0.03 * c2);
             r.parts[1].1 = rx(0.2 + 0.08 * s);
             r.parts[2].1 = rx(0.38 + TAIL_DOWN) * ry(0.2 * s);
-            (r.parts[3].1, r.parts[4].1, r.parts[5].1, r.parts[6].1) = (rx(-0.85 + 0.55 * s), rx(-0.85 - 0.55 * s), rx(0.25 - 0.55 * s), rx(0.25 + 0.55 * s));
-            r.knees = [-0.55 - 0.25 * s, -0.55 + 0.25 * s, 0.55 + 0.25 * s, 0.55 - 0.25 * s];
+            let mut feet = rest_feet();
+            let cyc = g.phase / std::f32::consts::TAU;
+            for (k, f) in feet.iter_mut().enumerate() {
+                let p = (cyc + [0.0, 0.5, 0.5, 0.0][k]).rem_euclid(1.0);
+                let step = if p < 0.52 { 0.5 - p / 0.52 } else { smooth(0.0, 1.0, (p - 0.52) / 0.48) - 0.5 };
+                f.y += 0.24 * step + if k < 2 { 0.14 } else { -0.02 };
+                f.x = if k < 2 { 0.16 } else { 0.02 } + if p >= 0.52 { 0.12 * (std::f32::consts::PI * (p - 0.52) / 0.48).sin() } else { 0.0 };
+            }
+            r.apply_ik(feet);
         }
         Pose::Work => {
             let k = work_phase(pose, pt, id);
@@ -635,23 +653,30 @@ fn pose_rig(pose: Pose, t: f32, pt: f32, id: f32, g: Gait, look: &Look) -> Rig {
         }
         Pose::Forage => {
             let k = work_phase(pose, pt, id);
-            let (tug, chew) = (window(k, 0.0, 0.32, 0.05), window(k, 0.30, 0.92, 0.07));
-            let yank = (k * 12.0 * std::f32::consts::TAU).sin().max(0.0) * tug;
-            let nib = (k * 28.0 * std::f32::consts::TAU).sin() * chew;
-            let slide = ((k - 0.32) / 0.58).clamp(0.0, 1.0) * 2.0 - 1.0;
-            let lean = 0.26 * tug - 0.18 * yank - 0.82 * chew;
-            r.pivot_body(HIPS, rx(lean));
-            r.parts[0].0 += Vec3::new(0.0, 0.04 * chew + 0.01 * (t * 2.0 + id).sin(), 0.26 * tug - 0.18 * yank - 0.08 * chew);
-            r.squash = Vec3::new(1.0 + 0.04 * yank - 0.02 * chew, 1.0 + 0.04 * chew - 0.05 * yank, 1.0 + 0.06 * tug);
-            r.parts[1].1 = rx(0.45 * tug - 0.22 * yank + 0.62 * chew + 0.12 * nib)
-                * ry(0.32 * slide * chew)
-                * rz(0.14 * slide * chew + 0.18 * yank);
-            r.parts[2].1 = rx(-lean + TAIL_DOWN + 0.12 + 0.28 * tug) * ry(0.16 * slide * chew);
-            let paw_a = -0.60 * tug - 1.25 * chew;
-            (r.parts[3].1, r.parts[4].1) = (rx(paw_a + 0.14 * nib) * ry(0.25 * chew), rx(paw_a - 0.14 * nib) * ry(-0.25 * chew));
-            (r.knees[0], r.knees[1]) = (-0.65 * chew - 0.35 * tug, -0.65 * chew - 0.35 * tug);
-            r.plant_hind_at(0.02, 0.10);
-            r.hold = Vec3::new(0.16 * slide * chew, 0.20 * chew + 0.16 * tug, 1.02 * chew + 0.98 * tug);
+            let reach = window(k, 0.0, 0.36, 0.06);
+            let scoop = window(k, 0.30, 0.56, 0.06);
+            let bundle = window(k, 0.48, 0.90, 0.07);
+            let rake = (k * 10.0 * std::f32::consts::TAU).sin() * reach;
+            let clip = (k * 20.0 * std::f32::consts::TAU).sin().max(0.0) * reach;
+            let turn = (k * 14.0 * std::f32::consts::TAU).sin() * bundle;
+            let nib = (k * 26.0 * std::f32::consts::TAU).sin() * bundle;
+            let sit_w = (scoop * 0.65 + bundle).min(1.0);
+            let lean = 0.34 * reach - 0.68 * sit_w;
+            r = sit_rig(lean, (t * 2.2 + id).sin());
+            r.pivot_body(HIPS, ry(0.14 * rake + 0.10 * turn) * rz(0.08 * rake));
+            r.parts[0].0 += Vec3::new(0.0, -0.06 * reach + 0.03 * sit_w, 0.24 * reach - 0.10 * sit_w);
+            r.squash = Vec3::new(1.0 + 0.05 * clip + 0.03 * nib.abs(), 1.0 - 0.06 * clip + 0.04 * sit_w, 1.0 + 0.06 * reach);
+            r.parts[1].1 = rx(0.54 * reach + 0.16 * clip + 0.46 * sit_w + 0.14 * nib)
+                * ry(0.22 * rake + 0.24 * turn)
+                * rz(0.14 * rake + 0.16 * bundle * (k * 4.0 * std::f32::consts::TAU).sin());
+            r.parts[2].1 = rx(-lean + TAIL_DOWN + 0.14 + 0.36 * reach) * ry(0.20 * rake + 0.12 * turn);
+            let pl = (-0.52 + 0.52 * rake) * reach + (-0.92 - 0.38 * scoop) * scoop * (1.0 - bundle) + (-1.18 + 0.18 * turn) * bundle;
+            let pr = (-0.52 - 0.52 * rake) * reach + (-0.92 - 0.38 * scoop) * scoop * (1.0 - bundle) + (-1.18 - 0.18 * turn) * bundle;
+            let tuck = 0.16 * reach + 0.32 * sit_w;
+            (r.parts[3].1, r.parts[4].1) = (rx(pl) * ry(tuck), rx(pr) * ry(-tuck));
+            (r.knees[0], r.knees[1]) = (-0.42 * reach - 0.78 * sit_w, -0.42 * reach - 0.78 * sit_w);
+            let rise = smooth(0.30, 0.52, k);
+            r.hold = Vec3::new(0.08 * turn, 0.14 + 0.24 * rise + 0.03 * nib, 1.04 - 0.20 * rise);
         }
         Pose::Rest => {
             let b = (t * 1.5 + id).sin();
@@ -704,15 +729,17 @@ fn pose_rig(pose: Pose, t: f32, pt: f32, id: f32, g: Gait, look: &Look) -> Rig {
         }
         Pose::Court => {
             let (br, up, nuzzle) = ((t * 1.6 + id).sin(), window((t * 0.25).rem_euclid(1.0), 0.45, 0.85, 0.08), (t * 2.4).sin());
+            let side = if (id.round() as i32) % 2 == 0 { 1.0 } else { -1.0 };
             r.pivot_body(HIPS, rx(0.12 * (1.0 - up)));
-            r.parts[0].0.y += 0.01 * br;
+            r.parts[0].0 += Vec3::new(0.0, 0.01 * br, -0.14);
             r.apply_ik(rest_feet());
-            r.parts[1].1 = rx(0.2 + 0.12 * nuzzle) * rz(0.18 * (t * 1.2 + id).sin());
+            r.parts[1].1 = ry(0.12 * side) * rx(0.18 + 0.1 * nuzzle) * rz(0.16 * side + 0.1 * (t * 1.2 + id).sin());
             r.parts[2].1 = rx(TAIL_DOWN) * ry(0.35 * (t * 2.0 + id).sin());
             if up > 0.0 {
-                let mut s = sit_rig(-0.9, br);
-                s.parts[1].1 = rx(0.4 + 0.08 * nuzzle);
-                (s.parts[3].1, s.parts[4].1) = (rx(-1.3 + 0.12 * nuzzle), rx(-1.3 - 0.12 * nuzzle));
+                let mut s = sit_rig(-0.85, br);
+                s.parts[0].0.z -= 0.12;
+                s.parts[1].1 = ry(0.10 * side) * rx(0.36 + 0.08 * nuzzle) * rz(0.12 * side);
+                (s.parts[3].1, s.parts[4].1) = (rx(-1.25 + 0.12 * nuzzle), rx(-1.25 - 0.12 * nuzzle));
                 (s.knees[0], s.knees[1]) = (-0.75, -0.75);
                 r = r.lerp(&s, up);
             }
@@ -726,8 +753,9 @@ fn pose_rig(pose: Pose, t: f32, pt: f32, id: f32, g: Gait, look: &Look) -> Rig {
         }
         Pose::Caught => {
             let w = t * 24.0 + id;
-            (r.parts[0].0.y, r.parts[0].1) = (-0.12 + 0.03 * (t * 13.0).sin(), rz(1.25 + 0.12 * (t * 9.0).sin()));
-            r.parts[1].1 = rx(-0.2 + 0.35 * (t * 11.0).sin()) * ry(0.4 * (t * 7.0).sin());
+            r.pivot_body(Vec3::new(0.0, 0.50, 0.0), rz(1.25 + 0.12 * (t * 9.0).sin()));
+            r.parts[0].0.y += -0.14 + 0.03 * (t * 13.0).sin();
+            r.parts[1].1 = rx(-0.15 + 0.3 * (t * 11.0).sin()) * ry(0.35 * (t * 7.0).sin());
             r.parts[2].1 = rx(TAIL_DOWN + 0.6 * (t * 10.0).sin());
             for (k, ph) in [(0usize, 0.0f32), (1, 1.6), (2, 3.1), (3, 4.7)] {
                 r.parts[3 + k].1 = rx(0.8 * (w + ph).sin());
@@ -738,13 +766,16 @@ fn pose_rig(pose: Pose, t: f32, pt: f32, id: f32, g: Gait, look: &Look) -> Rig {
             let (since, curled) = look.dead.unwrap_or((t - 10.0, false));
             let bounce = 0.04 * (smooth(0.55, 0.7, t - since) * (1.0 - smooth(0.7, 0.95, t - since)));
             let mut d = Rig::rest();
-            d.parts[0].0.y = if curled { -0.16 } else { -0.02 } + bounce;
             if curled {
-                (d.parts[0].1, d.parts[1].1, d.parts[2].1) = (rz(0.5) * ry(0.25), ry(-0.9) * rx(0.5), rx(TAIL_DOWN) * ry(1.2));
+                d.pivot_body(Vec3::new(0.0, 0.48, 0.0), rz(0.55) * ry(0.25));
+                d.parts[0].0.y += -0.18 + bounce;
+                (d.parts[1].1, d.parts[2].1) = (ry(-0.85) * rx(0.45), rx(TAIL_DOWN) * ry(1.2));
                 for leg in 3..7 { d.parts[leg].1 = rx(-0.8); }
                 d.knees = [-1.1, -1.1, 1.2, 1.2];
             } else {
-                (d.parts[0].1, d.parts[1].1, d.parts[2].1) = (rz(1.4), rx(0.3) * rz(0.2), rx(TAIL_DOWN) * ry(0.3));
+                d.pivot_body(Vec3::new(0.0, 0.50, 0.0), rz(1.42));
+                d.parts[0].0.y += -0.10 + bounce;
+                (d.parts[1].1, d.parts[2].1) = (rx(0.18) * ry(-0.2), rx(TAIL_DOWN) * ry(0.3));
                 for (leg, a) in [(3usize, 0.4f32), (4, 0.15), (5, -0.35), (6, -0.1)] { d.parts[leg].1 = rx(a); }
                 d.knees = [-0.35, -0.25, 0.45, 0.3];
             }
@@ -753,24 +784,25 @@ fn pose_rig(pose: Pose, t: f32, pt: f32, id: f32, g: Gait, look: &Look) -> Rig {
             r.parts[0].0.y -= 0.5 * look.fade;
         }
         Pose::Swim => {
-            let p2 = g.phase + t * 3.0;
+            let move_w = (0.35 + 0.65 * g.run).max(0.35);
+            let p2 = g.phase + t * (1.4 + 1.6 * g.run);
             (r.parts[0].0.y, r.parts[0].1) = (SWIM_DEPTH + 0.02 * (t * 2.5 + id).sin(), rx(-0.1 + 0.025 * (2.0 * p2).sin()));
             r.squash = Vec3::new(1.0, 1.0, 1.0 + 0.025 * (2.0 * p2).sin());
             r.parts[1].0 += Vec3::new(0.0, 0.18, -0.06);
             r.parts[1].1 = rx(-0.3 + 0.04 * (2.0 * p2 + 0.6).sin());
-            r.parts[2].1 = rx(0.12 + 0.2 * (p2 - 1.2).sin()) * ry(0.3 * (t * 1.4 + id).sin());
-            (r.parts[3].1, r.parts[4].1, r.parts[5].1, r.parts[6].1) = (rx(0.7), rx(0.7), rx(0.85 * p2.sin()), rx(-0.85 * p2.sin()));
-            r.knees = [-0.7, -0.7, 0.5 + 0.3 * p2.cos(), 0.5 - 0.3 * p2.cos()];
+            r.parts[2].1 = rx(0.12 + 0.2 * move_w * (p2 - 1.2).sin()) * ry(0.3 * move_w * (t * 1.4 + id).sin());
+            (r.parts[3].1, r.parts[4].1, r.parts[5].1, r.parts[6].1) = (rx(0.7), rx(0.7), rx(0.85 * move_w * p2.sin()), rx(-0.85 * move_w * p2.sin()));
+            r.knees = [-0.7, -0.7, 0.5 + 0.3 * move_w * p2.cos(), 0.5 - 0.3 * move_w * p2.cos()];
         }
         Pose::Push => {
-            let p2 = g.phase + t * 3.6;
+            let p2 = g.phase + t * 3.4;
             (r.parts[0].0.y, r.parts[0].1) = (SWIM_DEPTH + 0.14 + 0.025 * (2.0 * p2).sin(), rx(-0.18 + 0.03 * (2.0 * p2).sin()));
             r.squash = Vec3::new(1.0, 1.0, 1.02 + 0.03 * (2.0 * p2).sin());
             r.parts[1].0 += Vec3::new(0.0, 0.20, -0.04);
             r.parts[1].1 = rx(-0.22 + 0.04 * (2.0 * p2 + 0.4).sin());
             r.parts[2].1 = rx(0.18 + 0.24 * (p2 - 1.0).sin()) * ry(0.28 * (t * 1.6 + id).sin());
-            (r.parts[3].1, r.parts[4].1, r.parts[5].1, r.parts[6].1) = (rx(-1.25), rx(-1.25), rx(0.95 * p2.sin()), rx(-0.95 * p2.sin()));
-            r.knees = [-0.35, -0.35, 0.55 + 0.35 * p2.cos(), 0.55 - 0.35 * p2.cos()];
+            (r.parts[3].1, r.parts[4].1, r.parts[5].1, r.parts[6].1) = (rx(-1.25 + 0.12 * p2.sin()), rx(-1.25 - 0.12 * p2.sin()), rx(0.95 * p2.sin()), rx(-0.95 * p2.sin()));
+            r.knees = [-0.35 - 0.08 * p2.sin(), -0.35 + 0.08 * p2.sin(), 0.55 + 0.35 * p2.cos(), 0.55 - 0.35 * p2.cos()];
         }
     }
     r
@@ -784,13 +816,14 @@ fn apply_look(r: &mut Rig, look: &Look, pose: Pose, t: f32, id: f32, g: Gait) {
     r.parts[2].1 = rx(-0.15 * look.sad - 0.08 * look.tired) * r.parts[2].1;
     r.squash *= Vec3::new(1.0 - 0.2 * look.thin + 0.16 * look.belly, 1.0 - 0.13 * look.thin - 0.05 * look.cold + 0.08 * look.belly, 1.0 - 0.06 * look.thin);
     if look.cold > 0.0 {
-        r.parts[0].1 = rz(0.035 * look.cold * (t * 42.0 + id).sin()) * rx(0.06 * look.cold) * r.parts[0].1;
+        r.pivot_body(HIPS, rz(0.035 * look.cold * (t * 42.0 + id).sin()) * rx(0.06 * look.cold));
         r.parts[1].0 -= Vec3::new(0.0, 0.04 * look.cold, 0.06 * look.cold);
     }
-    if look.old > 0.0 { r.parts[0].1 = rx(0.07 * look.old) * r.parts[0].1; }
+    if look.old > 0.0 { r.pivot_body(HIPS, rx(0.07 * look.old)); }
     if look.hurt > 0.0 {
-        r.parts[6].1 = r.parts[6].1.slerp(rx(-0.75), (if travel { 0.85 } else { 0.5 }) * look.hurt);
-        r.knees[3] += (1.1 - r.knees[3]) * 0.6 * look.hurt;
+        let limb = (id.round().abs() as usize) % 4;
+        r.parts[3 + limb].1 = r.parts[3 + limb].1.slerp(rx(-0.75), (if travel { 0.85 } else { 0.5 }) * look.hurt);
+        r.knees[limb] += (if limb < 2 { -0.95 } else { 1.1 } - r.knees[limb]) * 0.6 * look.hurt;
         if travel {
             r.parts[0].1 = rz(0.09 * look.hurt * g.phase.sin()) * r.parts[0].1;
             r.parts[0].0.y += 0.03 * look.hurt * g.phase.sin().abs();
@@ -845,7 +878,7 @@ pub(crate) fn shows_wake(pose: Pose, wet: bool) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn animate_beavers(
-    time: Res<Time>, clock: Res<RenderClock>, sim_clock: Option<Res<crate::sim_driver::SimClock>>,
+    clock: Res<RenderClock>, sim_clock: Option<Res<crate::sim_driver::SimClock>>,
     models: Option<Res<Models>>, cam: Query<&GlobalTransform, With<MainCamera>>, focus: Res<portrait::PortraitFocus>,
     mut roots: Query<(&mut Transform, &mut BeaverRig, &BeaverSprite, Option<&SetDown>)>,
     mut parts: Query<&mut Transform, Without<BeaverRig>>, mut vis: Query<&mut Visibility, Without<BeaverRig>>,
@@ -853,9 +886,9 @@ fn animate_beavers(
 ) {
     let _p = ::sim::prof::scope("game/animate beavers");
     let Some(models) = models else { return };
-    let (cam_pos, dt, anim_dt, t) = (cam.iter().next().map(|c| c.translation()), time.delta_secs(), clock.1, clock.0);
+    let (cam_pos, anim_dt, t) = (cam.iter().next().map(|c| c.translation()), clock.1, clock.0);
     let smoothing = sim_clock.as_ref().map_or(1.0, |c| c.speed.smoothing());
-    let (turn, ease) = (crate::sim_driver::ease_k(dt, 8.0, smoothing), 1.0 - (-dt * 6.0).exp());
+    let (turn, ease) = (crate::sim_driver::ease_k(anim_dt, 8.0, smoothing), 1.0 - (-anim_dt * 6.0).exp());
     let show = |v: &mut Query<&mut Visibility, Without<BeaverRig>>, e: Entity, on: bool| {
         if let Ok(mut v) = v.get_mut(e) { v.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden }); }
     };
@@ -864,22 +897,27 @@ fn animate_beavers(
         let on_slope = !sprite.wet && matches!(pose, Pose::Walk | Pose::Carry | Pose::Run | Pose::Climb);
         let slope_q = if on_slope { Quat::from_rotation_x(sprite.slope.x) * Quat::from_rotation_z(sprite.slope.y) } else { Quat::IDENTITY };
         let target_rot = Quat::from_rotation_y(sprite.yaw) * slope_q;
-        tr.rotation = if rig.init { tr.rotation.slerp(target_rot, turn) } else { target_rot };
+        if !rig.init { tr.rotation = target_rot; } else if anim_dt > 0.0 { tr.rotation = tr.rotation.slerp(target_rot, turn); }
         let (size, id) = ((tr.scale.x / sim_sync::BEAVER_SIZE).max(0.1), sprite.id as f32 * 1.7);
-        let moved = rig.last_pos.map_or(0.0, |p| (tr.translation - p).xz().length());
-        rig.last_pos = Some(tr.translation);
-        let moved = if moved < SNAP_JUMP { moved } else { 0.0 };
-        rig.speed += (if dt > 1e-4 { moved / dt } else { 0.0 } - rig.speed) * ease;
+        if anim_dt > 0.0 {
+            let moved = rig.last_pos.map_or(0.0, |p| (tr.translation - p).xz().length());
+            rig.last_pos = Some(tr.translation);
+            let moved = if moved < SNAP_JUMP { moved } else { 0.0 };
+            rig.speed += (moved / anim_dt - rig.speed) * ease;
+            let run = smooth(BOUND_FROM, BOUND_FULL, rig.speed / size);
+            let stride = STRIDE * size * (1.0 + 1.2 * run);
+            rig.stride += (moved / stride * std::f32::consts::TAU).min(MAX_STRIDE_HZ * std::f32::consts::TAU * anim_dt);
+        } else if rig.last_pos.is_none() {
+            rig.last_pos = Some(tr.translation);
+        }
         let run = smooth(BOUND_FROM, BOUND_FULL, rig.speed / size);
-        let stride = STRIDE * size * (1.0 + 1.2 * run);
-        rig.stride += (moved / stride * std::f32::consts::TAU).min(MAX_STRIDE_HZ * std::f32::consts::TAU * dt.max(1e-4));
         let near = focus.0 == Some(sprite.id) || cam_pos.is_none_or(|c| c.distance(tr.translation) < BEAVER_NEAR);
         let wet = shows_wake(pose, sprite.wet);
         if near != rig.near || !rig.init { rig.near = near; show(&mut vis, rig.body, near); show(&mut vis, rig.far, !near); }
         if sprite.wet != rig.wet_mat {
             rig.wet_mat = sprite.wet;
             let fmat = models.fur(&sprite.features, sprite.wet);
-            for e in [rig.body_mesh, rig.parts[0], rig.parts[2], rig.parts[3], rig.parts[4], rig.parts[5], rig.lowers[0], rig.lowers[1], rig.lowers[2], rig.lowers[3], rig.lids, rig.far] {
+            for e in [rig.body_mesh, rig.parts[0], rig.parts[2], rig.parts[3], rig.parts[4], rig.parts[5], rig.lowers[0], rig.lowers[1], rig.lowers[2], rig.lowers[3], rig.ears[0], rig.ears[1], rig.lids, rig.far] {
                 if let Ok(mut m) = mats.get_mut(e) { m.0 = fmat.clone(); }
             }
             if let Ok(mut m) = mats.get_mut(rig.parts[1]) { m.0 = if sprite.wet { models.wet.clone() } else { models.white.clone() }; }
@@ -894,7 +932,7 @@ fn animate_beavers(
             rig.from = rig.last_rig;
             rig.cur = pose;
             rig.pose_t = 0.0;
-            rig.blend = if rig.init && smoothing > 0.0 { 0.0 } else { 1.0 };
+            rig.blend = if rig.init && smoothing > 0.0 && anim_dt > 0.0 { 0.0 } else { 1.0 };
         }
         rig.pose_t += anim_dt;
         rig.blend = if smoothing > 0.0 { (rig.blend + anim_dt * 5.0 / smoothing).min(1.0) } else { 1.0 };
@@ -937,11 +975,11 @@ fn animate_beavers(
         let k = work_phase(rig.cur, rig.pose_t, id);
         let mud = Good::all().find(|g| g.row().worked_in_paws);
         let mouth_good = good.filter(|_| !hug);
-        let paw_carry = (load_scale * 0.72).min(1.25);
+        let paw_carry = (load_scale * 0.56).min(0.95);
         let (paws_good, paw_scale) = if hug {
             (good, paw_carry)
-        } else if rig.cur == Pose::Forage && (0.30..0.92).contains(&k) {
-            (Some(Good::food()), 0.95)
+        } else if rig.cur == Pose::Forage && (0.28..0.96).contains(&k) {
+            (Some(Good::food()), 0.25 + 0.73 * smooth(0.28, 0.48, k) * (1.0 - smooth(0.88, 0.96, k)))
         } else if rig.cur == Pose::Dig && k >= 0.42 {
             (mud, 0.45 + 0.55 * smooth(0.42, 0.74, k))
         } else if mouth_good.is_none() && ((rig.cur == Pose::Work && k < 0.70) || (rig.cur == Pose::Mend && (0.20..0.70).contains(&k))) {
@@ -961,8 +999,34 @@ fn animate_beavers(
             pt.translation = r.hold - Vec3::Y * 0.14 * (paw_scale - 1.0).max(0.0);
             pt.scale = Vec3::splat(paw_scale);
         }
-        let heavy = sprite.look.tired > 0.6 && (t * 0.4 + id).rem_euclid(1.0) < 0.35;
-        show(&mut vis, rig.lids, matches!(rig.cur, Pose::Rest | Pose::Dead) || blinking(t, id) || heavy);
+        let closed = matches!(rig.cur, Pose::Rest | Pose::Dead) || blinking(t, id);
+        let droop = sprite.look.tired.max(sprite.look.sad * 0.8).max(sprite.look.old * 0.6);
+        let half = !closed && droop > 0.45;
+        let show_lids = closed || half;
+        show(&mut vis, rig.lids, show_lids);
+        if show_lids {
+            if half != rig.lids_droop {
+                rig.lids_droop = half;
+                if let Ok(mut m) = meshes.get_mut(rig.lids) { m.0 = if half { models.droop.clone() } else { models.lids.clone() }; }
+            }
+            if let Ok(mut lt) = parts.get_mut(rig.lids) {
+                let rot = if half { Quat::from_rotation_x(-0.26 * (1.0 - smooth(0.45, 0.9, droop))) } else { Quat::IDENTITY };
+                *lt = Transform::from_translation(models::EYE_PIVOT).with_rotation(rot);
+            }
+        }
+        let pin = match rig.cur {
+            Pose::Run | Pose::Caught => -0.55,
+            Pose::Swim | Pose::Push => -0.35,
+            Pose::Watch | Pose::Court => 0.16,
+            _ => -0.22 * sprite.look.sad - 0.18 * sprite.look.cold,
+        };
+        for (k, &e) in rig.ears.iter().enumerate() {
+            let s = if k == 0 { -1.0 } else { 1.0 };
+            let flick = smooth(0.92, 0.98, ((t * 0.65 + id + k as f32 * 2.1).sin() * 0.5 + 0.5).powi(3));
+            if let Ok(mut et) = parts.get_mut(e) {
+                et.rotation = Quat::from_rotation_x(pin) * Quat::from_rotation_z(s * (-0.35 * flick + pin * 0.35));
+            }
+        }
         show(&mut vis, rig.grey, sprite.look.old > 0.4);
         let (fx_kind, fx_tr) = action_burst(rig.cur, rig.pose_t, id);
         if fx_kind != rig.fx_kind {
@@ -1010,10 +1074,12 @@ fn update_tree_lod(
         let d2 = t.translation.distance_squared(c);
         let want = if d2 < l0 { 0 } else if d2 < l1 { 1 } else { 2 };
         let tree_season = season_at_pos(t.translation, season.phase);
-        let (crown, r2) = (t.translation + Vec3::Y * 3.0 * t.scale.y, (2.5 * t.scale.x.max(t.scale.z)).powi(2));
-        let cutaway = canopy.0 || c.xz().distance_squared(t.translation.xz()) < r2 || clear.iter().any(|p| {
-            let ray = c - *p;
-            crown.distance_squared(*p + ray * ((crown - *p).dot(ray) / ray.length_squared().max(0.01)).clamp(0.0, 1.0)) < r2
+        let cutaway = canopy.0 || (!clear.is_empty() && {
+            let (crown, r2) = (t.translation + Vec3::Y * 3.0 * t.scale.y, (1.4 * t.scale.x.max(t.scale.z)).powi(2));
+            clear.iter().any(|p| {
+                let ray = c - *p;
+                crown.distance_squared(*p + ray * ((crown - *p).dot(ray) / ray.length_squared().max(0.01)).clamp(0.0, 1.0)) < r2
+            })
         });
         if (want, tree_season, cutaway) != (lod.lod, lod.season, lod.cutaway) {
             (lod.lod, lod.season, lod.cutaway) = (want, tree_season, cutaway);
@@ -1043,19 +1109,22 @@ fn update_structure_lod(
         let want = t.translation.distance_squared(c) >= d2_lim;
         if want != lod.far {
             lod.far = want;
-            mesh.0 = models.dams.entry((lod.steps, lod.len, lod.variant, lod.stage, lod.faced, want))
-                .or_insert_with(|| meshes.add(structures::dam_cell_mesh(lod.steps, lod.len as f32 / 4.0, lod.variant, lod.stage, lod.faced, want)))
+            mesh.0 = models.dams.entry((lod.steps, lod.len, lod.variant, lod.stage, lod.faced, lod.season, want))
+                .or_insert_with(|| meshes.add(structures::dam_cell_mesh(lod.steps, lod.len as f32 / 4.0, lod.variant, lod.stage, lod.faced, lod.season, want)))
                 .clone();
         }
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn update_plant_season(
     season: Res<crate::terrain_render::Season>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
-    mut plants: Query<(&Transform, &mut PlantLook, &mut Mesh3d), Without<FelledLook>>,
-    mut felled: Query<(&Transform, &mut FelledLook, &mut Mesh3d, Option<&mut FelledHidden>)>,
+    mut plants: Query<(&Transform, &mut PlantLook, &mut Mesh3d), (Without<FelledLook>, Without<SnagLook>)>,
+    mut felled: Query<(&Transform, &mut FelledLook, &mut Mesh3d, Option<&mut FelledHidden>), Without<SnagLook>>,
+    mut snags: Query<(&mut SnagLook, &mut Mesh3d), (Without<PlantLook>, Without<FelledLook>)>,
 ) {
     let Some(mut models) = models else { return };
+    let winter = models::season_band(season.phase) == 2;
     for (t, mut look, mut mesh) in &mut plants {
         let s = season_at_pos(t.translation, season.phase);
         if s != look.season { look.season = s; mesh.0 = models.plant(look.plant, s); }
@@ -1070,6 +1139,23 @@ fn update_plant_season(
                 None => mesh.0 = next,
             }
         }
+    }
+    for (mut look, mut mesh) in &mut snags {
+        if look.winter != winter {
+            look.winter = winter;
+            mesh.0 = models.snags[winter as usize][look.variant].clone();
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn hide_flora_under_ecology(
+    active: Option<Res<crate::hud::ActiveLens>>,
+    mut q: Query<&mut Visibility, Or<(With<TreeLod>, With<PlantLook>, With<SnagLook>, With<FelledLook>)>>,
+) {
+    let want = if active.is_some_and(|l| l.0 == crate::hud::MapLens::Ecology) { Visibility::Hidden } else { Visibility::Inherited };
+    for mut v in &mut q {
+        v.set_if_neq(want);
     }
 }
 
@@ -1096,21 +1182,46 @@ fn topple_trees(
     for (e, tr, h, mut mesh) in &mut hidden {
         if clock.0 >= h.until {
             mesh.0 = h.mesh.clone();
-            commands.entity(e).remove::<FelledHidden>().insert(effects::Grow { base: tr.scale, from: Vec3::new(1.0, 1.12, 1.0), since: clock.0, secs: 0.18 });
+            commands.entity(e).remove::<FelledHidden>().insert(effects::Grow { base: tr.scale, from: Vec3::new(1.06, 0.86, 1.06), since: clock.0, secs: 0.24 });
         }
     }
 }
 
-fn sway_trees(clock: Res<RenderClock>, mut trees: Query<(&mut Transform, &TreeLod, &Sway)>) {
+fn sway_trees(
+    clock: Res<RenderClock>, sim: Res<crate::state::Sim>, cam: Query<&GlobalTransform, With<MainCamera>>,
+    mut trees: Query<(&mut Transform, &TreeLod, &Sway), Without<PlantLook>>,
+    mut plants: Query<(&mut Transform, &PlantLook), Without<TreeLod>>,
+) {
     let t = clock.0;
+    let wind = (0.45 + 1.15 * sim.0.water.sky.at(sim.0.time_days).wind.clamp(0.0, 2.2)).min(2.6);
+    let cam_pos = cam.iter().next().map(|c| c.translation());
     for (mut tr, lod, base) in &mut trees {
-        let want = if lod.lod == 0 {
+        let fade = if lod.lod == 0 && !lod.cutaway {
+            cam_pos.map_or(1.0, |c| 1.0 - smooth(TREE_LOD0 * 0.78, TREE_LOD0, tr.translation.distance(c)))
+        } else { 0.0 };
+        let want = if fade > 0.001 {
             let p = tr.translation;
             let ph = p.x * 0.21 + p.z * 0.13;
-            let gust = 1.0 + 0.7 * (t * 0.45 - p.x * 0.04 - p.z * 0.025).sin().max(-0.6);
-            Quat::from_rotation_z(0.026 * gust * ((t * 1.1 + ph).sin() + 0.35 * (t * 2.6 + ph * 1.7).sin()))
-                * Quat::from_rotation_x(0.013 * gust * (t * 0.9 + ph * 1.3).cos()) * base.0
+            let gust = wind * fade * (1.0 + 0.65 * (t * 0.45 - p.x * 0.04 - p.z * 0.025).sin().max(-0.5));
+            Quat::from_rotation_z(0.022 * gust * ((t * 1.1 + ph).sin() + 0.35 * (t * 2.6 + ph * 1.7).sin()))
+                * Quat::from_rotation_x(0.011 * gust * (t * 0.9 + ph * 1.3).cos()) * base.0
         } else { base.0 };
         if tr.rotation != want { tr.rotation = want; }
+    }
+    let Some(c) = cam_pos else { return };
+    let lim2 = 85.0 * 85.0;
+    for (mut tr, pl) in &mut plants {
+        let d2 = tr.translation.distance_squared(c);
+        if d2 > lim2 { continue; }
+        let fade = 1.0 - smooth(65.0 * 65.0, lim2, d2);
+        let p = tr.translation;
+        let ph = p.x * 0.43 + p.z * 0.31;
+        if pl.plant.aquatic() {
+            tr.translation.y = pl.base_y + 0.014 * fade * (t * 1.6 + ph).sin();
+            tr.rotation = Quat::from_rotation_z(0.03 * fade * (t * 1.3 + ph).cos()) * pl.base_rot;
+        } else {
+            let g = wind * fade;
+            tr.rotation = Quat::from_rotation_z(0.05 * g * (t * 1.8 + ph).sin()) * Quat::from_rotation_x(0.025 * g * (t * 1.4 + ph * 1.3).cos()) * pl.base_rot;
+        }
     }
 }

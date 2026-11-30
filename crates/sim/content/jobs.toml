@@ -56,11 +56,10 @@ key = "Planter"
 name = "Planter"
 plural = "planters"
 skill = "Planting"
-duty = "Forest"
+duty = "Farm"
 priority = 5
-shore_limit = true
 icon = "RolePlanter"
-path_colour = [0.1, 0.6, 0.35]
+path_colour = [0.32, 0.72, 0.36]
 
 [[job]]
 key = "Mender"

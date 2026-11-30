@@ -13,8 +13,10 @@ use std::f32::consts::{PI, TAU};
 const WOLF_SIZE: f32 = 0.55;
 const NECK_PIVOT: Vec3 = Vec3::new(0.0, 1.24, 0.62);
 const HEAD_ON_NECK: Vec3 = Vec3::new(0.0, 0.34, 0.3);
+const JAW_ON_HEAD: Vec3 = Vec3::new(0.0, -0.055, 0.14);
+const EAR_ON_HEAD: Vec3 = Vec3::new(0.09, 0.2, 0.0);
 const TAIL_PIVOT: Vec3 = Vec3::new(0.0, 1.27, -0.84);
-const LEG_PIVOTS: [Vec3; 4] = [Vec3::new(-0.12, 1.06, 0.46), Vec3::new(0.12, 1.06, 0.46), Vec3::new(-0.12, 1.12, -0.6), Vec3::new(0.12, 1.12, -0.6)];
+const LEG_PIVOTS: [Vec3; 4] = [Vec3::new(-0.105, 1.06, 0.46), Vec3::new(0.105, 1.06, 0.46), Vec3::new(-0.105, 1.12, -0.6), Vec3::new(0.105, 1.12, -0.6)];
 const FRONT_BONES: (f32, f32) = (0.4, 0.72);
 const HIND_BONES: (f32, f32) = (0.46, 0.74);
 
@@ -35,7 +37,16 @@ pub(super) type GaitTable = [([f32; 4], f32, f32, f32); 3];
 pub(super) fn ax(a: f32) -> Quat { Quat::from_rotation_x(a) }
 
 pub(super) fn lerp_t(a: Transform, b: Transform, k: f32) -> Transform {
-    Transform::from_translation(a.translation.lerp(b.translation, k)).with_rotation(a.rotation.slerp(b.rotation, k))
+    Transform::from_translation(a.translation.lerp(b.translation, k))
+        .with_rotation(a.rotation.slerp(b.rotation, k))
+        .with_scale(a.scale.lerp(b.scale, k))
+}
+
+pub(super) fn terrain_slope(h: &sim::Grid<f32>, at: Vec2, yaw: f32) -> Quat {
+    let (fwd, right) = (Vec2::new(yaw.sin(), yaw.cos()) * 0.45, Vec2::new(yaw.cos(), -yaw.sin()) * 0.35);
+    let dh_f = height_at_world(h, at.x + fwd.x, at.y + fwd.y) - height_at_world(h, at.x - fwd.x, at.y - fwd.y);
+    let dh_r = height_at_world(h, at.x + right.x, at.y + right.y) - height_at_world(h, at.x - right.x, at.y - right.y);
+    Quat::from_rotation_x((-dh_f / 0.9).atan().clamp(-0.42, 0.42)) * Quat::from_rotation_z((dh_r / 0.7).atan().clamp(-0.32, 0.32))
 }
 
 pub(super) fn ease_toward(w: &mut f32, on: bool, rate: f32, dt: f32) {
@@ -108,6 +119,8 @@ pub(super) struct WolfMeshes {
     body: Handle<Mesh>,
     neck: Handle<Mesh>,
     head: Handle<Mesh>,
+    jaw: Handle<Mesh>,
+    ear: Handle<Mesh>,
     tail: Handle<Mesh>,
     upper: [Handle<Mesh>; 2],
     lower: [Handle<Mesh>; 2],
@@ -118,6 +131,8 @@ struct WolfRig {
     body: Entity,
     neck: Entity,
     head: Entity,
+    jaw: Entity,
+    ears: [Entity; 2],
     tail: Entity,
     upper: [Entity; 4],
     lower: [Entity; 4],
@@ -127,6 +142,8 @@ struct WolfRig {
     last: Vec3,
     kill_t: f32,
     kill_w: f32,
+    pursue_w: f32,
+    howl_w: f32,
 }
 
 #[derive(Component)]
@@ -156,33 +173,47 @@ fn body_mesh(mb: &mut Mb) {
 }
 
 fn neck_mesh(mb: &mut Mb) {
-    let up = HEAD_ON_NECK;
-    furred(mb, |mb| mb.loft(&[(v(0.0, -0.2, -0.2), 0.04, 0.04), (v(0.0, -0.12, -0.1), 0.15, 0.22), (up * 0.2, 0.16, 0.22), (up * 0.6, 0.14, 0.18), (up * 0.95, 0.12, 0.13), (up * 1.05, 0.04, 0.04)], 14, [0.0; 3]));
-    let start = mb.len();
-    mb.ellipsoid_r(v(0.0, 0.0, 0.12), v(0.11, 0.16, 0.1), ax(-0.7), [0.0; 3]);
-    mb.paint(start, |p, n, _| mix(fur(p, n), hex(0xd9d3c7), 0.35));
+    let (up, start) = (HEAD_ON_NECK, mb.len());
+    mb.loft(&[(v(0.0, -0.22, -0.22), 0.06, 0.06), (v(0.0, -0.12, -0.1), 0.16, 0.24), (up * 0.2, 0.17, 0.24), (up * 0.6, 0.145, 0.185), (up * 0.95, 0.125, 0.135), (up * 1.06, 0.05, 0.05)], 14, [0.0; 3]);
+    mb.paint(start, |p, n, _| {
+        let ruff = smooth01(0.15, 0.72, n.z) * smooth01(0.28, -0.05, p.y);
+        mix(fur(p, n), hex(0xd9d3c7), ruff * 0.42)
+    });
 }
 
 fn head_mesh(mb: &mut Mb) {
-    let (dark, pale, cream) = (hex(0x4b4843), hex(0xa29c92), hex(0xe2d9c8));
+    let (dark, pale) = (hex(0x4b4843), hex(0xa29c92));
     furred(mb, |mb| {
-        mb.ellipsoid_g(v(0.0, 0.06, 0.06), v(0.16, 0.15, 0.18), dark, dark, 14, 9);
-        mb.loft(&[(v(0.0, 0.05, 0.08), 0.03, 0.03), (v(0.0, 0.04, 0.14), 0.13, 0.12), (v(0.0, 0.02, 0.28), 0.1, 0.095), (v(0.0, -0.01, 0.42), 0.075, 0.075), (v(0.0, -0.02, 0.5), 0.06, 0.062), (v(0.0, -0.02, 0.53), 0.025, 0.025)], 12, dark);
+        mb.ellipsoid_g(v(0.0, 0.06, 0.06), v(0.175, 0.16, 0.185), dark, dark, 14, 9);
+        mb.loft(&[(v(0.0, 0.05, 0.08), 0.03, 0.03), (v(0.0, 0.04, 0.14), 0.15, 0.135), (v(0.0, 0.02, 0.26), 0.118, 0.106), (v(0.0, -0.005, 0.36), 0.094, 0.086), (v(0.0, -0.015, 0.42), 0.078, 0.074), (v(0.0, -0.015, 0.45), 0.032, 0.03)], 12, dark);
     });
     let start = mb.len();
-    for s in [-1.0f32, 1.0] { mb.ellipsoid_r(v(0.1 * s, -0.04, 0.06), v(0.08, 0.1, 0.11), Quat::from_rotation_z(0.3 * s), pale); }
-    mb.ellipsoid_r(v(0.0, -0.07, 0.3), v(0.065, 0.04, 0.2), ax(-0.06), cream);
-    mb.paint(start, |p, n, c| if p.y < -0.06 { cream } else { mix(c, fur(p, n), 0.6) });
-    mb.ellipsoid(v(0.0, -0.005, 0.53), v(0.045, 0.035, 0.03), hex(0x1a1816));
+    for s in [-1.0f32, 1.0] { mb.ellipsoid_r(v(0.12 * s, -0.04, 0.06), v(0.102, 0.115, 0.125), Quat::from_rotation_z(0.32 * s), pale); }
+    mb.paint(start, |p, n, c| mix(c, fur(p, n), 0.55));
+    mb.ellipsoid(v(0.0, -0.004, 0.45), v(0.048, 0.037, 0.032), hex(0x1a1816));
     for s in [-1.0f32, 1.0] {
-        let tilt = Quat::from_rotation_z(-0.35 * s) * ax(0.15);
-        let ear = Vec3::new(0.09 * s, 0.2, 0.0);
-        mb.cyl(ear, ear + tilt * Vec3::new(0.0, 0.14, 0.0), 0.075, 0.008, dark, dark, 4);
-        mb.cyl(ear + tilt * Vec3::new(0.0, 0.0, 0.015), ear + tilt * Vec3::new(0.0, 0.11, 0.015), 0.05, 0.005, hex(0xc9b7a2), hex(0xc9b7a2), 4);
-        mb.ellipsoid(v(0.075 * s, 0.09, 0.2), v(0.035, 0.024, 0.02), hex(0xd49a32));
-        mb.ellipsoid(v(0.078 * s, 0.09, 0.215), v(0.016, 0.016, 0.01), hex(0x1a1816));
-        mb.ellipsoid_r(v(0.075 * s, 0.12, 0.2), v(0.045, 0.012, 0.025), Quat::from_rotation_z(0.25 * s), dark);
+        mb.ellipsoid(v(0.08 * s, 0.092, 0.2), v(0.036, 0.025, 0.02), hex(0xd49a32));
+        mb.ellipsoid(v(0.083 * s, 0.092, 0.215), v(0.016, 0.016, 0.01), hex(0x1a1816));
+        mb.ellipsoid(v(0.089 * s, 0.098, 0.222), v(0.006, 0.006, 0.006), hex(0xfff8e6));
+        mb.ellipsoid_r(v(0.08 * s, 0.122, 0.2), v(0.048, 0.013, 0.026), Quat::from_rotation_z(0.25 * s), dark);
+        mb.cyl(v(0.04 * s, -0.04, 0.36), v(0.038 * s, -0.088, 0.37), 0.012, 0.002, hex(0xf6f2e8), hex(0xf6f2e8), 4);
     }
+}
+
+fn jaw_mesh(mb: &mut Mb) {
+    let cream = hex(0xe2d9c8);
+    mb.ellipsoid_r(v(0.0, -0.015, 0.135), v(0.072, 0.038, 0.165), ax(-0.04), cream);
+    mb.ellipsoid_r(v(0.0, 0.006, 0.145), v(0.048, 0.016, 0.12), ax(-0.04), hex(0x9a4a4a));
+    for s in [-1.0f32, 1.0] {
+        mb.cyl(v(0.036 * s, 0.0, 0.23), v(0.034 * s, 0.038, 0.24), 0.009, 0.002, hex(0xf6f2e8), hex(0xf6f2e8), 4);
+    }
+}
+
+fn ear_mesh(mb: &mut Mb) {
+    let dark = hex(0x4b4843);
+    let mid = hex(0x7c766e);
+    mb.ellipsoid_g(v(0.0, 0.08, -0.006), v(0.058, 0.105, 0.034), dark, mid, 8, 5);
+    mb.ellipsoid_g(v(0.0, 0.075, 0.016), v(0.036, 0.078, 0.016), hex(0xc6b4a0), hex(0xdad0c2), 6, 4);
 }
 
 fn tail_mesh(mb: &mut Mb) {
@@ -192,23 +223,28 @@ fn tail_mesh(mb: &mut Mb) {
 }
 
 fn upper_mesh(mb: &mut Mb, front: bool) {
-    let len = if front { FRONT_BONES.0 } else { HIND_BONES.0 };
-    furred(mb, |mb| if front {
-        mb.loft(&[(v(0.0, 0.14, 0.02), 0.02, 0.02), (v(0.0, 0.08, 0.02), 0.1, 0.13), (v(0.0, -0.15, 0.0), 0.09, 0.11), (v(0.0, -len, -0.01), 0.065, 0.065), (v(0.0, -len - 0.05, -0.01), 0.02, 0.02)], 10, [0.0; 3]);
+    let (len, start) = (if front { FRONT_BONES.0 } else { HIND_BONES.0 }, mb.len());
+    if front {
+        mb.ellipsoid_g(v(0.0, 0.04, 0.01), v(0.105, 0.13, 0.135), [0.0; 3], [0.0; 3], 10, 6);
+        mb.loft(&[(v(0.0, 0.14, 0.02), 0.02, 0.02), (v(0.0, 0.08, 0.02), 0.1, 0.13), (v(0.0, -0.15, 0.0), 0.09, 0.11), (v(0.0, -len, 0.0), 0.072, 0.076), (v(0.0, -len - 0.05, 0.0), 0.02, 0.02)], 10, [0.0; 3]);
+        mb.ellipsoid_g(v(0.0, -len, 0.0), v(0.074, 0.074, 0.078), [0.0; 3], [0.0; 3], 8, 5);
     } else {
-        mb.loft(&[(v(0.0, 0.16, -0.02), 0.02, 0.02), (v(0.0, 0.08, -0.03), 0.12, 0.17), (v(0.0, -0.14, 0.0), 0.11, 0.15), (v(0.0, -len, 0.02), 0.06, 0.07), (v(0.0, -len - 0.05, 0.02), 0.02, 0.02)], 10, [0.0; 3]);
-    });
+        mb.ellipsoid_g(v(0.0, 0.04, -0.02), v(0.125, 0.16, 0.175), [0.0; 3], [0.0; 3], 10, 6);
+        mb.loft(&[(v(0.0, 0.16, -0.02), 0.02, 0.02), (v(0.0, 0.08, -0.03), 0.12, 0.17), (v(0.0, -0.14, 0.0), 0.11, 0.15), (v(0.0, -len, 0.0), 0.076, 0.09), (v(0.0, -len - 0.05, 0.0), 0.02, 0.02)], 10, [0.0; 3]);
+        mb.ellipsoid_g(v(0.0, -len, 0.0), v(0.078, 0.08, 0.092), [0.0; 3], [0.0; 3], 8, 5);
+    }
+    mb.paint(start, |p, n, _| fur(p, n));
 }
 
 fn lower_mesh(mb: &mut Mb, front: bool) {
     let (len, leg, start) = (if front { FRONT_BONES.1 } else { HIND_BONES.1 }, hex(0xb3ab9e), mb.len());
     if front {
-        mb.loft(&[(v(0.0, 0.05, 0.0), 0.02, 0.02), (v(0.0, 0.0, 0.0), 0.075, 0.08), (v(0.0, -0.22, 0.0), 0.06, 0.065), (v(0.0, -len + 0.14, 0.0), 0.042, 0.048), (v(0.0, -len + 0.06, 0.02), 0.042, 0.046), (v(0.0, -len + 0.03, 0.03), 0.02, 0.02)], 8, leg);
+        mb.loft(&[(v(0.0, 0.05, 0.0), 0.02, 0.02), (v(0.0, 0.0, 0.0), 0.072, 0.076), (v(0.0, -0.22, 0.0), 0.058, 0.064), (v(0.0, -len + 0.14, 0.0), 0.042, 0.048), (v(0.0, -len + 0.06, 0.02), 0.042, 0.046), (v(0.0, -len + 0.03, 0.03), 0.02, 0.02)], 8, leg);
     } else {
         let hock = v(0.0, -0.36, -0.15);
-        mb.loft(&[(v(0.0, 0.05, 0.01), 0.02, 0.02), (v(0.0, 0.0, 0.0), 0.08, 0.1), (hock * 0.5, 0.06, 0.075), (hock, 0.045, 0.055), (v(0.0, -len + 0.08, -0.02), 0.04, 0.045), (v(0.0, -len + 0.03, 0.0), 0.02, 0.02)], 8, leg);
+        mb.loft(&[(v(0.0, 0.05, 0.0), 0.02, 0.02), (v(0.0, 0.0, 0.0), 0.076, 0.09), (hock * 0.5, 0.058, 0.072), (hock, 0.045, 0.055), (v(0.0, -len + 0.08, -0.02), 0.04, 0.045), (v(0.0, -len + 0.03, 0.0), 0.02, 0.02)], 8, leg);
     }
-    mb.paint(start, |p, n, c| mix(fur(p, n), c, smooth01(-0.05, -0.3, p.y)));
+    mb.paint(start, |p, n, c| mix(fur(p, n), c, smooth01(-0.14, -0.46, p.y)));
     mb.ellipsoid(v(0.0, -len + 0.035, 0.05), v(0.058, 0.038, 0.085), hex(0x86807a));
     mb.ellipsoid(v(0.0, -len + 0.012, 0.06), v(0.05, 0.012, 0.07), hex(0x2c2926));
 }
@@ -218,6 +254,8 @@ fn init_wolf_meshes(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
         body: build_mesh(&mut meshes, body_mesh),
         neck: build_mesh(&mut meshes, neck_mesh),
         head: build_mesh(&mut meshes, head_mesh),
+        jaw: build_mesh(&mut meshes, jaw_mesh),
+        ear: build_mesh(&mut meshes, ear_mesh),
         tail: build_mesh(&mut meshes, tail_mesh),
         upper: [build_mesh(&mut meshes, |m| upper_mesh(m, true)), build_mesh(&mut meshes, |m| upper_mesh(m, false))],
         lower: [build_mesh(&mut meshes, |m| lower_mesh(m, true)), build_mesh(&mut meshes, |m| lower_mesh(m, false))],
@@ -238,12 +276,13 @@ const SLAP_EVERY: f32 = 2.5;
 
 #[allow(clippy::too_many_arguments)]
 fn tail_slaps(
-    mut commands: Commands, time: Res<Time>, sim: Res<Sim>, orbit: Res<crate::camera::OrbitCamera>,
+    mut commands: Commands, sim: Res<Sim>, orbit: Res<crate::camera::OrbitCamera>,
     mut slaps: ResMut<AlarmSlaps>, render: Res<super::RenderClock>, mut slap_times: ResMut<super::TailSlapTimes>,
-    mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>,
-    mut ring: Local<Option<Handle<Mesh>>>, mut next: Local<HashMap<u64, f32>>,
+    mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut puff_mesh: ResMut<super::effects::PuffMesh>,
+    mut ring: Local<Option<(Handle<Mesh>, Handle<Mesh>)>>, mut next: Local<HashMap<u64, f32>>,
 ) {
-    let now = time.elapsed_secs();
+    if render.1 <= 0.0 { return; }
+    let now = render.0;
     let s = &sim.0;
     next.retain(|id, _| s.predators.alarms.iter().any(|b| b.0 == *id));
     for &id in &s.predators.alarms {
@@ -254,24 +293,37 @@ fn tail_slaps(
         if let Some(sentry) = s.work.place(id).and_then(|p| p.slots.iter().find_map(|sl| sl.beaver)) {
             slap_times.0.insert(sentry.0, render.0);
         }
-        let mesh = ring.get_or_insert_with(|| build_mesh(&mut meshes, |mb| {
-            mb.lathe(Mat4::IDENTITY, &[(1.0, 0.0), (0.72, 0.0)], 48, [1.0; 3], [1.0; 3], false);
-            mb.lathe(Mat4::IDENTITY, &[(0.55, 0.0), (0.35, 0.0)], 32, [1.0; 3], [1.0; 3], false);
-            mb.ellipsoid(v(0.0, 0.15, 0.0), v(0.2, 0.45, 0.2), [1.0; 3]);
-        }));
-        super::effects::splash(&mut commands, mesh.clone(), &mut materials, at + Vec3::Y * 0.25);
+        let (r_mesh, p_mesh) = ring.get_or_insert_with(|| {
+            let r = build_mesh(&mut meshes, |mb| {
+                mb.lathe(Mat4::IDENTITY, &[(1.0, 0.0), (0.82, 0.0)], 40, [1.0; 3], [1.0; 3], false);
+                mb.lathe(Mat4::IDENTITY, &[(0.58, 0.0), (0.44, 0.0)], 32, [1.0; 3], [1.0; 3], false);
+            });
+            let p = build_mesh(&mut meshes, |mb| {
+                for k in 0..6 {
+                    let a = k as f32 * TAU / 6.0;
+                    let q = Quat::from_rotation_y(-a) * Quat::from_rotation_z(-0.42);
+                    mb.ellipsoid_m(Mat4::from_rotation_translation(q, v(a.cos() * 0.22, 0.28 + 0.06 * (k % 2) as f32, a.sin() * 0.22)) * Mat4::from_scale(v(0.08, 0.24, 0.08)), 6, 4, [0.92, 0.97, 1.0], [1.0; 3]);
+                }
+                mb.ellipsoid_g(v(0.0, 0.36, 0.0), v(0.11, 0.34, 0.11), [0.92, 0.97, 1.0], [1.0; 3], 7, 4);
+            });
+            (r, p)
+        });
+        super::effects::splash(&mut commands, r_mesh.clone(), p_mesh.clone(), &mut materials, &mut puff_mesh, at + Vec3::Y * 0.08, 0.25);
         slaps.count = slaps.count.wrapping_add(1);
         slaps.amp = (1.3 - orbit.target.distance(at) / 90.0).clamp(0.25, 1.2);
     }
 }
 
-fn slap_spot(s: &sim::SimState, id: sim::buildings::BuildingId) -> Option<Vec3> {
+pub(super) fn slap_spot(s: &sim::SimState, id: sim::buildings::BuildingId) -> Option<Vec3> {
     let b = s.buildings.building(id)?;
-    let from = s.work.place(id)?.slots.iter().find_map(|sl| sl.beaver).and_then(|w| s.agents.get(w)).map_or(b.pos, |a| a.cell);
-    let (c, _) = (-5i32..=5).flat_map(|dy| (-5i32..=5).map(move |dx| (dx, dy)))
+    let (w, h) = b.kind.spec().footprint;
+    let center = (b.pos.0 + w / 2, b.pos.1 + h / 2);
+    let inside = |c: (usize, usize)| c.0 >= b.pos.0 && c.0 < b.pos.0 + w && c.1 >= b.pos.1 && c.1 < b.pos.1 + h;
+    let (c, _) = (-4i32..=4).flat_map(|dy| (-4i32..=4).map(move |dx| (dx, dy)))
         .filter_map(|(dx, dy)| {
-            let c = ((from.0 as i32 + dx).max(0) as usize, (from.1 as i32 + dy).max(0) as usize);
-            s.water.depth.get(c.0, c.1).is_some_and(|d| *d > 0.05).then_some((c, (dx * dx + dy * dy) as usize))
+            let c = ((center.0 as i32 + dx).max(0) as usize, (center.1 as i32 + dy).max(0) as usize);
+            let d = *s.water.depth.get(c.0, c.1)?;
+            (d > 0.05).then_some((c, (inside(c) as usize) * 100 + (dx * dx + dy * dy) as usize))
         }).min_by_key(|x| x.1)?;
     let xz = cell_xz(s, (c.0 as f32 + 0.5, c.1 as f32 + 0.5));
     Some(Vec3::new(xz.x, height_at_world(&s.height, xz.x, xz.y) + s.water.depth.get(c.0, c.1).copied().unwrap_or(0.0), xz.y))
@@ -427,12 +479,13 @@ fn sync_wolf(
         let (xz, going) = track.advance(s, &wolf.track, wolf.pos, 8.0, 4.0, now, dt, smoothing);
         tr.translation = ground_pt(s, xz);
         if !hidden { drawn.0.push((id.0, tr.translation)); }
-        let want = Quat::from_rotation_y(going.map_or(wolf.heading, |d| d.x.atan2(d.y)));
+        let yaw = going.map_or(wolf.heading, |d| d.x.atan2(d.y));
+        let want = Quat::from_rotation_y(yaw) * terrain_slope(&s.height, xz, yaw);
         tr.rotation = tr.rotation.slerp(want, crate::sim_driver::ease_k(dt, 8.0, smoothing));
     }
     for wolf in s.predators.wolves.iter().filter(|w| !shown.contains(&w.id)) {
         let xz = cell_xz(s, wolf.pos);
-        let root = spawn_rig(&mut commands, &wm, &m, Transform::from_translation(ground_pt(s, xz)).with_rotation(Quat::from_rotation_y(wolf.heading)));
+        let root = spawn_rig(&mut commands, &wm, &m, Transform::from_translation(ground_pt(s, xz)).with_rotation(Quat::from_rotation_y(wolf.heading) * terrain_slope(&s.height, xz, wolf.heading)));
         let mut track = WolfTrack::default();
         track.record(s.instance, s.time_days, xz);
         commands.entity(root).insert((SimWolf(wolf.id), track, Visibility::Inherited));
@@ -443,10 +496,12 @@ fn spawn_rig(commands: &mut Commands, wm: &WolfMeshes, m: &Models, at: Transform
     let mesh = |h: &Handle<Mesh>| (Mesh3d(h.clone()), MeshMaterial3d(m.white.clone()));
     let root = commands.spawn((at.with_scale(Vec3::splat(WOLF_SIZE)), Visibility::Inherited)).id();
     let body = commands.spawn((Transform::default(), Visibility::Inherited, ChildOf(root))).id();
-    commands.spawn((Mesh3d(m.blob.clone()), MeshMaterial3d(m.blob_mat.clone()), Transform::from_xyz(0.0, 0.05, 0.0).with_scale(Vec3::new(0.5, 1.0, 1.25)), ChildOf(root)));
+    commands.spawn((Mesh3d(m.blob.clone()), MeshMaterial3d(m.blob_mat.clone()), Transform::from_xyz(0.0, 0.05, 0.0).with_scale(Vec3::new(0.45, 1.0, 1.15)), bevy::light::NotShadowCaster, ChildOf(root)));
     commands.spawn((mesh(&wm.body), Transform::default(), ChildOf(body)));
     let neck = commands.spawn((mesh(&wm.neck), Transform::from_translation(NECK_PIVOT), ChildOf(body))).id();
     let head = commands.spawn((mesh(&wm.head), Transform::from_translation(HEAD_ON_NECK), ChildOf(neck))).id();
+    let jaw = commands.spawn((mesh(&wm.jaw), Transform::from_translation(JAW_ON_HEAD), ChildOf(head))).id();
+    let ears = [-1.0f32, 1.0].map(|s| commands.spawn((mesh(&wm.ear), Transform::from_translation(EAR_ON_HEAD * Vec3::new(s, 1.0, 1.0)), ChildOf(head))).id());
     let tail = commands.spawn((mesh(&wm.tail), Transform::from_translation(TAIL_PIVOT), ChildOf(body))).id();
     let (mut upper, mut lower) = ([Entity::PLACEHOLDER; 4], [Entity::PLACEHOLDER; 4]);
     for (k, &pivot) in LEG_PIVOTS.iter().enumerate() {
@@ -454,7 +509,7 @@ fn spawn_rig(commands: &mut Commands, wm: &WolfMeshes, m: &Models, at: Transform
         upper[k] = commands.spawn((mesh(&wm.upper[f]), Transform::from_translation(pivot), ChildOf(body))).id();
         lower[k] = commands.spawn((mesh(&wm.lower[f]), Transform::from_xyz(0.0, -len, 0.0), ChildOf(upper[k]))).id();
     }
-    commands.entity(root).insert(WolfRig { body, neck, head, tail, upper, lower, phase: 0.0, moving: 0.0, gait: Vec3::Y, last: at.translation, kill_t: 0.0, kill_w: 0.0 });
+    commands.entity(root).insert(WolfRig { body, neck, head, jaw, ears, tail, upper, lower, phase: 0.0, moving: 0.0, gait: Vec3::Y, last: at.translation, kill_t: 0.0, kill_w: 0.0, pursue_w: 0.0, howl_w: 0.0 });
     root
 }
 
@@ -470,7 +525,7 @@ pub(super) fn spawn_gallery_wolves(commands: &mut Commands, wm: &WolfMeshes, m: 
 }
 
 #[derive(Clone, Copy)]
-struct Pose { body: Transform, neck: Quat, head: Quat, tail: Quat, feet: [Vec2; 4] }
+struct Pose { body: Transform, neck: Quat, head: Quat, jaw: f32, ear: f32, tail: Quat, feet: [Vec2; 4] }
 
 impl Pose {
     fn lerp(self, o: Pose, k: f32) -> Pose {
@@ -478,6 +533,8 @@ impl Pose {
             body: lerp_t(self.body, o.body, k),
             neck: self.neck.slerp(o.neck, k),
             head: self.head.slerp(o.head, k),
+            jaw: self.jaw + (o.jaw - self.jaw) * k,
+            ear: self.ear + (o.ear - self.ear) * k,
             tail: self.tail.slerp(o.tail, k),
             feet: std::array::from_fn(|i| self.feet[i].lerp(o.feet[i], k)),
         }
@@ -489,69 +546,101 @@ fn rest_feet() -> [Vec2; 4] { LEG_PIVOTS.map(|p| Vec2::new(0.0, p.z + if p.z > 0
 const GAITS: GaitTable = [([0.25, 0.75, 0.0, 0.5], 0.62, 1.2, 0.12), ([0.0, 0.5, 0.5, 0.0], 0.42, 1.9, 0.17), ([0.55, 0.65, 0.0, 0.1], 0.3, 2.6, 0.24)];
 
 fn gait_pose(rig: &WolfRig, speed: f32, t: f32) -> Pose {
-    let (w, m, c, idle) = (rig.gait, rig.moving, rig.phase * TAU, 1.0 - rig.moving);
+    let (w, m, c, idle, p) = (rig.gait, rig.moving, rig.phase * TAU, 1.0 - rig.moving, rig.pursue_w);
     let feet = quadruped_feet(&GAITS, w, m, speed, 1.15, rig.phase, rest_feet(), (0.08, -0.04), 1.1);
-    let bob = (-0.02 * w.x - 0.03 * w.y) * (2.0 * c).cos() + 0.06 * w.z * (c + 0.6).sin() - 0.05 * w.z;
-    let pitch = 0.11 * w.z * (c - 0.9).sin() + 0.02 * w.x * (2.0 * c).sin();
+    let bob = (-0.02 * w.x - 0.03 * w.y) * (2.0 * c).cos() + 0.06 * w.z * (c + 0.6).sin() - 0.05 * w.z - 0.07 * p;
+    let pitch = 0.11 * w.z * (c - 0.9).sin() + 0.02 * w.x * (2.0 * c).sin() + 0.06 * p;
     let body = Transform::from_xyz(0.0, bob * m + idle * 0.006 * (t * 2.4).sin(), 0.0).with_rotation(ax(pitch * m));
-    let sniff = smooth01(0.55, 0.75, (t * 0.21).sin() * 0.5 + 0.5);
+    let sniff = smooth01(0.55, 0.75, (t * 0.21).sin() * 0.5 + 0.5) * (1.0 - p);
     let look = (t * 0.37).sin() * 0.55 + (t * 0.83).sin() * 0.15;
-    let neck = Quat::from_rotation_y(idle * look * (1.0 - sniff)) * ax(idle * (-0.1 + 0.85 * sniff) + m * (0.25 * w.x + 0.35 * w.y + 0.6 * w.z + 0.05 * w.x * (2.0 * c).sin()));
-    let head = ax(idle * (0.1 + 0.35 * sniff + 0.04 * (t * 7.0).sin() * sniff) + m * (0.05 * w.y - 0.25 * w.z));
-    let tail = ax(0.15 + m * (0.15 * w.x + 0.3 * w.y + 0.95 * w.z + 0.05 * (2.0 * c).sin())) * Quat::from_rotation_z((t * 1.3).sin() * 0.1 * idle + c.sin() * 0.12 * m);
-    Pose { body, neck, head, tail, feet }
+    let neck = Quat::from_rotation_y(idle * look * (1.0 - sniff)) * ax(idle * (-0.1 + 0.85 * sniff) + m * (0.25 * w.x + 0.35 * w.y + 0.6 * w.z + 0.28 * p + 0.05 * w.x * (2.0 * c).sin()));
+    let head = ax(idle * (0.1 + 0.35 * sniff + 0.04 * (t * 7.0).sin() * sniff) + m * (0.05 * w.y - 0.25 * w.z - 0.2 * p));
+    let tail = ax(0.15 + m * (0.15 * w.x + 0.3 * w.y + 0.95 * w.z + 0.35 * p + 0.05 * (2.0 * c).sin())) * Quat::from_rotation_z((t * 1.3).sin() * 0.1 * idle + c.sin() * 0.12 * m);
+    Pose { body, neck, head, jaw: 0.04 * m * w.z + 0.16 * p, ear: 0.15 - 0.4 * p - 0.25 * m * w.z, tail, feet }
 }
 
-fn kill_pose(k: f32) -> Pose {
+fn howl_pose(t: f32) -> Pose {
+    let b = (t * 2.4).sin();
+    Pose {
+        body: Transform::from_xyz(0.0, -0.02 + 0.01 * b, 0.0).with_rotation(ax(-0.08)),
+        neck: ax(-0.55 + 0.04 * b),
+        head: ax(-0.62 + 0.03 * b),
+        jaw: 0.24 + 0.06 * (t * 3.5).sin().abs(),
+        ear: -0.35,
+        tail: ax(0.25) * Quat::from_rotation_z(0.08 * (t * 1.2).sin()),
+        feet: rest_feet(),
+    }
+}
+
+fn kill_pose(k: f32, loop_recover: bool) -> Pose {
+    let recover = if loop_recover { smooth01(1.65, 2.15, k) } else { 0.0 };
     let crouch = smooth01(0.0, 0.2, k) * (1.0 - smooth01(0.2, 0.32, k));
-    let (leap, air, landed) = (smooth01(0.2, 0.5, k), (PI * smooth01(0.22, 0.5, k)).sin(), smooth01(0.45, 0.6, k));
-    let shake = if k > 0.6 { (k * 26.0).sin() * 0.4 * (1.0 - smooth01(1.1, 1.35, k)) } else { 0.0 };
+    let (leap, air, landed) = (smooth01(0.2, 0.5, k) * (1.0 - recover), (PI * smooth01(0.22, 0.5, k)).sin(), smooth01(0.45, 0.6, k) * (1.0 - recover));
+    let shake = if k > 0.6 { (k * 26.0).sin() * (0.4 * (1.0 - smooth01(1.1, 1.35, k)) + 0.16) * (1.0 - recover) } else { 0.0 };
     let body = Transform::from_xyz(0.0, -0.16 * crouch + 0.22 * air - 0.1 * landed, 0.85 * leap).with_rotation(ax(0.1 * crouch - 0.25 * air + 0.22 * landed));
     let mut feet = rest_feet();
     for (i, f) in feet.iter_mut().enumerate() {
         let (s, ahead, high) = if i < 2 { (smooth01(0.2, 0.5, k), 0.95, 0.3) } else { (smooth01(0.3, 0.62, k), 0.85, 0.2) };
-        f.y += ahead * s;
-        f.x = high * (PI * s).sin();
+        f.y += ahead * s * (1.0 - recover);
+        f.x = high * (PI * s).sin() * (1.0 - recover);
     }
     Pose {
         body,
         neck: Quat::from_rotation_y(shake * 0.5) * ax(0.15 * crouch - 0.2 * air + 0.75 * landed),
         head: Quat::from_rotation_y(shake) * Quat::from_rotation_z(shake * 0.4) * ax(0.2 * crouch + 0.45 * landed),
+        jaw: 0.48 * air + 0.14 * landed + 0.08 * shake.abs(),
+        ear: -0.65 * (1.0 - recover) + 0.15 * recover,
         tail: ax(0.2 + 0.9 * air + 0.35 * landed) * Quat::from_rotation_z(shake * 0.3),
         feet,
     }
 }
 
 fn animate_wolf(
-    time: Res<Time>, sim: Res<Sim>, clock: Option<Res<crate::sim_driver::SimClock>>,
+    time: Res<Time>, render: Res<super::RenderClock>, sim: Res<Sim>,
     mut rigs: Query<(&mut WolfRig, &Transform, Option<&GalleryWolf>, Option<&SimWolf>)>,
     mut parts: Query<&mut Transform, Without<WolfRig>>,
 ) {
-    let (dt, t, paused) = (time.delta_secs().max(1e-4), time.elapsed_secs(), clock.is_some_and(|c| c.paused));
+    let raw_dt = time.delta_secs().clamp(1e-4, 0.1);
     for (mut rig, root, gallery, id) in &mut rigs {
-        let (pace, killing) = match (gallery, id.and_then(|id| sim.0.predators.wolf(id.0))) {
-            (Some(g), _) => (g.pace, g.kill),
-            (None, Some(w)) => (w.pace, matches!(w.state, WolfState::Attack { .. })),
+        let (t, dt) = if gallery.is_some() { (time.elapsed_secs(), raw_dt) } else { (render.0, render.1) };
+        let (pace, killing, pursuing, howling) = match (gallery, id.and_then(|id| sim.0.predators.wolf(id.0))) {
+            (Some(g), _) => (g.pace, g.kill, g.pace > sim::predators::WOLF_ROAM_PER_DAY * 1.2, false),
+            (None, Some(w)) => (
+                w.pace,
+                matches!(w.state, WolfState::Attack { .. }),
+                matches!(w.state, WolfState::Pursue { .. }),
+                matches!(w.state, WolfState::Roam) && (sim.0.time_days - w.arrived < 0.04 || sim.0.time_days < w.rest_until()),
+            ),
             (None, None) => continue,
         };
         let speed = pace * BASE_DAYS_PER_SECOND / WOLF_SIZE;
-        let moved = root.translation.xz().distance(rig.last.xz()) / dt;
-        rig.last = root.translation;
-        ease_toward(&mut rig.moving, speed > 0.1 && (gallery.is_some() || (!paused && moved > 0.05)), 5.0, dt);
-        let (walk, gallop) = (1.0 - smooth01(1.2, 2.4, speed), smooth01(6.0, 8.5, speed));
-        rig.gait = rig.gait.lerp(Vec3::new(walk, 1.0 - walk - gallop, gallop), 1.0 - (-dt * 5.0).exp());
-        rig.phase = (rig.phase + dt * gait_mix(&GAITS, rig.gait, |g| g.2) * rig.moving).rem_euclid(1.0);
-        if killing {
-            rig.kill_t = if rig.kill_w < 0.01 { 0.0 } else { rig.kill_t + dt };
-            if gallery.is_some() { rig.kill_t %= 2.2; }
+        if dt > 0.0 {
+            let moved = root.translation.xz().distance(rig.last.xz()) / dt;
+            rig.last = root.translation;
+            ease_toward(&mut rig.moving, speed > 0.1 && (gallery.is_some() || moved > 0.05), 5.0, dt);
+            let (walk, gallop) = (1.0 - smooth01(1.2, 2.4, speed), smooth01(6.0, 8.5, speed));
+            rig.gait = rig.gait.lerp(Vec3::new(walk, 1.0 - walk - gallop, gallop), 1.0 - (-dt * 5.0).exp());
+            rig.phase = (rig.phase + dt * gait_mix(&GAITS, rig.gait, |g| g.2) * rig.moving).rem_euclid(1.0);
+            if killing {
+                rig.kill_t = if rig.kill_w < 0.01 { 0.0 } else { rig.kill_t + dt };
+                if gallery.is_some() { rig.kill_t %= 2.2; }
+            }
+            ease_toward(&mut rig.kill_w, killing, if killing { 14.0 } else { 4.0 }, dt);
+            ease_toward(&mut rig.pursue_w, pursuing, 6.0, dt);
+            let still = rig.moving < 0.15;
+            ease_toward(&mut rig.howl_w, howling && still, 3.0, dt);
         }
-        ease_toward(&mut rig.kill_w, killing, if killing { 14.0 } else { 4.0 }, dt);
         let mut pose = gait_pose(&rig, speed, t);
-        if rig.kill_w > 0.001 { pose = pose.lerp(kill_pose(rig.kill_t), rig.kill_w); }
+        if rig.howl_w > 0.001 { pose = pose.lerp(howl_pose(t), rig.howl_w); }
+        if rig.kill_w > 0.001 { pose = pose.lerp(kill_pose(rig.kill_t, gallery.is_some()), rig.kill_w); }
         if let Ok(mut tr) = parts.get_mut(rig.body) { *tr = pose.body; }
         let mut set_rot = |e: Entity, rot: Quat| if let Ok(mut tr) = parts.get_mut(e) { tr.rotation = rot; };
         set_rot(rig.neck, pose.neck);
         set_rot(rig.head, pose.head);
+        set_rot(rig.jaw, ax(pose.jaw));
+        for (k, &s) in [-1.0f32, 1.0].iter().enumerate() {
+            set_rot(rig.ears[k], Quat::from_rotation_z(-0.35 * s) * ax(pose.ear));
+        }
         set_rot(rig.tail, pose.tail);
         for (k, (up, low)) in quadruped_legs(pose.body, LEG_PIVOTS, FRONT_BONES, HIND_BONES, pose.feet).into_iter().enumerate() {
             set_rot(rig.upper[k], ax(up));

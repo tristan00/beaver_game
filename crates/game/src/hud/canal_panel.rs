@@ -2,7 +2,7 @@ use super::panels::Ctx;
 use super::ui::*;
 use super::words::*;
 use super::works::{self, cap, dashes, DEEP, EARTH, SHALLOW, VIEW_W, WOOD};
-use super::{DamTab, HudAction};
+use super::{DamTab, HudAction, Opening};
 use crate::flow::{Cell, Selection};
 use crate::icons::Icon;
 use bevy::prelude::*;
@@ -46,7 +46,7 @@ fn status(s: &sim::SimState, id: BuildingId, k: &Canal, deepen_ok: bool) -> (&'s
     }
     match k.status.as_ref() {
         None => ("No water yet", MUTED, "It fills once the intake is dug", Fix::None),
-        Some(st) if st.wet == 0 && k.gate.built && k.gate.setting == GateSetting::Shut => ("Gate shut", MUTED, "No water gets past the gate", Fix::None),
+        Some(st) if st.wet == 0 && k.gates.iter().any(|g| g.built && g.setting == GateSetting::Shut) => ("Gate shut", MUTED, "No water gets past the gate", Fix::None),
         Some(st) if st.wet == 0 => ("Dry", WARN, "No water reaches it", Fix::None),
         Some(st) if st.floatable_share() < 0.5 => ("Too shallow", WARN, "Most cells are too shallow to float a load", if deepen_ok { Fix::Deepen } else { Fix::None }),
         Some(st) if st.silted > 0 && !k.upkeep => ("Silting", WARN, "Silt is filling it and nobody clears it", Fix::Upkeep),
@@ -89,7 +89,7 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, 
                 let silted = cell.done && g > cell.target + sim::canals::SILT_TOLERANCE;
                 let picked = c.hud.dam_cells.contains(&cell.cell);
                 let busy = working.contains(&cell.cell);
-                let gate = cell.cell == k.gate.cell;
+                let gate = k.gates.iter().find(|g| g.cell == cell.cell);
                 let undug = (g - cell.target).max(0.0) * px;
                 let water = (d * px).min(PROFILE_H);
                 let base = ((cell.target.min(g) - low) * px).max(2.0);
@@ -98,8 +98,8 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, 
                     if busy && step >= 7.0 {
                         b.icon(Icon::Beaver, (step + 2.0).min(12.0), FUR);
                     }
-                    if gate && k.gate.built {
-                        let sill = (k.gate.sill() - g).max(0.0) * px;
+                    if let Some(gt) = gate.filter(|gt| gt.built) {
+                        let sill = (gt.sill() - g).max(0.0) * px;
                         if sill > 0.5 {
                             b.add(VNode::new(Node { width: Val::Px(bar_w), height: Val::Px(sill.min(PROFILE_H)), ..default() })).bg(WOOD);
                         }
@@ -124,7 +124,7 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, 
                         b.add(VNode::new(Node { position_type: PositionType::Absolute, bottom: Val::Px(base + undug + water), width: Val::Px(bar_w), height: Val::Px(3.0), border_radius: BorderRadius::all(Val::Px(1.0)), ..default() })).bg(ACCENT);
                     }
                 });
-                let mut tip = Tip::name(if gate { "Gate cell" } else { "Cell" }).line("Cut", format!("{} / {} m", num((cell.ground - g).max(0.0)), num(cell.ground - cell.target)));
+                let mut tip = Tip::name(if gate.is_some() { "Gate cell" } else { "Cell" }).line("Cut", format!("{} / {} m", num((cell.ground - g).max(0.0)), num(cell.ground - cell.target)));
                 if d > 0.0 {
                     tip = tip.line("Water", format!("{} m", num(d)));
                 }
@@ -144,7 +144,9 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, 
         if let Some(l) = level {
             let top = total_h - (l - low) * px;
             dashes(w, POND_W, VIEW_W, top, WATER.with_alpha(0.7));
-            let over = k.gate.built.then(|| l - k.gate.sill());
+            let shown_gate = c.hud.gate_sel.filter(|g| g.0 == id).and_then(|(_, cell)| k.gates.iter().find(|g| g.cell == cell && g.built))
+                .or_else(|| k.gates.iter().find(|g| g.built));
+            let over = shown_gate.map(|g| l - g.sill());
             let (text, tip) = match over {
                 Some(o) if o > 0.0 => (format!("{:.1} m over sill", o), Tip::name("Over the gate").line("The pond above the gate's sill", "")),
                 Some(_) => ("Below sill".to_string(), Tip::name("Below the gate").line("The pond is lower than the gate's sill: nothing gets in", "")),
@@ -164,59 +166,39 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, 
                 r.small_button(Some(Icon::Focus), Some(&word), Some(HudAction::ClearPicks), Tip::name("Unpick all"), Small::On).style(|n| n.height = Val::Px(22.0));
             }
         });
-        if k.gate.built || k.gate.pending.is_some() {
-            w.node(Node { position_type: PositionType::Absolute, right: Val::Px(6.0), top: Val::Px(5.0), ..default() }, |r| works::chips(c, r, id, std::slice::from_ref(&k.gate), 100.0));
+        if !k.gates.is_empty() {
+            let room = VIEW_W - if picks > 0 { 200.0 } else { 110.0 };
+            w.node(Node { position_type: PositionType::Absolute, right: Val::Px(6.0), top: Val::Px(5.0), ..default() }, |r| works::chips(c, r, id, &k.gates, room));
         }
     })
     .bg(FAINT);
 }
 
-fn build(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, picks: &[Cell], fix: Fix) {
+fn build(c: &Ctx, u: &mut Ui, id: BuildingId, picks: &[Cell], fix: Fix) {
     let s = c.s;
     let picked = !picks.is_empty();
+    let row1 = [
+        (Icon::Down, "Deepen", CanalGrowth::Deepen, if picked { "The picked cells, a step deeper" } else { "A step deeper all along" }),
+        (Icon::Raft, "Raft depth", CanalGrowth::Raftable, if picked { "Deepen picked cells until a raft can pass" } else { "Deepen until a raft can pass through" }),
+        (Icon::Widen, "Widen", CanalGrowth::Widen, if picked { "A row wider at the picked cells" } else { "A row wider all along" }),
+    ].map(|(i, w, g, d)| (i, w, g, d, sim::canals::growth_labour(s, id, g, picks)));
+    let raft_ok = row1[1].4.is_ok();
     u.row(6.0, |r| {
-        for (icon, word, growth, what) in [
-            (Icon::Down, "Deepen", CanalGrowth::Deepen, if picked { "The picked cells, a step deeper" } else { "A step deeper all along" }),
-            (Icon::Widen, "Widen", CanalGrowth::Widen, if picked { "A row wider at the picked cells" } else { "A row wider all along" }),
-        ] {
-            let labour = sim::canals::growth_labour(s, id, growth, picks);
-            let (cost, action, tip) = match &labour {
-                Ok(d) => (Some((Icon::Beaver, FUR, format!("{}d", d.ceil().max(1.0) as i64))), Some(HudAction::GrowCanal(id, growth)), Tip::name(word).line(what, "").line("Beaver-days", num(*d))),
-                Err(e) => (Some((Icon::Beaver, FUR, "-".into())), None, Tip::name(word).line(what, "").line(cap(e), "")),
+        for (icon, word, growth, what, labour) in row1 {
+            let hint = fix == Fix::Deepen && ((growth == CanalGrowth::Raftable && raft_ok) || (growth == CanalGrowth::Deepen && !raft_ok));
+            let (cost, action, tip) = match labour {
+                Ok(d) => (Some((Icon::Beaver, FUR, format!("{}d", d.ceil().max(1.0) as i64))), Some(HudAction::GrowCanal(id, growth)), Tip::name(word).line(what, "").line("Beaver-days", num(d))),
+                Err(e) => (Some((Icon::Beaver, FUR, "-".into())), None, Tip::name(word).line(what, "").line(cap(&e), "")),
             };
-            r.big_button(BigButton { icon, word, cost, action, tip, hint: fix == Fix::Deepen && growth == CanalGrowth::Deepen, on: false });
+            r.big_button(BigButton { icon, word, cost, action, tip, hint, on: false });
         }
+    });
+    u.row(6.0, |r| {
         let drawing = c.hud.extending == Some(id);
         r.big_button(BigButton { icon: Icon::Extend, word: "Extend", cost: None, action: Some(HudAction::GrowCanal(id, CanalGrowth::Extend)), tip: Tip::name("Extend").line("Drag on from the open end", "").line("Click", "add a corner"), hint: false, on: drawing });
-        gate_buttons(s, r, id, k);
+        works::opening_button(c, r, id, Opening::Gate);
+        works::opening_button(c, r, id, Opening::Lock);
     });
-}
-
-fn gate_buttons(s: &sim::SimState, r: &mut Ui, id: BuildingId, k: &Canal) {
-    let g = &k.gate;
-    let works = sim::content::content();
-    let gate_tip = cost_lines(Tip::name("Gate").line("Sets how much water gets in", ""), &works.works.gate);
-    let gate_there = g.built || g.pending.is_some();
-    let (action, tip) = if gate_there {
-        (Some(HudAction::GateChip(id, g.cell)), gate_tip.line("Ordered", ""))
-    } else if !sim::canals::gates_unlocked(s) {
-        (None, gate_tip.line("Needs a haul mound", ""))
-    } else {
-        (Some(HudAction::Cmd(sim::Command::SetGate { building: id, cell: g.cell, setting: GateSetting::Shut })), gate_tip)
-    };
-    r.big_button(BigButton { icon: Icon::Lock, word: "Gate", cost: cost_chip(&works.works.gate), action, tip, hint: false, on: gate_there });
-    let lock_there = sim::locks::has(s, g.cell);
-    let lock_cost = sim::locks::order_cost(s, id, g.cell);
-    let lock_tip = cost_lines(Tip::name("Lock").line("A gate beavers and rafts get past", ""), &lock_cost);
-    let (action, tip) = if lock_there {
-        (Some(HudAction::GateChip(id, g.cell)), lock_tip.line("Ordered", ""))
-    } else {
-        match sim::locks::check_order(s, id, g.cell) {
-            Ok(()) => (Some(HudAction::Cmd(sim::Command::UpgradeLock { building: id, cell: g.cell })), lock_tip),
-            Err(why) => (None, lock_tip.line(cap(&why), "")),
-        }
-    };
-    r.big_button(BigButton { icon: Icon::LockGates, word: "Lock", cost: cost_chip(&lock_cost), action, tip, hint: false, on: lock_there });
 }
 
 fn footer(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, fix: Fix) {
@@ -264,10 +246,12 @@ pub fn canal_panel(c: &Ctx, id: BuildingId, k: &Canal) -> VNode {
             return;
         }
         profile(c, u, id, k, (word, col, state_tip), picks.len());
-        build(c, u, id, k, &picks, fix);
-        if k.gate.built || k.gate.pending.is_some() {
-            let usable = if k.gate.built || sim::canals::gates_unlocked(s) { Ok(()) } else { Err("Needs a haul mound") };
-            works::gate_row(u, s, id, &k.gate, k.status.as_ref().map(|st| st.source_level), false, usable);
+        build(c, u, id, &picks, fix);
+        let picked_gate = c.hud.gate_sel.filter(|g| g.0 == id).and_then(|(_, cell)| k.gates.iter().find(|g| g.cell == cell))
+            .or_else(|| (k.gates.len() == 1).then(|| &k.gates[0]));
+        if let Some(g) = picked_gate {
+            let usable = if g.built || sim::canals::gates_unlocked(s) { Ok(()) } else { Err("Needs a haul mound") };
+            works::gate_row(u, s, id, g, k.status.as_ref().map(|st| st.source_level), true, usable);
         }
         super::costs::upkeep_row(c, u, id);
         footer(c, u, id, k, fix);

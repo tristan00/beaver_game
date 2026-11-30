@@ -40,6 +40,7 @@ impl Plugin for TerrainRenderPlugin {
         app.add_plugins(MaterialPlugin::<TerrainMaterial>::default());
         app.insert_resource(Season { phase: start })
             .init_resource::<TerrainChunks>()
+            .init_resource::<EcologyField>()
             .init_resource::<MeshBacklog>()
             .add_systems(Startup, spawn_terrain)
             .add_systems(Update, (update_season, update_sky_and_light, update_terrain_chunks).chain().after(crate::sim_driver::step_sim))
@@ -72,15 +73,15 @@ pub struct Palette {
     pub bloom: f32,
 }
 
-const GRASS_LIGHT: [Rgb; 4] = [rgb(0xAFD97A), rgb(0x91C66B), rgb(0xD7BC70), rgb(0xA7B397)];
-const GRASS: [Rgb; 4] = [rgb(0x82BE64), rgb(0x69A65A), rgb(0xB39A59), rgb(0x788F7B)];
-const GRASS_DEEP: [Rgb; 4] = [rgb(0x519B58), rgb(0x408568), rgb(0x827F48), rgb(0x476E69)];
-const WETLAND: [Rgb; 4] = [rgb(0x64AD82), rgb(0x4B997E), rgb(0x9C9D59), rgb(0x527E7F)];
+const GRASS_LIGHT: [Rgb; 4] = [rgb(0xAFD97A), rgb(0x91C66B), rgb(0xD7BC70), rgb(0xB6B9B0)];
+const GRASS: [Rgb; 4] = [rgb(0x82BE64), rgb(0x69A65A), rgb(0xB39A59), rgb(0x8C948D)];
+const GRASS_DEEP: [Rgb; 4] = [rgb(0x519B58), rgb(0x408568), rgb(0x827F48), rgb(0x626C6A)];
+const WETLAND: [Rgb; 4] = [rgb(0x64AD82), rgb(0x4B997E), rgb(0x9C9D59), rgb(0x6B7A7E)];
 const SKY: [Rgb; 4] = [rgb(0xA7D9ED), rgb(0x84C6ED), rgb(0xC5D1D9), rgb(0xAAC6DB)];
 const SUN: [Rgb; 4] = [pal::SUN, rgb(0xFFF2CC), pal::SUN_AUTUMN, rgb(0xE5EEFF)];
-const SUN_LUX: [f32; 4] = [1_300.0, 1_400.0, 1_250.0, 1_000.0];
-const AMBIENT: [Rgb; 4] = [[0.98, 0.95, 0.99], [0.98, 0.95, 0.99], [1.0, 0.92, 0.93], [0.96, 0.96, 0.98]];
-pub const AMBIENT_LUX: f32 = 4_400.0;
+const SUN_LUX: [f32; 4] = [4_800.0, 5_200.0, 4_600.0, 3_800.0];
+const AMBIENT: [Rgb; 4] = [[0.92, 0.94, 1.0], [0.90, 0.94, 1.0], [0.98, 0.91, 0.94], [0.86, 0.91, 0.98]];
+pub const AMBIENT_LUX: f32 = 1_850.0;
 
 use crate::seasonal::blend as cyc;
 use crate::seasonal::smooth;
@@ -94,7 +95,7 @@ impl Palette {
             grass_deep: c(&GRASS_DEEP),
             rock: pal::STONE,
             wetland: c(&WETLAND),
-            snow: [0.80, 0.86, 0.89],
+            snow: [0.85, 0.89, 0.93],
             sky: c(&SKY),
             sun: c(&SUN),
             sun_lux: cyc(&SUN_LUX, phase, |a, b, t| a + (b - a) * t),
@@ -116,14 +117,18 @@ pub(crate) fn update_season(sim: Res<Sim>, mut season: ResMut<Season>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_sky_and_light(
     sim: Res<Sim>,
     season: Res<Season>,
     time: Res<Time>,
+    chunks: Res<TerrainChunks>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
     mut overcast: Local<Option<f32>>,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut suns: Query<&mut DirectionalLight>,
+    mut fogs: Query<&mut DistanceFog, With<MainCamera>>,
 ) {
     let now = sim.0.water.sky.at(sim.0.time_days);
     let falling = ((now.rain + now.snow) * 1000.0 / 20.0).clamp(0.0, 1.0);
@@ -135,15 +140,22 @@ fn update_sky_and_light(
     }
     *overcast = Some(k);
     let p = Palette::at(season.phase);
-    let grey = [0.6, 0.64, 0.68];
-    let sky = mix(p.sky, grey, 0.6 * k);
-    clear.0 = Color::srgb(sky[0], sky[1], sky[2]);
+    let grey = [0.62, 0.66, 0.71];
+    let sky = mix(p.sky, grey, 0.58 * k);
+    let sky_col = Color::srgb(sky[0], sky[1], sky[2]);
+    clear.0 = sky_col;
     ambient.color = Color::srgb(p.ambient[0], p.ambient[1], p.ambient[2]);
-    ambient.brightness = p.ambient_lux * (1.0 - 0.22 * k);
+    ambient.brightness = p.ambient_lux * (1.0 + 0.14 * k);
     for mut s in &mut suns {
         let sun = mix(p.sun, [0.9, 0.92, 0.95], k);
         s.color = Color::srgb(sun[0], sun[1], sun[2]);
-        s.illuminance = p.sun_lux * (1.0 - 0.6 * k);
+        s.illuminance = p.sun_lux * (1.0 - 0.52 * k);
+    }
+    for mut fog in &mut fogs {
+        fog.color = sky_col;
+    }
+    if let Some(mut m) = materials.get_mut(&chunks.material) {
+        m.extension.env = Vec4::new(p.winter, k, 0.0, 0.0);
     }
 }
 
@@ -187,6 +199,9 @@ pub fn region_hash(s: &SimState, cx: usize, cy: usize, pad: i32, extra: u64, wit
                 v ^= ((vx * 20.0).round() as i32 as u64).rotate_left(13);
                 v ^= ((vy * 20.0).round() as i32 as u64).rotate_left(37);
                 v ^= ((at(&s.water.ice, x, y) * 100.0).round() as u64).rotate_left(51);
+                if crate::fog_render::unexplored(s, (ix, iy)) {
+                    v ^= 0x9e37_79b9_7f4a_7c15;
+                }
             }
             h = (h ^ v).wrapping_mul(0x100_0000_01b3);
             h ^= h >> 29;
@@ -385,7 +400,93 @@ pub fn min_height(s: &SimState) -> f32 {
 }
 
 pub const WATER_LENS: u8 = 1;
+pub const ECOLOGY_LENS: u8 = 3;
 pub const ELEVATION_LENS: u8 = 4;
+pub const ECOLOGY_RADIUS: usize = 3;
+
+#[derive(Resource, Default)]
+pub struct EcologyField {
+    key: Option<(u64, i64, usize, u64, Option<sim::fields::Species>)>,
+    pub revision: u64,
+    size: usize,
+    dominant: Vec<Option<sim::fields::Species>>,
+    cover: Vec<f32>,
+}
+
+fn box_blur_1d(src: &[u32], dst: &mut [u32], n: usize, r: usize, horizontal: bool) {
+    for a in 0..n {
+        let mut acc = 0u32;
+        for b in 0..=r.min(n - 1) {
+            acc += if horizontal { src[a * n + b] } else { src[b * n + a] };
+        }
+        for b in 0..n {
+            let idx = if horizontal { a * n + b } else { b * n + a };
+            dst[idx] = acc;
+            if b + r + 1 < n {
+                acc += if horizontal { src[a * n + b + r + 1] } else { src[(b + r + 1) * n + a] };
+            }
+            if b >= r {
+                acc -= if horizontal { src[a * n + b - r] } else { src[(b - r) * n + a] };
+            }
+        }
+    }
+}
+
+impl EcologyField {
+    pub fn ensure(&mut self, s: &SimState, only: Option<sim::fields::Species>) {
+        let key = (s.instance, s.time_days.floor() as i64, s.resources.items().len(), s.fields.revision, only);
+        let n = s.world.size;
+        if self.key == Some(key) || n == 0 {
+            return;
+        }
+        let len = n * n;
+        let mut by_sp: std::collections::BTreeMap<sim::fields::Species, Vec<(usize, u32)>> = std::collections::BTreeMap::new();
+        for r in s.resources.items() {
+            let Some(sp) = sim::fields::Species::of_resource(r) else { continue };
+            if only.is_some_and(|p| p != sp) || r.cell.0 >= n || r.cell.1 >= n {
+                continue;
+            }
+            let w = if sp.is_tree() { 10u32 } else { 12u32 };
+            by_sp.entry(sp).or_default().push((r.cell.1 * n + r.cell.0, w));
+        }
+        let mut best_sp = vec![None; len];
+        let mut best_val = vec![0u32; len];
+        let mut buf_a = vec![0u32; len];
+        let mut buf_b = vec![0u32; len];
+        for (sp, cells) in by_sp {
+            buf_a.fill(0);
+            for (idx, w) in cells {
+                buf_a[idx] += w;
+            }
+            box_blur_1d(&buf_a, &mut buf_b, n, 2, true);
+            box_blur_1d(&buf_b, &mut buf_a, n, 2, false);
+            box_blur_1d(&buf_a, &mut buf_b, n, 2, true);
+            box_blur_1d(&buf_b, &mut buf_a, n, 2, false);
+            for i in 0..len {
+                let v = buf_a[i];
+                if v >= 80 && v > best_val[i] {
+                    best_val[i] = v;
+                    best_sp[i] = Some(sp);
+                }
+            }
+        }
+        self.size = n;
+        self.dominant = best_sp;
+        self.cover = best_val.into_iter().map(|v| if v >= 80 { ((v - 80) as f32 / 600.0).clamp(0.0, 1.0) } else { 0.0 }).collect();
+        self.key = Some(key);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn at(&self, x: i32, y: i32) -> (Option<sim::fields::Species>, f32) {
+        if self.size == 0 {
+            return (None, 0.0);
+        }
+        let cx = x.clamp(0, self.size as i32 - 1) as usize;
+        let cy = y.clamp(0, self.size as i32 - 1) as usize;
+        let i = cy * self.size + cx;
+        (self.dominant[i], self.cover[i])
+    }
+}
 
 pub fn elevation_ramp(t: f32) -> Rgb {
     const STOPS: [Rgb; 4] = [[0.25, 0.36, 0.39], [0.45, 0.57, 0.47], [0.76, 0.71, 0.53], [0.96, 0.92, 0.80]];
@@ -474,8 +575,8 @@ pub struct TerrainChunks {
 pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, PlumShadow>;
 
 pub const SHADOW_BLEND: f32 = pal::SHADOW_MIX;
-const SHADOW_EDGE: [f32; 2] = [0.42, 0.58];
-const LIGHT_RELIEF: f32 = 0.5;
+const SHADOW_EDGE: [f32; 2] = [0.22, 0.78];
+const LIGHT_RELIEF: f32 = 0.78;
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 pub struct PlumShadow {
@@ -483,13 +584,15 @@ pub struct PlumShadow {
     pub plum: Vec4,
     #[uniform(100)]
     pub edge: Vec4,
+    #[uniform(100)]
+    pub env: Vec4,
 }
 
 impl Default for PlumShadow {
     fn default() -> Self {
         let p = pal::PLUM;
         let mask = if std::env::var_os("BC_SHADOW_MASK").is_some() { 1.0 } else { 0.0 };
-        PlumShadow { plum: Vec4::new(p[0], p[1], p[2], SHADOW_BLEND), edge: Vec4::new(SHADOW_EDGE[0], SHADOW_EDGE[1], mask, LIGHT_RELIEF) }
+        PlumShadow { plum: Vec4::new(p[0], p[1], p[2], SHADOW_BLEND), edge: Vec4::new(SHADOW_EDGE[0], SHADOW_EDGE[1], mask, LIGHT_RELIEF), env: Vec4::ZERO }
     }
 }
 
@@ -503,15 +606,19 @@ pub fn spawn_terrain(
     mut commands: Commands,
     sim: Res<Sim>,
     mut chunks: ResMut<TerrainChunks>,
+    mut ecology: ResMut<EcologyField>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
     season: Res<Season>,
     active: Option<Res<crate::hud::ActiveLens>>,
+    hud: Option<Res<crate::hud::HudState>>,
     cam: Query<&Transform, With<MainCamera>>,
 ) {
+    let mut ext = PlumShadow::default();
+    ext.env.x = Palette::at(season.phase).winter;
     chunks.material = materials.add(TerrainMaterial {
         base: StandardMaterial { perceptual_roughness: 1.0, reflectance: 0.05, ..default() },
-        extension: PlumShadow::default(),
+        extension: ext,
     });
     let (w, d) = (sim.0.height.width() as f32 * CELL_SIZE / 2.0, sim.0.height.height() as f32 * CELL_SIZE / 2.0);
     let slab = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
@@ -526,6 +633,9 @@ pub fn spawn_terrain(
     chunks.slots = (0..cols * rows).map(|_| Slot::default()).collect();
     let campos = cam.iter().next().map(|t| t.translation).unwrap_or(Vec3::new(0.0, 100.0, 100.0));
     let lens = active.map_or(0, |l| l.0.code());
+    if lens == ECOLOGY_LENS {
+        ecology.ensure(&sim.0, hud.as_ref().and_then(|h| h.ecology_only));
+    }
     let range = terrain_range(&sim.0, lens);
     let deposits = deposit_hashes(&sim.0, cols, rows, lens);
     let view = (lens, season.bucket());
@@ -535,9 +645,9 @@ pub fn spawn_terrain(
         slot.wet = wet_ground(&sim.0, cx, cy);
         slot.step = if slot.wet { 1 } else { lod_step(campos, chunk_centre(&sim.0, cx, cy)) };
         slot.hash = region_hash(&sim.0, cx, cy, 2, season.bucket() as u64, true, lens);
-        slot.deposits = deposits.get(idx).copied().unwrap_or(0);
+        slot.deposits = if lens == ECOLOGY_LENS { ecology.revision } else { deposits.get(idx).copied().unwrap_or(0) };
         slot.seen = Some((ground_stamp(&sim.0, cx, cy, lens), view));
-        build_chunk(&mut commands, &mut chunks, &mut meshes, &sim.0, &season, cx, cy, cols, range, lens);
+        build_chunk(&mut commands, &mut chunks, &mut meshes, &sim.0, &season, cx, cy, cols, range, lens, &ecology);
     }
 }
 
@@ -553,11 +663,12 @@ fn build_chunk(
     cols: usize,
     range: (f32, f32),
     lens: u8,
+    ecology: &EcologyField,
 ) {
     let idx = cy * cols + cx;
     MESH_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let built = std::time::Instant::now();
-    let mesh = build_chunk_mesh(s, &Palette::at(season.phase), cx, cy, chunks.slots[idx].step, range, lens);
+    let mesh = build_chunk_mesh(s, &Palette::at(season.phase), cx, cy, chunks.slots[idx].step, range, lens, ecology);
     crate::perf::TERRAIN_MESH_NS.fetch_add(built.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let material = chunks.material.clone();
     let slot = &mut chunks.slots[idx];
@@ -584,7 +695,9 @@ fn update_terrain_chunks(
     sim: Res<Sim>,
     season: Res<Season>,
     active: Option<Res<crate::hud::ActiveLens>>,
+    hud: Option<Res<crate::hud::HudState>>,
     mut chunks: ResMut<TerrainChunks>,
+    mut ecology: ResMut<EcologyField>,
     mut meshes: ResMut<Assets<Mesh>>,
     cam: Query<&Transform, With<MainCamera>>,
     mut backlog: ResMut<MeshBacklog>,
@@ -605,6 +718,9 @@ fn update_terrain_chunks(
     }
     let s = &sim.0;
     let lens = active.map_or(0, |l| l.0.code());
+    if lens == ECOLOGY_LENS {
+        ecology.ensure(s, hud.as_ref().and_then(|h| h.ecology_only));
+    }
     let view = (lens, season.bucket());
     let stamps = ground_stamps(s, lens);
     let still = *settled == Some(stamps);
@@ -624,7 +740,7 @@ fn update_terrain_chunks(
             slot.wet = wet_ground(s, cx, cy);
         }
         let step = if slot.wet { 1 } else { lod_step(campos, chunk_centre(s, cx, cy)) };
-        let dep = deposits.get(idx).copied().unwrap_or(0);
+        let dep = if lens == ECOLOGY_LENS { ecology.revision } else { deposits.get(idx).copied().unwrap_or(0) };
         let known = slot.seen == Some((stamp, view));
         if known && slot.step == step && slot.deposits == dep {
             continue;
@@ -641,7 +757,7 @@ fn update_terrain_chunks(
         budget -= 1;
         (slot.hash, slot.step, slot.deposits, slot.seen) = (hash, step, dep, Some((stamp, view)));
         let range = *range.get_or_insert_with(|| terrain_range(s, lens));
-        build_chunk(&mut commands, &mut chunks, &mut meshes, s, &season, cx, cy, cols, range, lens);
+        build_chunk(&mut commands, &mut chunks, &mut meshes, s, &season, cx, cy, cols, range, lens, &ecology);
     }
     *settled = Some(stamps);
     backlog.terrain = budget < REBUILD_BUDGET;
@@ -681,14 +797,28 @@ pub fn rock_weight(slope: f32) -> f32 {
     smooth(pal::ROCK_SLOPE_MIN, pal::ROCK_SLOPE_MIN + pal::ROCK_SLOPE_BLEND, slope)
 }
 
-fn vertex_color(s: &SimState, p: &Palette, (minh, maxh): (f32, f32), x: i32, y: i32, lens: u8) -> Rgb {
+fn vertex_color(s: &SimState, p: &Palette, (minh, maxh): (f32, f32), x: i32, y: i32, lens: u8, ecology: &EcologyField) -> Rgb {
     match lens {
         0 => world_color(s, p, x, y),
+        ECOLOGY_LENS => ecology_lens_color(s, maxh, x, y, ecology),
         ELEVATION_LENS => elevation_color(s, minh, maxh, x, y),
         WATER_LENS => water_lens_color(s, maxh, x, y),
         RAFT_LENS => raft_lens_color(s, maxh, x, y),
         _ => lens_color(s, maxh, x, y),
     }
+}
+
+fn ecology_lens_color(s: &SimState, maxh: f32, x: i32, y: i32, ecology: &EcologyField) -> Rgb {
+    let base = lens_color(s, maxh, x, y);
+    let (Some(sp), cover) = ecology.at(x, y) else {
+        return base;
+    };
+    let (gx, gz) = smooth_gradient(s, x, y, 1);
+    let sunny = ((gx + gz) * -0.5).clamp(-0.5, 0.5);
+    let edge = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(dx, dy)| ecology.at(x + dx, y + dy).0 != Some(sp));
+    let tinted = mix(base, sp.colour(), 0.48 + 0.34 * cover);
+    let shade = (0.90 + 0.22 * sunny) * if edge { 0.78 } else { 1.0 };
+    [(tinted[0] * shade).min(1.0), (tinted[1] * shade).min(1.0), (tinted[2] * shade).min(1.0)]
 }
 
 fn raft_lens_color(s: &SimState, maxh: f32, x: i32, y: i32) -> Rgb {
@@ -796,9 +926,9 @@ fn world_color(s: &SimState, p: &Palette, x: i32, y: i32) -> Rgb {
     let litter = smooth(0.15, 0.6, patch_noise(x as f32, y as f32, 5.0, 3) * 0.5 + 0.5) * p.autumn * veg.max(0.4);
     c = mix(c, pal::AUTUMN_RUST, litter * 0.35 * (1.0 - rock));
     c = mix(c, rock_c, rock);
-    let drift = smooth(-0.35, 0.4, patch_noise(x as f32, y as f32, 12.0, 11) * 0.7
+    let drift = smooth(-0.45, 0.25, patch_noise(x as f32, y as f32, 12.0, 11) * 0.7
         + patch_noise(x as f32, y as f32, 4.0, 12) * 0.3);
-    let cover = p.winter * 0.72 * drift * (1.0 - rock * 0.7) * (1.0 - sunny * 0.4) * (1.0 - 0.6 * smooth(0.5, 1.2, slope));
+    let cover = p.winter * (0.76 + 0.24 * drift) * (1.0 - rock * 0.78) * (1.0 - sunny * 0.14) * (1.0 - 0.58 * smooth(0.55, 1.25, slope));
     c = mix(c, p.snow, cover);
     let lo = mix(p.grass_deep, STONE_SHADE_ALBEDO, rock);
     [c[0].max(lo[0] * 1.05), c[1].max(lo[1] * 1.05), c[2].max(lo[2] * 1.05)]
@@ -822,7 +952,7 @@ impl ShoreField {
             return None;
         }
         let raw_wet = Field::new(cx, cy, |x, y| (at(&s.water.depth, x, y) > BED_FILM) as i32 as f32);
-        let wet = blur_field(&raw_wet, cx, cy);
+        let wet = blur_field(&blur_field(&raw_wet, cx, cy), cx, cy);
         let raw_depth = Field::new(cx, cy, |x, y| at(&s.water.depth, x, y));
         let depth = blur_field(&raw_depth, cx, cy);
         let raw_bed = Field::new(cx, cy, |x, y| {
@@ -830,7 +960,7 @@ impl ShoreField {
                 .max(river_cell(s, x, y) * 0.9)
                 .max(smooth(BED_FILM, 0.02, raw_depth.get(x, y)))
         });
-        let bed = blur_field(&raw_bed, cx, cy);
+        let bed = blur_field(&blur_field(&raw_bed, cx, cy), cx, cy);
         let near = Field::new(cx, cy, |x, y| {
             let mut m = 0.0f32;
             for dy in -2..=2 {
@@ -1097,7 +1227,8 @@ fn canal_blend(s: &SimState, x: f32, y: f32, base: f32) -> f32 {
     if weight > 0.0 { base + (sum / weight - base) * weight.min(1.0) } else { base }
 }
 
-pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: usize, range: (f32, f32), lens: u8) -> Mesh {
+#[allow(clippy::too_many_arguments)]
+pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: usize, range: (f32, f32), lens: u8, ecology: &EcologyField) -> Mesh {
     let maxh = range.1;
     let (w, d) = (s.height.width() as i32, s.height.height() as i32);
     let subdivisions = canal_subdivisions(s, cx, cy);
@@ -1108,7 +1239,7 @@ pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: u
     let base_side = CHUNK / step + 1;
     let mut colours = Vec::with_capacity(base_side * base_side);
     for j in 0..base_side { for i in 0..base_side {
-        colours.push(vertex_color(s, p, range, x0 + (i * step) as i32, y0 + (j * step) as i32, lens));
+        colours.push(vertex_color(s, p, range, x0 + (i * step) as i32, y0 + (j * step) as i32, lens, ecology));
     } }
     if lens == DEPOSIT_LENS {
         let span = (CHUNK + step) as i32;
@@ -1137,13 +1268,24 @@ pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: u
         let (i, j) = ((fx.floor() as usize).min(base_side - 1), (fy.floor() as usize).min(base_side - 1));
         let get = |di: usize, dj: usize| colours[(j + dj).min(base_side - 1) * base_side + (i + di).min(base_side - 1)];
         let base_c = mix(mix(get(0, 0), get(1, 0), fx.fract()), mix(get(0, 1), get(1, 1), fx.fract()), fy.fract());
-        let (c, u0, u1) = match &shore {
+        let (c, mut u0, mut u1) = match &shore {
             Some(sh) if drop == 0.0 => {
                 let (swx, swy) = field.warped(x, y);
                 sh.sample(base_c, p, swx, swy, h, field.mask.bicubic(swx, swy).clamp(0.0, 1.0))
             }
             _ => (base_c, [0.0, 0.0], [0.0, 0.0]),
         };
+        if drop == 0.0 && !field.chambers.is_empty() {
+            let wp = Vec2::new(wx, wz);
+            if field.chambers.iter().any(|&(centre, axis, half, half_w, _)| {
+                let dv = wp - centre;
+                dv.dot(axis).abs() <= half + 0.15 && dv.dot(axis.perp()).abs() <= half_w + 0.15
+            }) {
+                u0[0] = 1.0;
+                u1[0] = 1.0;
+                u1[1] = u1[1].max(0.5);
+            }
+        }
         col.push(lin([c[0] * shade, c[1] * shade, c[2] * shade], 1.0));
         uv.push(u0);
         uv1.push(u1);
@@ -1238,12 +1380,49 @@ fn blob(d: &mut Detail, centre: Vec3, r: Vec3, yaw: f32, lean: f32, dark: Rgb, l
         for i in 0..SEG as u32 {
             let (a, b) = (base + j * SEG as u32 + i, base + j * SEG as u32 + (i + 1) % SEG as u32);
             let (c, e) = (a + SEG as u32, b + SEG as u32);
-            d.idx.extend_from_slice(&[a, c, b, b, c, e]);
+            d.idx.extend_from_slice(&[a, b, c, b, e, c]);
         }
     }
 }
 
-const DETAIL_DENSITY: f32 = 0.15;
+fn grass_tuft(d: &mut Detail, centre: Vec3, yaw: f32, height: f32, dark: Rgb, light: Rgb) {
+    let push = |d: &mut Detail, p: Vec3, n: Vec3, c: Rgb| -> u32 {
+        let idx = d.pos.len() as u32;
+        d.pos.push(p.to_array());
+        d.nor.push(n.to_array());
+        d.col.push(lin(c, 1.0));
+        d.uv.push([0.0, 0.0]);
+        d.uv1.push([0.0, 0.0]);
+        idx
+    };
+    for k in 0..3 {
+        let a = yaw + k as f32 * 2.15 + 0.25;
+        let out = Vec3::new(a.cos(), 0.0, a.sin());
+        let side = Vec3::new(-out.z, 0.0, out.x);
+        let h = height * (0.20 + 0.05 * (k % 2) as f32);
+        let w = 0.024;
+        let p0 = centre + out * 0.02 - Vec3::Y * 0.02;
+        let p1 = p0 + Vec3::Y * (h * 0.56) + out * (h * 0.22);
+        let p2 = p0 + Vec3::Y * h + out * (h * 0.62);
+        let n = (side.cross(p1 - p0)).normalize_or(Vec3::Y);
+        let mid = mix(dark, light, 0.55);
+        for s in [1.0f32, -1.0] {
+            let nv = n * s;
+            let b0 = push(d, p0 - side * w, nv, dark);
+            let b1 = push(d, p0 + side * w, nv, dark);
+            let m0 = push(d, p1 - side * (w * 0.55), nv, mid);
+            let m1 = push(d, p1 + side * (w * 0.55), nv, mid);
+            let tip = push(d, p2, nv, light);
+            if s > 0.0 {
+                d.idx.extend_from_slice(&[b0, b1, m1, b0, m1, m0, m0, m1, tip]);
+            } else {
+                d.idx.extend_from_slice(&[b0, m1, b1, b0, m0, m1, m0, tip, m1]);
+            }
+        }
+    }
+}
+
+const DETAIL_DENSITY: f32 = 0.28;
 
 fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field: &GroundField, d: &mut Detail) {
     let (w, h) = (s.height.width() as i32, s.height.height() as i32);
@@ -1275,7 +1454,7 @@ fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field:
                 let s1 = 0.06 + r.2 * 0.07;
                 let dark = if depth > BED_FILM { BED_DARK } else { SHORE_WET };
                 let light = if depth > BED_FILM { BED_PEBBLE } else { pal::STONE };
-                blob(d, c + Vec3::Y * 0.03, Vec3::new(s0, 0.045, s1), yaw, 0.0, dark, light);
+                blob(d, c + Vec3::Y * 0.015, Vec3::new(s0, 0.04, s1), yaw, 0.0, dark, light);
                 continue;
             }
             if r.0 > DETAIL_DENSITY || !dry_upland || slope_at(s, x, y) > 0.45 || at(&s.height, x, y) / maxh > 0.62 {
@@ -1283,16 +1462,18 @@ fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field:
             }
             let kind = r.0 / DETAIL_DENSITY;
             if kind < 0.5 || (kind < 0.8 && r.2 > p.bloom) {
-                let height = 1.0 - p.winter * 0.6;
-                for k in 0..2 {
-                    blob(d, c + Vec3::Y * (0.1 * height), Vec3::new(0.04, 0.17 * height, 0.15), yaw + k as f32 * 1.1, (k as f32 - 0.5) * 0.5, p.grass_deep, p.grass_light);
-                }
+                let height = 1.0 - p.winter * 0.52;
+                let tip = mix(p.grass_light, p.snow, p.winter * 0.65);
+                grass_tuft(d, c, yaw, height, p.grass_deep, tip);
             } else if kind < 0.8 {
                 let petal = if r.1 < 0.34 { pal::FLOWER_WHITE } else if r.1 < 0.67 { pal::FLOWER_PINK } else { pal::FLOWER_YELLOW };
-                blob(d, c + Vec3::Y * 0.09, Vec3::new(0.025, 0.09, 0.025), 0.0, 0.0, p.grass_deep, p.grass_deep);
-                blob(d, c + Vec3::Y * 0.19, Vec3::new(0.12, 0.08, 0.12), yaw, 0.0, petal, petal);
+                grass_tuft(d, c, yaw, 0.7, p.grass_deep, p.grass);
+                blob(d, c + Vec3::Y * 0.07, Vec3::new(0.016, 0.08, 0.016), 0.0, 0.0, p.grass_deep, p.grass);
+                blob(d, c + Vec3::Y * 0.16, Vec3::new(0.085, 0.048, 0.085), yaw, 0.0, mix(petal, p.grass_deep, 0.18), petal);
             } else {
-                blob(d, c + Vec3::Y * 0.07, Vec3::new(0.16, 0.1, 0.11), yaw, 0.0, pal::STONE_SHADE, pal::STONE);
+                let warm = mix(pal::STONE, BED_PEBBLE, r.1 * 0.65);
+                let top = mix(warm, p.snow, p.winter * 0.55);
+                blob(d, c + Vec3::Y * 0.025, Vec3::new(0.15, 0.075, 0.11), yaw, 0.0, pal::STONE_SHADE, top);
             }
         }
     }

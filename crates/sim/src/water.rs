@@ -1232,34 +1232,50 @@ fn dam_sides<'a>(state: &'a SimState, cells: &'a [Cell], idx: &'a [usize]) -> Op
     let depth = water.depth.as_slice();
     let n = state.height.width();
     let at = move |i: usize| ((i % n) as i64, (i / n) as i64);
+    let adj = |a: Cell, b: Cell| a.0.abs_diff(b.0).max(a.1.abs_diff(b.1)) == 1;
     let tangent = move |k: usize| {
-        let (a, b) = (cells[k.saturating_sub(1)], cells[(k + 1).min(cells.len() - 1)]);
+        let cur = cells[k];
+        let a = if k > 0 && adj(cells[k - 1], cur) { cells[k - 1] } else { cur };
+        let b = if k + 1 < cells.len() && adj(cells[k + 1], cur) { cells[k + 1] } else { cur };
         (b.0 as i64 - a.0 as i64, b.1 as i64 - a.1 as i64)
     };
     let raw = move |k: usize, m: usize| {
         let (t, c, p) = (tangent(k), at(idx[k]), at(m));
         (t.0 * (p.1 - c.1) - t.1 * (p.0 - c.0)).signum() as i32
     };
-    let wet: Vec<usize> = (0..idx.len()).filter(|&k| depth[idx[k]] > WET_EPS).collect();
-    if wet.is_empty() {
-        return None;
-    }
     let vel = water.velocity.as_slice();
-    let mut by_flow = 0.0f32;
-    for &k in &wet {
-        let (t, v) = (tangent(k), vel[idx[k]]);
-        by_flow += t.0 as f32 * v.1 - t.1 as f32 * v.0;
-    }
     let terrain = state.height.as_slice();
     let surface = |i: usize| terrain[i] + water.dam_height.as_slice()[i] + depth[i].max(0.0);
-    let mut by_level = 0.0f32;
-    for &k in &wet {
-        for m in neighbours8(n, idx[k]).filter(|&m| depth[m] > WET_EPS && !idx.contains(&m)) {
-            by_level -= raw(k, m) as f32 * surface(m);
+    let (mut dam_flow, mut adj_flow) = (0.0f32, 0.0f32);
+    let (mut neg, mut pos) = ((0.0f32, 0usize), (0.0f32, 0usize));
+    for (k, &i) in idx.iter().enumerate() {
+        let t = tangent(k);
+        if depth[i] > WET_EPS {
+            let v = vel[i];
+            dam_flow += t.0 as f32 * v.1 - t.1 as f32 * v.0;
+        }
+        for m in neighbours8(n, i).filter(|&m| depth[m] > WET_EPS && !idx.contains(&m)) {
+            let v = vel[m];
+            adj_flow += t.0 as f32 * v.1 - t.1 as f32 * v.0;
+            match raw(k, m) {
+                s if s < 0 => { neg.0 += surface(m); neg.1 += 1; }
+                s if s > 0 => { pos.0 += surface(m); pos.1 += 1; }
+                _ => {}
+            }
         }
     }
-    let sign = if by_flow.abs() > 1e-4 { by_flow.signum() } else if by_level.abs() > 1e-4 { by_level.signum() } else { return None };
-    Some(move |k: usize, m: usize| raw(k, m) * sign as i32)
+    let head = match (neg.1 > 0, pos.1 > 0) {
+        (true, false) => 1.0,
+        (false, true) => -1.0,
+        (true, true) => neg.0 / neg.1 as f32 - pos.0 / pos.1 as f32,
+        (false, false) => 0.0,
+    };
+    let sign = if dam_flow.abs() > 1e-4 { dam_flow }
+        else if head.abs() > 0.05 { head }
+        else if adj_flow.abs() > 1e-4 { adj_flow }
+        else if head.abs() > 1e-3 { head }
+        else { return None }.signum() as i32;
+    Some(move |k: usize, m: usize| raw(k, m) * sign)
 }
 
 pub(crate) struct StillPond {

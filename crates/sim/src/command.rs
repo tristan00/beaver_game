@@ -15,7 +15,6 @@ pub enum Command {
     GrowDam { dam: buildings::BuildingId, growth: DamGrowth, cells: Vec<water::Cell> },
     SetUpkeep { building: buildings::BuildingId, on: bool },
     Refit { building: buildings::BuildingId, refit: Option<maintenance::Refit> },
-    SetSlotOff { building: buildings::BuildingId, slot: usize, off: bool },
     Settle { cell: water::Cell },
     BreachDam { x: usize, y: usize },
     DigCanal { cells: Vec<water::Cell>, depth: f32 },
@@ -34,15 +33,17 @@ pub enum Command {
     AdjustRole { #[serde(default)] pond: ponds::PondId, role: jobs::Job, delta: i32 },
     SetBalance { building: buildings::BuildingId, on: bool },
     FillStore { store: buildings::BuildingId, on: bool },
-    SetPlantArea { building: buildings::BuildingId, sort: crate::inventory::SeedlingSort, area: Option<crate::work::Area> },
-    SetPlantPriority { building: buildings::BuildingId, priority: crate::inventory::SeedlingSort },
     AnswerJoin { id: society::RequestId, answer: society::Answer, #[serde(default)] pond: Option<ponds::PondId> },
     CancelSite { building: buildings::BuildingId },
     SetShoreLimit { #[serde(default)] pond: ponds::PondId, role: jobs::Job, cells: Option<u16> },
+    SetAutoAssign { #[serde(default)] pond: ponds::PondId, on: bool },
     SetPondLeader { pond: ponds::PondId, beaver: Option<colony::BeaverId> },
     PairBeavers { a: colony::BeaverId, b: colony::BeaverId, lodge: buildings::BuildingId },
     MigrateFamily { family: colony::FamilyId, lodge: buildings::BuildingId },
     ExileBeaver { beaver: colony::BeaverId },
+    PlaceField { seedbed: buildings::BuildingId, species: crate::fields::Species, cells: Vec<water::Cell> },
+    RemoveField { field: crate::fields::FieldId },
+    SetFieldHarvest { field: crate::fields::FieldId, harvest: crate::fields::HarvestAt },
 }
 
 impl Command {
@@ -106,7 +107,6 @@ impl SimState {
             }
             Command::Refit { building, refit: Some(refit) } => maintenance::order(self, building, refit),
             Command::Refit { building, refit: None } => maintenance::cancel(self, building).map(|_| ()),
-            Command::SetSlotOff { building, slot, off } => jobs::set_slot_off(self, building, slot, off),
             Command::Settle { cell } => {
                 let r = starts::settle(self, cell);
                 if r.is_ok() { ponds::invalidate(self); ponds::step(self); }
@@ -120,7 +120,13 @@ impl SimState {
             Command::GrowCanal { canal, growth, cells } => canals::grow(self, canal, growth, &cells),
             Command::PlaceBasin { area } => crate::basins::place(self, area).map(|_| ()),
             Command::DeepenBasin { basin } => crate::basins::deepen(self, basin),
-            Command::AddDamGate { dam, cell } => dams::add_gate(self, dam, cell),
+            Command::AddDamGate { dam, cell } => {
+                if canals::canal(self, dam).is_some() {
+                    canals::add_gate(self, dam, cell)
+                } else {
+                    dams::add_gate(self, dam, cell)
+                }
+            }
             Command::SetGate { building, cell, setting } => gates::set_gate(self, building, cell, setting),
             Command::UpgradeLock { building, cell } => crate::locks::order(self, building, cell),
             Command::RemoveGate { building, cell } => crate::gates::remove(self, building, cell),
@@ -130,6 +136,17 @@ impl SimState {
             Command::SetPaused { building, paused } => jobs::set_paused(self, building, paused),
             Command::AdjustRole { pond, role, delta } => jobs::adjust_role(self, pond, role, delta),
             Command::SetShoreLimit { pond, role, cells } => { ponds::set_shore_limit(self, pond, role, cells); Ok(()) }
+            Command::SetAutoAssign { pond, on } => {
+                ponds::set_auto_assign(self, pond, on);
+                if on {
+                    let clear: Vec<_> = self.ponds.manual_free.iter().copied()
+                        .filter(|&id| ponds::pond_of_beaver(self, id) == pond)
+                        .collect();
+                    for id in clear { self.ponds.manual_free.remove(&id); }
+                    jobs::auto_assign_pond(self, pond);
+                }
+                Ok(())
+            }
             Command::CancelSite { building } => {
                 let r = self.cancel_site(building).map(|_| ());
                 if r.is_ok() { ponds::invalidate(self); }
@@ -149,27 +166,6 @@ impl SimState {
                     return Err(SimError::InvalidCommand(format!("building {} is not a finished store", store.0)));
                 }
                 if on { self.work.fills.insert(store); } else { self.work.fills.remove(&store); }
-                Ok(())
-            }
-            Command::SetPlantArea { building, sort, area } => {
-                let ok = self.buildings.building(building).is_some_and(|b| b.is_complete() && b.kind.seats(crate::content::Duty::Forest));
-                if !ok {
-                    return Err(SimError::InvalidCommand(format!("building {} is not a finished seedling bed", building.0)));
-                }
-                let max = self.world.size.saturating_sub(1);
-                let norm = area.map(|a| crate::work::Area {
-                    min: (a.min.0.min(a.max.0).min(max), a.min.1.min(a.max.1).min(max)),
-                    max: (a.min.0.max(a.max.0).min(max), a.min.1.max(a.max.1).min(max)),
-                });
-                self.work.nurseries.entry(building).or_default().areas[sort.index()] = norm;
-                Ok(())
-            }
-            Command::SetPlantPriority { building, priority } => {
-                let ok = self.buildings.building(building).is_some_and(|b| b.is_complete() && b.kind.seats(crate::content::Duty::Forest));
-                if !ok {
-                    return Err(SimError::InvalidCommand(format!("building {} is not a finished seedling bed", building.0)));
-                }
-                self.work.nurseries.entry(building).or_default().priority = priority;
                 Ok(())
             }
             Command::AnswerJoin { id, answer, pond } => {
@@ -208,6 +204,9 @@ impl SimState {
                 ponds::step(self);
                 Ok(())
             }
+            Command::PlaceField { seedbed, species, cells } => crate::fields::place_field(self, seedbed, species, &cells).map(|_| ()),
+            Command::RemoveField { field } => crate::fields::remove_field(self, field),
+            Command::SetFieldHarvest { field, harvest } => crate::fields::set_harvest(self, field, harvest),
         };
         if res.is_ok() { agents::wake_idle(self); }
         res
@@ -239,7 +238,7 @@ fn order_in_range(sim: &SimState, id: colony::BeaverId, order: agents::Assignmen
         agents::Assignment::Resource(rid, _) => sim.resources.get(rid).is_some_and(|r| agents::in_lodge_range(sim, id, r.cell)),
         agents::Assignment::Area(_, a) => agents::in_lodge_range(sim, id, a.centre()),
         agents::Assignment::Work(b) | agents::Assignment::Build(Some(b)) | agents::Assignment::Mend(Some(b)) => agents::place_in_lodge_range(sim, id, b),
-        agents::Assignment::Build(None) | agents::Assignment::Mend(None) => true,
+        agents::Assignment::Build(None) | agents::Assignment::Mend(None) | agents::Assignment::Farm => true,
     }
 }
 
@@ -257,6 +256,7 @@ fn apply_assign(sim: &mut SimState, who: Vec<colony::BeaverId>, to: Option<agent
         for id in who {
             sim.work.vacate(id);
             sim.agents.assign(id, None);
+            sim.ponds.manual_free.insert(id);
         }
         return Ok(());
     };
@@ -301,6 +301,7 @@ fn apply_assign(sim: &mut SimState, who: Vec<colony::BeaverId>, to: Option<agent
         if ok && !queue { ag.queue.clear(); }
         sim.agents.by_id.insert(id, ag);
         if ok {
+            sim.ponds.manual_free.remove(&id);
             placed += 1;
         } else {
             last_err = Some(match a {

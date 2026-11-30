@@ -46,6 +46,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, mut meshes: 
     commands.spawn((
         PortraitCam,
         Camera3d::default(),
+        bevy::light::cluster::ClusterConfig::Single,
         Camera { order: -5, is_active: false, ..default() },
         Tonemapping::SomewhatBoringDisplayTransform,
         RenderTarget::Image(image.clone().into()),
@@ -55,9 +56,24 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, mut meshes: 
     let mud = |c: Color| StandardMaterial { base_color: c, perceptual_roughness: 1.0, cull_mode: None::<Face>, ..default() };
     commands.spawn((Mesh3d(meshes.add(Cylinder::new(3.0, 0.1))), MeshMaterial3d(mats.add(mud(Color::srgb(0.36, 0.26, 0.18)))), Transform::from_translation(AT - Vec3::Y * 0.05), layer.clone()));
     commands.spawn((Mesh3d(meshes.add(Sphere::new(2.6))), MeshMaterial3d(mats.add(mud(Color::srgb(0.27, 0.19, 0.13)))), Transform::from_translation(AT).with_scale(Vec3::new(1.0, 0.7, 1.0)), layer.clone()));
+    let den_sticks = super::meshgen::build_mesh(&mut meshes, |mb| {
+        let mut r = super::meshgen::Rng(909);
+        for i in 0..22 {
+            let a = i as f32 / 22.0 * std::f32::consts::TAU + r.range(-0.1, 0.1);
+            let p0 = Vec3::new(a.cos() * 2.35, -0.05, a.sin() * 2.35);
+            let p1 = Vec3::new((a + r.range(-0.35, 0.35)).cos() * 1.4, r.range(1.1, 1.65), (a + r.range(-0.35, 0.35)).sin() * 1.4);
+            super::models::stick(mb, p0, p1, 0.075, r.next());
+        }
+    });
+    commands.spawn((Mesh3d(den_sticks), MeshMaterial3d(mats.add(mud(Color::srgb(0.75, 0.72, 0.68)))), Transform::from_translation(AT), layer.clone()));
     commands.spawn((
         PointLight { color: Color::srgb(1.0, 0.82, 0.6), intensity: 60_000.0, range: 8.0, ..default() },
         Transform::from_translation(AT + Vec3::new(0.6, 1.3, 1.1)),
+        layer.clone(),
+    ));
+    commands.spawn((
+        PointLight { color: Color::srgb(0.75, 0.62, 0.48), intensity: 18_000.0, range: 8.0, ..default() },
+        Transform::from_translation(AT + Vec3::new(-1.1, 0.9, -1.0)),
         layer,
     ));
     commands.insert_resource(PortraitImage(image));
@@ -69,8 +85,8 @@ fn choose(
     hud: Option<Res<crate::hud::HudState>>,
     sim: Res<crate::state::Sim>,
     mut focus: ResMut<PortraitFocus>,
-    live: Query<(&BeaverSprite, &Visibility), Or<(With<SimBeaver>, With<BodySprite>)>>,
-    stand_in: Query<(Entity, &BeaverSprite), With<StandIn>>,
+    live: Query<(&BeaverSprite, &Visibility), (Or<(With<SimBeaver>, With<BodySprite>)>, Without<StandIn>)>,
+    mut stand_in: Query<(Entity, &mut BeaverSprite), With<StandIn>>,
     mut cam: Query<(Entity, &mut Camera, Option<&RenderLayers>), With<PortraitCam>>,
 ) {
     let cand = hud.as_ref().and_then(|h| match h.detail() { Some(crate::hud::Detail::Candidate(id)) => Some(id), _ => None });
@@ -99,11 +115,17 @@ fn choose(
             c.clear_color = ClearColorConfig::Default;
         }
     }
-    let have = stand_in.iter().next();
-    if have.map(|h| h.1.id) == den {
-        return;
-    }
-    if let Some((e, _)) = have {
+    if let Some((e, mut sp)) = stand_in.iter_mut().next() {
+        if Some(sp.id) == den {
+            if cand.is_none() {
+                let bid = sim::colony::BeaverId(sp.id);
+                if let Some(b) = sim.0.colony.beaver(bid) {
+                    sp.look = look_of(&sim.0, bid);
+                    sp.kit = super::kit_factor(b.age_days);
+                }
+            }
+            return;
+        }
         commands.entity(e).despawn();
     }
     let Some(id) = den else { return };
@@ -141,11 +163,11 @@ impl Shot {
     fn of(pose: Pose) -> Shot {
         match pose {
             Pose::Walk | Pose::Run | Pose::Climb => Shot { side: 0.35, dist: 3.0, up: 0.95, aim: 0.55, ahead: 0.0 },
-            Pose::Carry => Shot { side: 0.35, dist: 3.4, up: 1.2, aim: 0.9, ahead: 0.0 },
-            Pose::Forage => Shot { side: 1.1, dist: 3.4, up: 1.2, aim: 0.9, ahead: 0.2 },
-            Pose::Watch => Shot { side: 0.6, dist: 3.4, up: 1.2, aim: 0.9, ahead: 0.0 },
+            Pose::Carry => Shot { side: 0.48, dist: 3.6, up: 1.25, aim: 0.92, ahead: 0.0 },
+            Pose::Forage => Shot { side: 1.0, dist: 3.6, up: 1.25, aim: 0.95, ahead: 0.15 },
+            Pose::Watch => Shot { side: 0.55, dist: 3.9, up: 1.48, aim: 1.18, ahead: 0.0 },
             Pose::Swim | Pose::Push => Shot { side: 0.4, dist: 3.0, up: 0.7, aim: 0.25, ahead: 0.0 },
-            Pose::Gnaw | Pose::Buck | Pose::Dig | Pose::Work | Pose::Mend | Pose::Handle => Shot { side: 1.1, dist: 3.0, up: 1.1, aim: 0.55, ahead: 0.35 },
+            Pose::Gnaw | Pose::Buck | Pose::Dig | Pose::Work | Pose::Mend | Pose::Handle => Shot { side: 1.1, dist: 3.2, up: 1.15, aim: 0.65, ahead: 0.3 },
             _ => Shot { side: 0.6, dist: 2.8, up: 1.0, aim: 0.5, ahead: 0.0 },
         }
     }
@@ -206,7 +228,7 @@ fn things_near(s: &sim::SimState, at: (usize, usize)) -> std::collections::HashM
     out
 }
 
-fn clear(s: &sim::SimState, things: &std::collections::HashMap<(usize, usize), f32>, look: Vec3, off: Vec3) -> f32 {
+fn clear(s: &sim::SimState, things: &std::collections::HashMap<(usize, usize), f32>, others: &[Vec3], look: Vec3, off: Vec3) -> f32 {
     use sim::nav::Surface;
     const STEPS: usize = 12;
     let own = cell_of(s, look);
@@ -215,7 +237,8 @@ fn clear(s: &sim::SimState, things: &std::collections::HashMap<(usize, usize), f
         let c = cell_of(s, p);
         let solid = matches!(s.nav.surface_at(c), Some(Surface::Solid | Surface::LodgeInside));
         let thing = if c == own { 0.0 } else { things.get(&c).copied().unwrap_or(0.0) };
-        if p.y < floor(s, p) + if solid { 1.6 } else { 0.05f32 }.max(thing) {
+        let blocked = others.iter().any(|&o| (p - o).length_squared() < 0.42);
+        if blocked || p.y < floor(s, p) + if solid { 1.6 } else { 0.05f32 }.max(thing) {
             return (i - 1) as f32 / STEPS as f32;
         }
     }
@@ -264,10 +287,15 @@ fn aim(
         let look = tr.translation + Vec3::Y * want.aim * size + fwd * want.ahead * size;
         let base = want.side;
         let things = things_near(s, cell_of(s, tr.translation));
+        let others: Vec<Vec3> = live
+            .iter()
+            .filter(|(_, t, sp, v)| sp.id != id && **v != Visibility::Hidden && t.translation.distance_squared(tr.translation) < 25.0)
+            .map(|(_, t, _, _)| t.translation + Vec3::Y * 0.45 * t.scale.y)
+            .collect();
         let mut best = (-1.0, want);
-        for side in [st.sign * base, -st.sign * base, st.sign * (base + 0.7), -st.sign * (base + 0.7)] {
+        for side in [st.sign * base, -st.sign * base, st.sign * (base + 0.7), -st.sign * (base + 0.7), st.sign * (base + 1.3), -st.sign * (base + 1.3)] {
             let sh = Shot { side, ..want };
-            let c = clear(s, &things, look, offset(&sh));
+            let c = clear(s, &things, &others, look, offset(&sh));
             if c > best.0 + 0.01 {
                 best = (c, sh);
             }

@@ -95,7 +95,7 @@ refits.Facing = { per_cell = [["Pebbles", 1.5]], labour_per_cell = 0.5, min_labo
 [[building]]
 key = "FoodCache"
 name = "Food cache"
-summary = "Stores colony food"
+summary = "Stores pond food"
 footprint = [3, 3]
 work = 8.0
 capacity = 300.0
@@ -132,27 +132,40 @@ footing_size = [1.6, 1.4]
 icon = "PebbleHeap"
 hotkey = "N"
 menu = 5
-category = "Yield"
+category = "Stores"
 
 [[building]]
-key = "SeedlingBed"
-name = "Seedling bed"
-summary = "Grows trees and plants"
-footprint = [2, 2]
-work = 6.0
-capacity = 80.0
-requires = "FoodCache"
-cost = [["Sticks", 10.0], ["Mud", 2.0]]
-slots = ["Planter"]
-stores = ["Seedlings"]
+key = "Seedbed"
+name = "Seedbed"
+summary = "Tends species planting fields"
+footprint = [3, 3]
+work = 7.0
+requires = "Lodge"
+cost = [["Sticks", 14.0], ["Mud", 6.0]]
+seedbed = true
 wear = 0.00065
-model = "willow_shallows"
-footing = "ring"
-footing_size = [1.75, 1.45]
-icon = "SeedlingBed"
+model = "seedbed"
+footing = "mound"
+footing_size = [2.7, 2.3]
+icon = "Seedbed"
 hotkey = "F"
 menu = 6
-category = "Yield"
+category = "Colony"
+
+[[building]]
+key = "Field"
+name = "Field"
+summary = "Plants and tends a chosen species"
+footprint = [1, 1]
+work = 0.0
+built_as = "Field"
+requires = "Seedbed"
+wear = 0.0
+model = "seedbed"
+icon = "Field"
+hotkey = "T"
+menu = 7
+category = "Colony"
 
 [[building]]
 key = "HaulMound"
@@ -162,7 +175,7 @@ footprint = [2, 2]
 work = 6.0
 requires = "StickPile"
 cost = [["Sticks", 10.0], ["Mud", 3.0]]
-slots = ["Hauler", "Hauler", "Hauler"]
+slots = ["Hauler"]
 wear = 0.00065
 model = "haul_island"
 footing = "mound"

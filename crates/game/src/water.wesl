@@ -3,8 +3,9 @@ import bevy_pbr::render::{
     pbr_functions::main_pass_post_lighting_processing,
     forward_io::{VertexOutput, FragmentOutput},
     mesh_view_bindings as view_bindings,
+    mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
+    shadows::fetch_directional_shadow,
 };
-import bevy_render::color_operations::{linear_to_srgb, srgb_to_linear};
 
 struct WaterStyle {
     shallow: vec4<f32>,
@@ -15,9 +16,47 @@ struct WaterStyle {
 }
 @group(3) @binding(100) var<uniform> water: WaterStyle;
 
+fn water_sun_vis(world_pos: vec4<f32>, frag_xy: vec2<f32>) -> f32 {
+    if view_bindings::lights.n_directional_lights == 0u {
+        return 1.0;
+    }
+    if (view_bindings::lights.directional_lights[0].flags & DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) == 0u {
+        return 1.0;
+    }
+    let view_z = dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z
+    ), world_pos);
+    return fetch_directional_shadow(0u, world_pos, vec3(0.0, 1.0, 0.0), view_z, frag_xy);
+}
+
 fn hash2(p: vec2<f32>) -> vec2<f32> {
     let q = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
     return fract(sin(q) * 43758.5453) * 2.0 - 1.0;
+}
+
+fn ice_voronoi(p: vec2<f32>) -> f32 {
+    let n = floor(p);
+    let f = p - n;
+    var d1 = 8.0;
+    var d2 = 8.0;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let g = vec2(f32(i), f32(j));
+            let o = hash2(n + g) * 0.5 + 0.5;
+            let r = g + 0.12 + 0.76 * o - f;
+            let d = dot(r, r);
+            if d < d1 {
+                d2 = d1;
+                d1 = d;
+            } else if d < d2 {
+                d2 = d;
+            }
+        }
+    }
+    return sqrt(d2) - sqrt(d1);
 }
 
 fn noise(p: vec2<f32>) -> f32 {
@@ -35,7 +74,7 @@ fn ripples(p: vec2<f32>, dir: vec2<f32>, stretch: f32, detail: f32) -> f32 {
     var h = 0.0;
     for (var k = 0; k < 3; k++) {
         let q = p - dir * (f32(k) * 0.45 * stretch);
-        h += noise(q * 1.1) * 0.65 + noise(q * 2.3 + 7.3) * 0.3 * detail;
+        h += noise(q * 0.62) * 0.65 + noise(q * 1.55 + 7.3) * 0.35 * detail;
     }
     return h / 3.0;
 }
@@ -105,26 +144,31 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let s = surface(p, vel, t, detail) * (1.0 - frozen);
     let speed = length(vel);
 
-    let amp = (0.06 + 0.18 * smoothstep(0.05, 0.6, speed)) * (1.0 - 0.7 * smoothstep(0.15, 0.8, pix));
-    let displaced = vec3(in.world_position.x, s * amp, in.world_position.z);
-    let normal = normalize(cross(dpdy(displaced), dpdx(displaced)));
-    let n = select(-normal, normal, normal.y >= 0.0);
+    let overcast = water.shallow.w;
+    let vis = smoothstep(0.20, 0.80, water_sun_vis(in.world_position, pbr_input.frag_coord.xy));
+
+    let amp = (0.032 + 0.11 * smoothstep(0.05, 0.6, speed)) * (1.0 - 0.65 * smoothstep(0.15, 0.8, pix));
+    let eps = max(0.06, pix * 0.5);
+    let sx = surface(p + vec2(eps, 0.0), vel, t, detail) * (1.0 - frozen);
+    let sz = surface(p + vec2(0.0, eps), vel, t, detail) * (1.0 - frozen);
+    let n = normalize(vec3((s - sx) * amp / eps, 1.0, (s - sz) * amp / eps));
     let v = normalize(view_bindings::view.world_position - in.world_position.xyz);
 
     let deep = 1.0 - exp(-depth / water.look.x);
     var col = mix(water.shallow.rgb, water.deep.rgb, deep);
-    col *= 1.0 + 0.16 * s * (0.4 + 1.2 * smoothstep(0.03, 0.4, speed));
-    let streak = smoothstep(0.1, 0.35, s) * smoothstep(0.04, 0.35, speed);
-    col = mix(col, water.shallow.rgb * 1.35, streak * 0.26);
+    col *= 1.0 + 0.075 * s * (0.4 + 1.1 * smoothstep(0.03, 0.4, speed));
+    let streak = smoothstep(0.12, 0.36, s) * smoothstep(0.04, 0.35, speed);
+    col = mix(col, water.shallow.rgb * 1.28, streak * 0.22);
     var alpha = mix(water.look.y, water.look.z, 1.0 - exp(-depth / 0.55));
 
+    let sky_tint = mix(vec3(0.78, 0.88, 0.94), vec3(0.62, 0.66, 0.72), overcast * 0.7);
     let fresnel = pow(1.0 - max(dot(n, v), 0.0), 4.0);
-    col = mix(col, vec3(0.80, 0.89, 0.93), fresnel * 0.22);
+    col = mix(col, sky_tint, fresnel * 0.24);
     var glint = 0.0;
     if view_bindings::lights.n_directional_lights > 0u {
         let l = normalize(view_bindings::lights.directional_lights[0].direction_to_light);
         let h = normalize(l + v);
-        glint = pow(max(dot(n, h), 0.0), 60.0) * 0.35;
+        glint = pow(max(dot(n, h), 0.0), 72.0) * 0.34 * vis * (1.0 - 0.7 * overcast);
     }
 
     let edge_n = (noise(p * 1.9 + vec2(3.1, 7.4)) * 0.65 + noise(p * 4.2 - vec2(5.2, 1.7)) * 0.35) * 0.045;
@@ -136,19 +180,30 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let rapids = white * smoothstep(0.35, 0.7, churn + white * 0.3);
     let foam = clamp(max(shore, rapids), 0.0, 1.0);
     col = mix(col, water.foam.rgb, foam);
+    col *= mix(vec3(0.72, 0.76, 0.88), vec3(1.0), mix(1.0, vis, 1.0 - 0.35 * overcast));
+    col *= 1.0 - 0.14 * overcast;
     alpha *= smoothstep(0.0, 0.065, edge_d);
     alpha = max(alpha, foam * 0.85 * smoothstep(0.0, 0.025, edge_d));
     col += vec3(glint);
     alpha = min(1.0, alpha + glint);
 
-    let ice = frozen * smoothstep(0.0, 0.008, depth);
+    let ice = frozen * smoothstep(0.0, 0.045, edge_d);
     let ice_grain = noise(p * 0.18) * 0.5 + 0.5;
-    let cracks = 1.0 - smoothstep(0.0, 0.055, abs(noise(p * 0.35 + vec2(8.0, 3.0))));
-    let frost = smoothstep(-0.2, 0.5, noise(p * 0.11 + vec2(2.0, 5.0)));
-    var ice_col = mix(water.ice.rgb * (0.86 + ice_grain * 0.14), vec3(0.88, 0.93, 0.95), 0.4 + 0.45 * frost);
-    ice_col = mix(ice_col, water.deep.rgb * 0.7, cracks * 0.3);
+    let pw = p + vec2(noise(p * 0.42 + vec2(1.4, 5.2)), noise(p * 0.42 + vec2(9.7, 2.8))) * 0.65
+        + vec2(noise(p * 1.15 - vec2(3.3, 6.1)), noise(p * 1.15 + vec2(7.2, 1.9))) * 0.18;
+    let crack_mask = smoothstep(-0.15, 0.55, noise(p * 0.14 + vec2(6.1, 2.4)));
+    let crack_a = (1.0 - smoothstep(0.0, 0.048, ice_voronoi(pw * 0.21 + vec2(2.3, 1.7)))) * (0.35 + 0.65 * crack_mask);
+    let crack_b = (1.0 - smoothstep(0.0, 0.032, ice_voronoi(pw * 0.52 - vec2(4.1, 3.2)))) * 0.38 * detail * crack_mask;
+    let cracks = clamp(max(crack_a, crack_b), 0.0, 1.0);
+    let winter = water.foam.w;
+    let frost = smoothstep(-0.15, 0.55, noise(p * 0.12 + vec2(2.0, 5.0)) + 0.3 * noise(p * 0.38));
+    let ice_base = mix(vec3(0.46, 0.53, 0.58), water.ice.rgb, 0.35 + 0.65 * winter);
+    var ice_col = mix(ice_base * (0.88 + ice_grain * 0.12), vec3(0.88, 0.93, 0.96), mix(0.18 + 0.28 * frost, 0.38 + 0.48 * frost, winter));
+    ice_col = mix(ice_col, water.deep.rgb * 0.64, cracks * 0.32);
+    ice_col *= mix(vec3(0.62, 0.70, 0.84), vec3(1.0), mix(1.0, vis, 1.0 - 0.35 * overcast));
+    ice_col *= 1.0 - 0.12 * overcast;
     col = mix(col, ice_col, ice * 0.96);
-    alpha = mix(alpha, 0.97, ice);
+    alpha = mix(alpha, 0.96 * smoothstep(0.0, 0.055, edge_d), ice);
 
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr_input, vec4(undo_display_transform(col), alpha));

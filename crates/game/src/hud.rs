@@ -7,6 +7,7 @@ mod costs;
 mod dam_panel;
 mod elevation;
 mod family;
+mod field_picker;
 mod input;
 mod inspect;
 mod journal;
@@ -65,7 +66,7 @@ const UI_FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/FiraSans-Bold.ttf");
 const SETTLE_AFTER_S: f32 = 0.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Tool { #[default] None, Building(BuildingKind), Dam, Canal, Basin, Opening(BuildingId, Opening), PlantArea(BuildingId, sim::inventory::SeedlingSort) }
+pub enum Tool { #[default] None, Building(BuildingKind), Dam, Canal, Basin, Opening(BuildingId, Opening), Field(sim::fields::Species) }
 
 impl Tool {
     pub fn of(kind: BuildingKind) -> Tool {
@@ -81,6 +82,8 @@ pub enum DamTab { #[default] Status, History }
 pub enum ColonyTab { Work, Ponds, Families, Pairing }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum WorksTab { #[default] Dams, Canals, Rafts, Buildings, Upkeep }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LodgeTab { #[default] Residents, FamilyTree }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LedgerTab { Beavers, Lodges, Ponds, Works, Stores, Charts, Run }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -109,7 +112,7 @@ impl LedgerView {
     pub const fn works(id: BuildingId) -> Self { Self { tab: LedgerTab::Works, detail: Some(Detail::Works(id)) } }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Overlay { Colony(ColonyTab), Ledger(LedgerView) }
+pub enum Overlay { Colony(ColonyTab), Ledger(LedgerView), FieldPicker }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Msg { pub icon: Option<(Icon, Color)>, pub icon2: Option<(Icon, Color)>, pub text: String }
 
@@ -142,13 +145,16 @@ pub struct HudState {
     pub back: Vec<LedgerView>,
     pub span: Span,
     pub works_tab: WorksTab,
+    pub lodge_tab: LodgeTab,
     pub sort: (BeaverCol, bool),
     pub beaver_filter: BeaverFilter,
     pub ledger_pond: Option<sim::ponds::PondId>,
     pub only_empty_lodges: bool,
     pub peek: Option<BeaverId>,
     pub journal_open: bool,
+    pub lenses_open: bool,
     pub paths_only: Option<Option<Job>>,
+    pub ecology_only: Option<sim::fields::Species>,
     undo: Vec<BuildingId>,
     pub selected: Vec<BeaverId>,
     pub follow: Option<BeaverId>,
@@ -160,11 +166,18 @@ pub struct HudState {
 }
 
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum MapLens { #[default] World, Water, Forest, Elevation, Deposits, Paths, Rafts }
+pub enum MapLens { #[default] World, Water, Ecology, Elevation, Deposits, Paths, Rafts }
 
 impl MapLens {
     pub fn code(self) -> u8 {
-        match self { MapLens::World | MapLens::Paths => 0, MapLens::Water => 1, MapLens::Forest => 3, MapLens::Elevation => 4, MapLens::Deposits => crate::terrain_render::DEPOSIT_LENS, MapLens::Rafts => crate::terrain_render::RAFT_LENS }
+        match self {
+            MapLens::World | MapLens::Paths => 0,
+            MapLens::Water => crate::terrain_render::WATER_LENS,
+            MapLens::Ecology => crate::terrain_render::ECOLOGY_LENS,
+            MapLens::Elevation => crate::terrain_render::ELEVATION_LENS,
+            MapLens::Deposits => crate::terrain_render::DEPOSIT_LENS,
+            MapLens::Rafts => crate::terrain_render::RAFT_LENS,
+        }
     }
 }
 
@@ -225,8 +238,10 @@ pub enum HudAction {
     DamCell(Cell),
     DamTab(DamTab),
     ConfirmLine,
+    ToggleLenses,
     SetLens(MapLens),
     PathsOnly(Option<Job>),
+    EcologyOnly(sim::fields::Species),
     Span(Span),
     Sort(BeaverCol),
     Journal(bool),
@@ -245,10 +260,13 @@ pub enum HudAction {
     LedgerPond(Option<sim::ponds::PondId>),
     ToggleEmptyLodges,
     WorksTab(WorksTab),
+    LodgeTab(LodgeTab),
+    OpenLodge(BuildingId, LodgeTab),
     ManagePond(sim::ponds::PondId),
     OpenWorks(BuildingId),
     OpenRafts,
-    DrawPlantArea(BuildingId, sim::inventory::SeedlingSort),
+    StartField(sim::fields::Species),
+    RemoveField(sim::fields::FieldId),
 }
 
 pub fn reset_for_new_game(world: &mut World) {
@@ -266,6 +284,27 @@ impl HudState {
         self.line.clear();
         self.corners.clear();
     }
+    pub(crate) fn pick_building(&mut self, kind: BuildingKind, sel: &mut Selection) {
+        if kind.is_field() {
+            if self.overlay == Some(Overlay::FieldPicker) {
+                self.set_overlay(None);
+            } else {
+                self.set_tool(Tool::None);
+                self.build_cat = kind.category();
+                self.select(sel, Selection::None);
+                self.set_overlay(Some(Overlay::FieldPicker));
+            }
+            return;
+        }
+        if self.overlay == Some(Overlay::FieldPicker) {
+            self.set_overlay(None);
+        }
+        let t = Tool::of(kind);
+        let next = if self.tool == t { Tool::None } else { t };
+        self.set_tool(next);
+        if next != Tool::None { self.build_cat = kind.category(); }
+        self.select(sel, Selection::None);
+    }
     fn finish_placement(&mut self) { self.set_tool(Tool::None); }
     pub fn colony(&self) -> Option<ColonyTab> { match self.overlay { Some(Overlay::Colony(t)) => Some(t), _ => None } }
     pub fn ledger(&self) -> Option<LedgerView> { match self.overlay { Some(Overlay::Ledger(v)) => Some(v), _ => None } }
@@ -273,15 +312,16 @@ impl HudState {
     pub fn opening(&self) -> Option<(BuildingId, Opening)> { match self.tool { Tool::Opening(id, o) => Some((id, o)), _ => None } }
     pub fn is_busy(&self, sel: Selection, lens: MapLens, welcome: bool) -> bool {
         welcome || self.tool != Tool::None || self.build_cat.is_some() || self.overlay.is_some()
-            || self.open_badge.is_some() || self.journal_open || self.follow.is_some()
+            || self.open_badge.is_some() || self.journal_open || self.lenses_open || self.follow.is_some()
             || sel != Selection::None || !self.selected.is_empty() || lens != MapLens::World
     }
     pub fn dismiss_top(&mut self, sel: &mut Selection, lens: &mut MapLens, welcome: &mut bool) {
         if *welcome { *welcome = false; }
         else if self.tool != Tool::None { self.set_tool(Tool::None); }
-        else if self.build_cat.is_some() { self.build_cat = None; }
         else if !self.back.is_empty() { self.page_back(); }
         else if self.overlay.is_some() { self.overlay = None; }
+        else if self.lenses_open { self.lenses_open = false; }
+        else if self.build_cat.is_some() { self.build_cat = None; }
         else if self.open_badge.is_some() { self.open_badge = None; }
         else if self.journal_open { self.journal_open = false; }
         else if self.follow.is_some() { self.follow = None; }
@@ -483,7 +523,8 @@ fn load_ui_font(mut fonts: ResMut<Assets<Font>>) {
 fn env_lens() -> Option<MapLens> {
     match std::env::var("BC_LENS").as_deref() {
         Ok("water") => Some(MapLens::Water),
-        Ok("height") => Some(MapLens::Elevation),
+        Ok("ecology") => Some(MapLens::Ecology),
+        Ok("elevation" | "height") => Some(MapLens::Elevation),
         Ok("deposits") => Some(MapLens::Deposits),
         Ok("paths") => Some(MapLens::Paths),
         Ok("rafts") => Some(MapLens::Rafts),
@@ -495,7 +536,8 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, load_ui_font).init_resource::<Notices>().init_resource::<WolfCues>()
             .insert_resource(ActiveLens(env_lens().unwrap_or_default()));
-        if app.world().resource::<crate::cli::Cli>().screenshot.is_some() && std::env::var_os("BC_HUD").is_none() { return; }
+        let shot = app.world().resource::<crate::cli::Cli>().screenshot.is_some();
+        if shot && std::env::var_os("BC_HUD").is_none() { return; }
         paths::setup(app);
         app.init_resource::<HudState>().init_resource::<Hover>().init_resource::<PointerOverUi>()
             .init_resource::<PointerOverPin>().init_resource::<CursorUi>().init_resource::<MapLens>()
@@ -515,6 +557,87 @@ impl Plugin for HudPlugin {
             .add_systems(Update, elevation::update_contours.after(sync_lens).in_set(HudSet))
             .add_systems(Update, settle_dam_line.after(refresh_panels).in_set(HudSet))
             .add_systems(PreUpdate, fit_ui_scale);
+        if shot {
+            app.add_systems(Update, screenshot_hud_preset.before(ui::tip_draw).in_set(HudSet));
+        }
+    }
+}
+
+fn top_accomplished(s: &sim::SimState) -> Vec<BeaverId> {
+    let mut ranked: Vec<(u32, u32, i64, BeaverId)> = s.colony.beavers.iter().map(|b| {
+        let ep_sum: u32 = b.epithets.iter().map(|e| u32::from(e.tier())).sum();
+        let ep_max: u32 = b.epithets.iter().map(|e| u32::from(e.tier())).max().unwrap_or(0);
+        let rec = s.deeds.get(b.id);
+        let work = rec.map_or(0, |r| {
+            let g: f32 = sim::buildings::Good::all().map(|k| r.gathered[k] + r.rafted[k] * 2.0).sum();
+            (g + r.hauled + r.dam_loads as f32 * 5.0 + r.canal_cells as f32 * 4.0 + r.days_leading).round() as i64
+        });
+        (ep_max, ep_sum, work, b.id)
+    }).collect();
+    ranked.sort_by(|a, b| b.cmp(a));
+    ranked.into_iter().map(|x| x.3).collect()
+}
+
+fn screenshot_hud_preset(sim: Res<Sim>, mut hud: ResMut<HudState>, mut sel: ResMut<Selection>, mut lens: ResMut<MapLens>, mut tips: ResMut<Tips>, mut done: Local<bool>) {
+    let Ok(mode) = std::env::var("BC_HUD") else { return };
+    if !*done && sim.0.is_running() {
+        *done = true;
+        match mode.as_str() {
+            "lenses" => hud.lenses_open = true,
+            "rafts_map" => *lens = MapLens::Rafts,
+            "ledger_stores" => hud.set_overlay(Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Stores)))),
+            "ledger_ponds" => hud.set_overlay(Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Ponds)))),
+            "ledger_rafts" => {
+                hud.works_tab = WorksTab::Rafts;
+                hud.set_overlay(Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Works))));
+            }
+            "colony_ponds" => hud.set_overlay(Some(Overlay::Colony(ColonyTab::Ponds))),
+            "colony_work" => hud.set_overlay(Some(Overlay::Colony(ColonyTab::Work))),
+            "dam" => {
+                if let Some(id) = sim::ponds::list(&sim.0).first().and_then(|p| p.id.dam()) {
+                    hud.select(&mut sel, Selection::Site(id));
+                }
+            }
+            "raft_landing" => {
+                let flows = sim::raft_landing::flow_edges(&sim.0);
+                let id = flows.first().map(|f| f.from).or_else(|| {
+                    sim.0.buildings.buildings.iter().find(|b| b.is_complete() && b.kind.docks_rafts()).map(|b| b.id)
+                });
+                if let Some(id) = id {
+                    hud.select(&mut sel, Selection::Site(id));
+                }
+            }
+            "lodge_residents" | "lodge_tree" => {
+                if let Some(id) = sim.0.buildings.buildings.iter()
+                    .filter(|b| b.kind.is_home() && b.is_complete())
+                    .max_by_key(|b| sim.0.colony.lodge_family(b.id).map_or(0, |f| sim.0.colony.beavers.iter().filter(|bv| bv.family == f).count()))
+                    .map(|b| b.id)
+                {
+                    hud.lodge_tab = if mode == "lodge_tree" { LodgeTab::FamilyTree } else { LodgeTab::Residents };
+                    hud.set_overlay(Some(Overlay::Ledger(LedgerView::lodge(id))));
+                }
+            }
+            "selected_beaver" => {
+                if let Some(&id) = top_accomplished(&sim.0).first() {
+                    hud.select(&mut sel, Selection::Beaver(id));
+                }
+            }
+            other if let Some(idx) = other.strip_prefix("top_beaver:").and_then(|x| x.parse::<usize>().ok()) => {
+                if let Some(&id) = top_accomplished(&sim.0).get(idx) {
+                    hud.set_overlay(Some(Overlay::Ledger(LedgerView::beaver(id))));
+                }
+            }
+            _ => {}
+        }
+    }
+    let tip = match mode.as_str() {
+        "food_tip" => Some((panels::good_tip(&sim.0, sim::buildings::Good::food()), Vec2::new(20.0, 46.0))),
+        "beaver_tip" => Some((panels::headcount_tip(&sim.0), Vec2::new(140.0, 46.0))),
+        _ => None,
+    };
+    if let Some((t, pos)) = tip {
+        tips.layers.clear();
+        tips.layers.push(ui::Layer { src: ui::TipSrc::World(0), tip: t, pos, frozen: true, opened: 0.0, last_held: 9999.0 });
     }
 }
 
@@ -585,6 +708,10 @@ pub(crate) fn add_beaver_tip(s: &sim::SimState, b: BuildingId) -> Tip {
     t
 }
 
+fn opening_alive(s: &sim::SimState, sel: Selection, id: BuildingId) -> bool {
+    sel == Selection::Site(id) && (sim::dams::dam(s, id).is_some() || sim::canals::canal(s, id).is_some())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refresh_panels(
     mut commands: Commands, icons: Res<Icons>, time: Res<Time>, mut timer: ResMut<RefreshTimer>, sim: Res<Sim>,
@@ -613,7 +740,7 @@ fn refresh_panels(
         let plan = sim::canals::plan_from(s, drawn, hud.extending);
         hud.canal_plan = Some((line, plan));
     }
-    if hud.opening().is_some_and(|(id, _)| *sel != Selection::Site(id) || sim::dams::dam(s, id).is_none()) { hud.set_tool(Tool::None); }
+    if hud.opening().is_some_and(|(id, _)| !opening_alive(s, *sel, id)) { hud.set_tool(Tool::None); }
     if let Selection::Site(id) = *sel {
         if let Some(d) = sim::dams::dam(s, id) {
             let day = s.time_days.floor();
@@ -623,16 +750,20 @@ fn refresh_panels(
             }
         }
     }
-    let ponds = sim::ponds::list(s);
-    let has_home = s.colony.beavers.iter().any(|b| sim::ponds::pond_of_beaver(s, b.id) == sim::ponds::PondId::HOME);
-    if ponds.is_empty() {
-        hud.selected_pond = sim::ponds::PondId::HOME;
-    } else if hud.selected_pond == sim::ponds::PondId::HOME {
-        if !has_home {
-            hud.selected_pond = ponds[0].id;
+    if sel.is_changed() {
+        match *sel {
+            Selection::Beaver(id) if s.colony.beaver(id).is_some() => {
+                hud.selected_pond = sim::ponds::pond_of_beaver(s, id);
+            }
+            Selection::Site(id) if s.buildings.building(id).is_some() => {
+                hud.selected_pond = sim::ponds::pond_of_building(s, id);
+            }
+            _ => {}
         }
-    } else if !ponds.iter().any(|p| p.id == hud.selected_pond) {
-        hud.selected_pond = if has_home { sim::ponds::PondId::HOME } else { ponds[0].id };
+    }
+    let active = sim::ponds::active_ponds(s);
+    if !active.contains(&hud.selected_pond) {
+        hud.selected_pond = active.first().copied().unwrap_or(sim::ponds::PondId::HOME);
     }
     let problems = sim::hud::problems(s);
     last.0 = problems.clone();
@@ -659,6 +790,7 @@ fn refresh_panels(
             Panel::Colony => match ctx.hud.overlay {
                 Some(Overlay::Colony(tab)) => colony::screen(&ctx, tab),
                 Some(Overlay::Ledger(view)) => ledger::screen(&ctx, view),
+                Some(Overlay::FieldPicker) => field_picker::screen(&ctx),
                 None => Vec::new(),
             },
             Panel::Journal => journal::screen(&ctx),
@@ -718,7 +850,16 @@ fn refresh_fast(
             _ => match cams.single() {
                 Ok((cam, gt)) => {
                     let mut tree = world::water_labels(s, cam, gt, scale.0, hover.cell(), &orbit, active_lens.0);
-                    tree.extend(world::markers(s, beaver_drawn.as_deref(), cam, gt, scale.0, &hud, *sel, &problems.0, &pops.0, time.elapsed_secs(), wolf_drawn.as_ref().and_then(|w| w.at(sim::predators::nearest_seen(s)?.id))));
+                    let pins = world::markers(s, beaver_drawn.as_deref(), cam, gt, scale.0, &hud, *sel, &problems.0, &pops.0, time.elapsed_secs(), wolf_drawn.as_ref().and_then(|w| w.at(sim::predators::nearest_seen(s)?.id)));
+                    let pin_xy: Vec<(f32, f32)> = pins.iter().filter_map(|p| match (p.node.left, p.node.top) { (Val::Px(x), Val::Px(y)) => Some((x + 17.0, y + 17.0)), _ => None }).collect();
+                    for lbl in &mut tree {
+                        if let (Val::Px(lx), Val::Px(ly)) = (lbl.node.left, lbl.node.top) {
+                            if pin_xy.iter().any(|&(px, py)| (px - (lx + 110.0)).abs() < 64.0 && (py - (ly + 14.0)).abs() < 28.0) {
+                                lbl.node.top = Val::Px(ly + 32.0);
+                            }
+                        }
+                    }
+                    tree.extend(pins);
                     tree
                 }
                 Err(_) => Vec::new(),
@@ -780,5 +921,54 @@ mod tests {
         assert!(h.back.is_empty());
         h.dismiss_top(&mut sel, &mut lens, &mut welcome);
         assert_eq!(h.overlay, None);
+    }
+
+    #[test]
+    fn canal_opening_tool_stays_active_and_places_gate_and_lock() {
+        let (mut sim, camp) = sim::starts::new_game(1).expect("start");
+        sim.apply(sim::Command::Settle { cell: camp }).expect("settle");
+        sim.sandbox = true;
+        sim.resources.boulders.clear();
+        sim.work.supplies = None;
+        let (ox, oy) = (16usize, 16usize);
+        for y in oy..oy + 14 {
+            for x in ox..ox + 20 {
+                *sim.height.get_mut(x, y).unwrap() = 20.0;
+                *sim.water.depth.get_mut(x, y).unwrap() = 0.0;
+                *sim.world.river.get_mut(x, y).unwrap() = false;
+                *sim.world.lake.get_mut(x, y).unwrap() = false;
+            }
+        }
+        for y in oy + 3..oy + 9 {
+            for x in ox + 3..ox + 9 {
+                *sim.height.get_mut(x, y).unwrap() = 18.0;
+                *sim.water.depth.get_mut(x, y).unwrap() = 1.2;
+                *sim.world.lake.get_mut(x, y).unwrap() = true;
+            }
+        }
+        let drawn: Vec<_> = (8..=18).map(|dx| (ox + dx, oy + 6)).collect();
+        let cid = sim::canals::place(&mut sim, &drawn).expect("canal");
+        sim.sandbox = false;
+        sim.fog.reveal((ox as f32 + 10.0, oy as f32 + 6.0), 30.0);
+        let works = sim::content::content();
+        if let Some(need) = works.works.gate_needs {
+            sim.buildings.buildings.push(sim::buildings::Building::new(BuildingId(901), need, camp, sim::buildings::Status::Complete));
+        }
+        if let Some(need) = works.works.lock_needs {
+            sim.buildings.buildings.push(sim::buildings::Building::new(BuildingId(902), need, (camp.0 + 1, camp.1), sim::buildings::Status::Complete));
+        }
+        let sel = Selection::Site(cid);
+        assert!(opening_alive(&sim, sel, cid));
+        let mut h = HudState::default();
+        h.set_tool(Tool::Opening(cid, Opening::Gate));
+        works::opening_fits(&sim, cid, (ox + 10, oy + 6), Opening::Gate).expect("gate fits");
+        works::place_opening(&mut sim, &mut h, cid, (ox + 10, oy + 6), Opening::Gate, false);
+        assert_eq!(h.tool, Tool::None);
+        assert_eq!(h.gate_sel, Some((cid, (ox + 10, oy + 6))));
+        assert_eq!(sim::canals::canal(&sim, cid).unwrap().gates.len(), 1);
+        h.set_tool(Tool::Opening(cid, Opening::Lock));
+        works::place_opening(&mut sim, &mut h, cid, (ox + 15, oy + 6), Opening::Lock, false);
+        assert_eq!(sim::canals::canal(&sim, cid).unwrap().gates.len(), 2);
+        assert!(sim::locks::has(&sim, (ox + 15, oy + 6)));
     }
 }

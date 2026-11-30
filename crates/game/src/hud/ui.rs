@@ -86,19 +86,33 @@ pub struct TipLine {
     pub action: Option<HudAction>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TipRow {
+    pub cells: Vec<(String, Color)>,
+    pub action: Option<HudAction>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TipTable {
+    pub headers: Vec<(String, f32)>,
+    pub rows: Vec<TipRow>,
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Tip {
     pub title: Option<(Option<(Icon, Color)>, String, String)>,
     pub lines: Vec<TipLine>,
+    pub table: Option<TipTable>,
 }
 
 impl Tip {
-    pub fn titled(icon: Option<(Icon, Color)>, title: impl Into<String>) -> Tip { Tip { title: Some((icon, title.into(), String::new())), lines: Vec::new() } }
+    pub fn titled(icon: Option<(Icon, Color)>, title: impl Into<String>) -> Tip { Tip { title: Some((icon, title.into(), String::new())), lines: Vec::new(), table: None } }
     pub fn name(s: impl Into<String>) -> Tip { Tip::titled(None, s) }
     pub fn with_value(mut self, v: impl Into<String>) -> Tip { if let Some(t) = self.title.as_mut() { t.2 = v.into(); } self }
     pub fn key(mut self, k: impl Into<String>) -> Tip { self.lines.push(TipLine { key: Some(k.into()), ..default() }); self }
     pub fn line(mut self, label: impl Into<String>, value: impl Into<String>) -> Tip { self.lines.push(TipLine::new(label, value)); self }
     pub fn push(&mut self, l: TipLine) -> &mut Tip { self.lines.push(l); self }
+    pub fn table(mut self, t: TipTable) -> Tip { self.table = Some(t); self }
 }
 
 impl TipLine {
@@ -136,13 +150,14 @@ pub struct VNode {
     pub peek: Option<sim::colony::BeaverId>,
     pub click_through: bool,
     pub pin: bool,
+    pub scroll_x: bool,
     pub scroll_y: bool,
     pub children: Vec<VNode>,
 }
 
 impl VNode {
     pub fn new(node: Node) -> VNode {
-        VNode { node, bg: Color::NONE, border: None, kind: Kind::Box, skin: None, action: None, tip: None, solid: false, tag: Tag::None, depth: 0, peek: None, click_through: false, pin: false, scroll_y: false, children: Vec::new() }
+        VNode { node, bg: Color::NONE, border: None, kind: Kind::Box, skin: None, action: None, tip: None, solid: false, tag: Tag::None, depth: 0, peek: None, click_through: false, pin: false, scroll_x: false, scroll_y: false, children: Vec::new() }
     }
     pub fn skin(&mut self, s: Skin) -> &mut Self { self.skin = Some((s, Color::WHITE)); self.bg = Color::NONE; self.border = None; self }
     pub fn faded(&mut self) -> &mut Self { if let Some((s, _)) = self.skin { self.skin = Some((s, Color::srgba(1.0, 1.0, 1.0, 0.4))); } self }
@@ -156,13 +171,15 @@ impl VNode {
     pub fn pin(&mut self) -> &mut Self { self.pin = true; self }
     pub fn tag(&mut self, t: Tag) -> &mut Self { self.tag = t; self }
     pub fn scroll_y(&mut self) -> &mut Self { self.scroll_y = true; self.solid = true; self }
+    pub fn scroll_xy(&mut self) -> &mut Self { self.scroll_x = true; self.scroll_y = true; self.solid = true; self }
+    fn scrolls(&self) -> bool { self.scroll_x || self.scroll_y }
     pub fn style(&mut self, f: impl FnOnce(&mut Node)) -> &mut Self { f(&mut self.node); self }
     fn interactive(&self) -> bool { self.solid || self.action.is_some() || self.tip.is_some() || self.peek.is_some() }
     fn same_shape(&self, o: &VNode) -> bool {
         std::mem::discriminant(&self.kind) == std::mem::discriminant(&o.kind)
             && self.skin.is_some() == o.skin.is_some()
             && self.interactive() == o.interactive()
-            && (self.click_through, self.pin, self.scroll_y, self.tag) == (o.click_through, o.pin, o.scroll_y, o.tag)
+            && (self.click_through, self.pin, self.scroll_x, self.scroll_y, self.tag) == (o.click_through, o.pin, o.scroll_x, o.scroll_y, o.tag)
             && self.children.len() == o.children.len()
             && self.children.iter().zip(&o.children).all(|(a, b)| a.same_shape(b))
     }
@@ -428,13 +445,21 @@ fn outer_scroll_node(n: &Node) -> Node {
     Node { overflow: Overflow::clip(), flex_direction: FlexDirection::Column, row_gap: Val::Px(0.0), column_gap: Val::Px(0.0), padding: UiRect::ZERO, ..n.clone() }
 }
 
-fn inner_scroll_node(n: &Node) -> Node {
-    let pad_r = match n.padding.right { Val::Px(px) => px + 14.0, _ => 14.0 };
+fn inner_scroll_node(v: &VNode) -> Node {
+    let n = &v.node;
+    let pad = |on: bool, cur: Val| if on { Val::Px(match cur { Val::Px(px) => px + 14.0, _ => 14.0 }) } else { cur };
+    let max_h = if n.max_height != Val::Auto { n.max_height } else { Val::Percent(100.0) };
+    let overflow = match (v.scroll_x, v.scroll_y) {
+        (true, true) => Overflow::scroll(),
+        (true, false) => Overflow::scroll_x(),
+        _ => Overflow::scroll_y(),
+    };
     Node {
-        width: Val::Percent(100.0), max_height: Val::Percent(100.0), flex_grow: 1.0, min_height: Val::Px(0.0),
+        width: Val::Percent(100.0), max_height: max_h, flex_grow: 1.0, min_width: Val::Px(0.0), min_height: Val::Px(0.0),
         flex_direction: n.flex_direction, align_items: n.align_items, justify_content: n.justify_content,
-        row_gap: n.row_gap, column_gap: n.column_gap, padding: UiRect { right: Val::Px(pad_r), ..n.padding },
-        overflow: Overflow::scroll_y(), ..default()
+        row_gap: n.row_gap, column_gap: n.column_gap,
+        padding: UiRect { right: pad(v.scroll_y, n.padding.right), bottom: pad(v.scroll_x, n.padding.bottom), ..n.padding },
+        overflow, ..default()
     }
 }
 
@@ -448,7 +473,7 @@ fn insert_kind(ec: &mut EntityCommands, icons: &Icons, k: &Kind, node: &Node) {
 }
 
 fn spawn_tree(p: &mut ChildSpawnerCommands, icons: &Icons, v: &VNode) -> MountedNode {
-    let mut ec = p.spawn((if v.scroll_y { outer_scroll_node(&v.node) } else { v.node.clone() }, BackgroundColor(v.bg), FocusPolicy::Pass));
+    let mut ec = p.spawn((if v.scrolls() { outer_scroll_node(&v.node) } else { v.node.clone() }, BackgroundColor(v.bg), FocusPolicy::Pass));
     if let Some(b) = v.border { ec.insert(b); }
     if let (Some((s, tint)), Kind::Box) = (v.skin, &v.kind) {
         ec.insert(skin_image(icons, s, tint));
@@ -468,11 +493,13 @@ fn spawn_tree(p: &mut ChildSpawnerCommands, icons: &Icons, v: &VNode) -> Mounted
     }
     let e = ec.id();
     let mut children = Vec::new();
-    if v.scroll_y {
+    if v.scrolls() {
         ec.with_children(|cp| {
-            let vp = cp.spawn((inner_scroll_node(&v.node), super::scrollbar::ScrollViewport, ScrollPosition::default(), RelativeCursorPosition::default(), FocusPolicy::Pass))
+            let vp = cp.spawn((inner_scroll_node(v), super::scrollbar::ScrollViewport { x: v.scroll_x, y: v.scroll_y }, ScrollPosition::default(), RelativeCursorPosition::default(), FocusPolicy::Pass))
                 .with_children(|vc| { for c in &v.children { children.push(spawn_tree(vc, icons, c)); } }).id();
-            super::scrollbar::spawn_scrollbar(cp, vp, 2.0, 2.0, 2.0);
+            let end = if v.scroll_x && v.scroll_y { 14.0 } else { 2.0 };
+            if v.scroll_y { super::scrollbar::spawn_scrollbar(cp, vp, super::scrollbar::Axis::Y, 2.0, end, 2.0); }
+            if v.scroll_x { super::scrollbar::spawn_scrollbar(cp, vp, super::scrollbar::Axis::X, 2.0, end, 2.0); }
         });
     } else if !v.children.is_empty() {
         ec.with_children(|cp| { for c in &v.children { children.push(spawn_tree(cp, icons, c)); } });
@@ -483,7 +510,7 @@ fn spawn_tree(p: &mut ChildSpawnerCommands, icons: &Icons, v: &VNode) -> Mounted
 fn update_tree(cmd: &mut Commands, icons: &Icons, old: &VNode, new: &VNode, m: &MountedNode) {
     let mut ec = cmd.entity(m.e);
     if old.node != new.node && !matches!(new.kind, Kind::Icon { .. }) {
-        ec.insert(if new.scroll_y { outer_scroll_node(&new.node) } else { new.node.clone() });
+        ec.insert(if new.scrolls() { outer_scroll_node(&new.node) } else { new.node.clone() });
     }
     if old.bg != new.bg { ec.insert(BackgroundColor(new.bg)); }
     if (old.skin != new.skin || old.action.is_some() != new.action.is_some()) && matches!(new.kind, Kind::Box) {
@@ -677,11 +704,36 @@ pub fn tip_tree(t: &Tip, frozen: bool, layer: u8) -> VNode {
                 v.action(a.clone());
             }
         }
-        if t.title.is_none() && t.lines.is_empty() { u.text("-", 12.0, MUTED); }
+        if let Some(tbl) = &t.table {
+            if t.title.is_some() || !t.lines.is_empty() { u.rule(); }
+            u.row(6.0, |r| {
+                for (hdr, w) in &tbl.headers {
+                    r.node(Node { width: Val::Px(*w), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(0.0) }, |c| {
+                        c.bold(hdr.clone(), 11.0, MUTED);
+                    });
+                }
+            }).style(|n| n.padding = UiRect { left: Val::Px(4.0), right: Val::Px(18.0), top: Val::Px(0.0), bottom: Val::Px(0.0) });
+            u.rule();
+            u.node(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(2.0), max_height: Val::Px(260.0), width: Val::Percent(100.0), ..default() }, |rows| {
+                for (i, row) in tbl.rows.iter().enumerate() {
+                    let v = rows.node(Node { padding: UiRect::axes(Val::Px(4.0), Val::Px(2.0)), border_radius: BorderRadius::all(Val::Px(3.0)), ..row_node(6.0) }, |r| {
+                        for (ci, ((txt, col), (_, w))) in row.cells.iter().zip(&tbl.headers).enumerate() {
+                            r.node(Node { width: Val::Px(*w), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(0.0) }, |c| {
+                                if ci == 0 { c.text(txt.clone(), 12.0, *col); } else { c.bold(txt.clone(), 12.0, *col); }
+                            });
+                        }
+                    });
+                    if i % 2 == 1 { v.bg(Color::srgba(1.0, 1.0, 1.0, 0.03)); }
+                    if let Some(a) = &row.action { v.action(a.clone()); }
+                }
+            }).scroll_y();
+        }
+        if t.title.is_none() && t.lines.is_empty() && t.table.is_none() { u.text("-", 12.0, MUTED); }
     });
     let mut root = ui.nodes.pop().unwrap();
-    root.node.max_width = Val::Px(340.0);
+    root.node.max_width = Val::Px(if t.table.is_some() { 420.0 } else { 340.0 });
     panel(&mut root);
+    if t.table.is_some() { root.solid(); }
     root.node.padding = UiRect::axes(Val::Px(12.0), Val::Px(10.0));
     root.tag = Tag::TipLayer(layer);
     root

@@ -16,12 +16,14 @@ pub enum Kind {
 
 impl Kind {
     pub const ALL: [Kind; 3] = [Kind::Rabbit, Kind::Deer, Kind::Bird];
-    fn count(self) -> usize {
-        match self {
+    fn count(self, map_size: usize) -> usize {
+        let base = match self {
             Kind::Rabbit => RABBIT_COUNT,
             Kind::Deer => DEER_COUNT,
             Kind::Bird => BIRD_COUNT,
-        }
+        };
+        let scale = (map_size as f32 / 512.0).powi(2);
+        ((base as f32 * scale).round() as usize).max(1)
     }
     fn paces(self) -> (f32, f32) {
         match self {
@@ -329,11 +331,7 @@ fn edge_cell(sim: &SimState, wl: &mut Wildlife) -> Option<Cell> {
 
 fn eat(sim: &mut SimState, wl: &mut Wildlife, food: Food, amount: f32) -> f32 {
     match food {
-        Food::Plant(id) => {
-            let got = sim.resources.take(id, amount).map_or(0.0, |(_, g)| g);
-            sim.resources.remove_if_bare(id);
-            got
-        }
+        Food::Plant(id) => sim.resources.take(id, amount).map_or(0.0, |(_, g)| g),
         Food::Pile(id) => sim.work.piles.take(id, amount),
         Food::Seedling(id) => {
             if let Some(r) = sim.resources.get(id) {
@@ -390,18 +388,17 @@ pub fn note_tracks(sim: &mut SimState) {
 }
 
 pub fn step(sim: &mut SimState, dt: f32, new_day: bool) {
-    if !sim.colony.is_founded() {
-        return;
-    }
     let now = sim.time_days;
     sim.wildlife.carcasses.retain(|c| now - c.died < CARCASS_DAYS);
     if new_day {
+        let map_size = sim.world.size;
         for kind in Kind::ALL {
             let have = sim.wildlife.animals.iter().filter(|a| a.kind == kind).count();
-            if have < kind.count() {
+            let want = kind.count(map_size);
+            if have < want {
                 let mut wl = std::mem::take(&mut sim.wildlife);
                 let roll = wl.unit();
-                let at = if roll < ARRIVE_CHANCE || have * 2 < kind.count() { edge_cell(sim, &mut wl) } else { None };
+                let at = if roll < ARRIVE_CHANCE || have * 2 < want { edge_cell(sim, &mut wl) } else { None };
                 if let Some(c) = at {
                     let id = wl.next_id;
                     wl.next_id += 1;

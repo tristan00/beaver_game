@@ -125,7 +125,12 @@ pub fn place(sim: &mut SimState, area: Area) -> Result<BuildingId, SimError> {
     Ok(id)
 }
 
+fn occupied(sim: &SimState, cell: Cell) -> bool {
+    sim.buildings.buildings.iter().any(|b| !b.kind.is_basin() && b.cells().any(|c| c == cell))
+}
+
 fn cell_work(sim: &SimState, k: &Basin, c: &BasinCell) -> bool {
+    if occupied(sim, c.cell) { return false; }
     let h = ground(sim, c.cell);
     if !c.done { h > c.target + EPS } else { k.upkeep && h > c.target + SILT_TOLERANCE }
 }
@@ -204,6 +209,7 @@ pub fn deepen_labour(sim: &SimState, id: BuildingId) -> Result<f32, String> {
     let k = basin(sim, id).ok_or("no such dug pond")?;
     let mut extra = 0usize;
     for c in &k.cells {
+        if occupied(sim, c.cell) { continue; }
         let t = c.target - DIG_STEP;
         if c.ground - t <= MAX_CUT + EPS {
             extra += visits_for(ground(sim, c.cell), t).saturating_sub(visits_for(ground(sim, c.cell), c.target));
@@ -215,8 +221,10 @@ pub fn deepen_labour(sim: &SimState, id: BuildingId) -> Result<f32, String> {
 
 pub fn deepen(sim: &mut SimState, id: BuildingId) -> Result<(), SimError> {
     let _ = deepen_labour(sim, id).map_err(invalid)?;
+    let free: Vec<Cell> = basin(sim, id).map(|k| k.cells.iter().filter(|c| !occupied(sim, c.cell)).map(|c| c.cell).collect()).unwrap_or_default();
     let k = basin_mut(sim, id)?;
     for c in &mut k.cells {
+        if !free.contains(&c.cell) { continue; }
         let t = c.target - DIG_STEP;
         if c.ground - t <= MAX_CUT + EPS {
             c.target = t;
@@ -260,7 +268,7 @@ fn silt(sim: &mut SimState, id: BuildingId, dt: f32) {
     let Some(k) = b.basin.as_deref() else { return };
     let (mut fills, mut silts) = (Vec::new(), Vec::with_capacity(k.cells.len()));
     for c in &k.cells {
-        if ground(sim, c.cell) >= c.ground - EPS { silts.push(c.silt); continue; }
+        if occupied(sim, c.cell) || ground(sim, c.cell) >= c.ground - EPS { silts.push(c.silt); continue; }
         let mut s = c.silt + silt_per_day(sim, b, c.cell) * dt;
         if settle && s >= SILT_STEP {
             let steps = (s / SILT_STEP).floor();

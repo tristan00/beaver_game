@@ -59,7 +59,7 @@ pub fn region(map: &str) -> &'static str {
 pub struct Pond {
     pub dam: Option<BuildingId>,
     pub name: String,
-    cells: Vec<Cell>,
+    pub(crate) cells: Vec<Cell>,
 }
 
 impl Pond {
@@ -93,10 +93,18 @@ pub fn step(sim: &mut SimState) {
         name_families(sim);
     }
     let day = sim.time_days.floor() as i64;
-    if day != sim.names.day {
+    if day != sim.names.day || pond_names_dirty(sim) {
         sim.names.day = day;
         name_ponds(sim);
     }
+}
+
+fn pond_names_dirty(sim: &SimState) -> bool {
+    let ponds = &sim.names.ponds;
+    ponds.iter().enumerate().any(|(i, a)| {
+        let Some(d) = a.dam else { return false };
+        sim.buildings.building(d).is_none() || ponds[i + 1..].iter().any(|b| b.dam.is_some() && a.name == b.name)
+    })
 }
 
 fn theme_words(theme: &str, map: &str) -> Vec<&'static str> {
@@ -291,7 +299,13 @@ fn place_name(sim: &SimState, at: Cell, salt: u64, taken: &BTreeSet<String>) -> 
             }
         }
     }
-    format!("{} {}", options[0], d.next() % 100)
+    (2u32..).map(|k| format!("{} {k}", options[0])).find(|n| !taken.contains(n)).unwrap()
+}
+
+fn cells_center(cells: &[Cell]) -> Cell {
+    if cells.is_empty() { return (0, 0); }
+    let (sx, sy) = cells.iter().fold((0usize, 0usize), |a, c| (a.0 + c.0, a.1 + c.1));
+    (sx / cells.len(), sy / cells.len())
 }
 
 fn name_families(sim: &mut SimState) {
@@ -309,37 +323,53 @@ fn name_families(sim: &mut SimState) {
     }
 }
 
-fn name_ponds(sim: &mut SimState) {
+fn sample_cells(cells: &[Cell]) -> Vec<Cell> {
+    cells.iter().step_by((cells.len() / POND_SAMPLE).max(1)).copied().take(POND_SAMPLE).collect()
+}
+
+pub(crate) fn name_ponds(sim: &mut SimState) {
     let standing: HashSet<BuildingId> = sim.buildings.buildings.iter().map(|b| b.id).collect();
-    for p in sim.names.ponds.iter_mut().filter(|p| p.dam.is_some_and(|d| !standing.contains(&d))) {
-        p.dam = None;
+    let held = crate::ponds::standing_water(sim);
+    let by_id: BTreeMap<BuildingId, &[Cell]> = held.iter().map(|(id, cs)| (*id, cs.as_slice())).collect();
+    let mut claimed: HashSet<Cell> = HashSet::new();
+    for p in &mut sim.names.ponds {
+        let Some(d) = p.dam else { continue };
+        if !standing.contains(&d) {
+            p.dam = None;
+            continue;
+        }
+        if let Some(cs) = by_id.get(&d) {
+            if cs.iter().any(|c| claimed.contains(c)) {
+                p.dam = None;
+                continue;
+            }
+            p.cells = sample_cells(cs);
+            claimed.extend(cs.iter().copied());
+        }
     }
-    let held: Vec<(BuildingId, Vec<Cell>)> = sim.buildings.buildings.iter()
-        .filter(|b| !sim.names.ponds.iter().any(|p| p.dam == Some(b.id)))
-        .filter_map(|b| {
-            if let Some(p) = b.dam.as_deref().and_then(|d| d.pond.as_ref()) {
-                Some((b.id, p.flooded.clone()))
-            } else if let Some(k) = b.basin.as_deref() {
-                let flooded = crate::basins::flooded_cells(sim, k);
-                (flooded.len() >= 4).then_some((b.id, flooded))
-            } else {
-                None
-            }
-        })
-        .filter(|(_, c)| !c.is_empty())
-        .collect();
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    let mut dupes: Vec<(usize, BuildingId, Cell)> = Vec::new();
+    for (i, p) in sim.names.ponds.iter().enumerate() {
+        if let Some(dam) = p.dam && !taken.insert(p.name.clone()) {
+            dupes.push((i, dam, cells_center(&p.cells)));
+        }
+    }
+    for (i, dam, at) in dupes {
+        let name = place_name(sim, at, dam.0, &taken);
+        taken.insert(name.clone());
+        sim.names.ponds[i].name = name;
+    }
     for (dam, cells) in held {
+        if cells.len() < 4 || sim.names.ponds.iter().any(|p| p.dam == Some(dam)) || cells.iter().any(|c| claimed.contains(c)) {
+            continue;
+        }
         let wet: HashSet<Cell> = cells.iter().copied().collect();
-        let known = sim.names.ponds.iter().position(|p| p.cells.iter().any(|c| wet.contains(c)));
-        let sample: Vec<Cell> = cells.iter().step_by((cells.len() / POND_SAMPLE).max(1)).copied().take(POND_SAMPLE).collect();
-        if let Some(i) = known {
-            if sim.names.ponds[i].dam.is_none() {
-                sim.names.ponds[i].dam = Some(dam);
-                sim.names.ponds[i].cells = sample;
-            } else {
-                let name = sim.names.ponds[i].name.clone();
-                sim.names.ponds.push(Pond { dam: Some(dam), name, cells: sample });
-            }
+        let sample = sample_cells(&cells);
+        if let Some(i) = sim.names.ponds.iter().position(|p| p.dam.is_none() && !taken.contains(&p.name) && p.cells.iter().any(|c| wet.contains(c))) {
+            sim.names.ponds[i].dam = Some(dam);
+            sim.names.ponds[i].cells = sample;
+            taken.insert(sim.names.ponds[i].name.clone());
+            claimed.extend(cells);
             continue;
         }
         let on = |pos: (f32, f32)| {
@@ -353,9 +383,13 @@ fn name_ponds(sim: &mut SimState) {
             .filter(|b| b.is_home_ready() && on(b.centre()))
             .filter_map(|b| Some((b.id, sim.colony.lodge_family(b.id)?)))
             .min_by_key(|&(id, fam)| (id, fam)).map(|(_, fam)| fam);
-        if let Some(f) = first.and_then(|f| sim.colony.family(f)).filter(|f| !f.name.is_empty()) {
-            let name = f.name.clone();
-            sim.names.ponds.push(Pond { dam: Some(dam), name, cells: sample });
-        }
+        let fam_name = first.and_then(|f| sim.colony.family(f)).filter(|f| !f.name.is_empty()).map(|f| f.name.clone());
+        let name = match fam_name {
+            Some(n) if !taken.contains(&n) => n,
+            _ => place_name(sim, cells_center(&cells), dam.0, &taken),
+        };
+        taken.insert(name.clone());
+        claimed.extend(cells);
+        sim.names.ponds.push(Pond { dam: Some(dam), name, cells: sample });
     }
 }

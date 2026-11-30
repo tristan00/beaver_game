@@ -19,10 +19,10 @@ pub fn boulder_mesh(variant: usize) -> Mesh {
     let (rx, rz) = (0.5 * r.range(0.85, 1.15), 0.5 * r.range(0.75, 1.05));
     let start = mb.len();
     mb.ellipsoid_g(v(0.0, 0.12, 0.0), v(rx, squat, rz), hex(base), hex(light), 14, 9);
-    let planes: Vec<(Vec3, f32)> = (0..if blocky { 7 } else { 4 })
+    let planes: Vec<(Vec3, f32)> = (0..if blocky { 9 } else { 6 })
         .map(|_| {
             let n = v(r.range(-1.0, 1.0), r.range(-0.2, 1.0), r.range(-1.0, 1.0)).normalize_or(Vec3::Y);
-            (n, r.range(0.32, 0.45) * if blocky { 0.9 } else { 1.1 })
+            (n, r.range(0.30, 0.44) * if blocky { 0.88 } else { 1.06 })
         })
         .collect();
     let ph = r.range(0.0, TAU);
@@ -31,7 +31,7 @@ pub fn boulder_mesh(variant: usize) -> Mesh {
         for &(n, d) in &planes {
             let over = q.dot(n) - d;
             if over > 0.0 {
-                q -= n * over * 0.85;
+                q -= n * over * 0.96;
             }
         }
         let k = 1.0 + 0.06 * (q.x * 9.0 + ph).sin() * (q.z * 8.0 - ph).cos() + 0.03 * (q.y * 17.0 + ph).sin();
@@ -41,7 +41,7 @@ pub fn boulder_mesh(variant: usize) -> Mesh {
         }
         out
     });
-    mb.renormal(start);
+    mb.crease(start, 0.58);
     let lichen = [hex(0xB8C27E), hex(0xD9A04E), hex(0xC8CCB4)];
     let moss = variant % 4 == 3 || variant == 5;
     let (dark, pale) = (hex(base), hex(light));
@@ -71,30 +71,30 @@ fn stone(mb: &mut Mb, c: Vec3, s: f32, yaw: f32, col: [f32; 3], r: &mut Rng) {
 }
 
 pub(super) fn pebble_colour(r: &mut Rng, bleached: bool) -> [f32; 3] {
-    let cols = [0x9A968E, 0xB8A890, 0x9A6A4A, 0xE6E0D6, 0x6E7680, 0x86827A, 0xC8BCA8];
+    let cols = [0x827e76, 0x968b7c, 0x7c6858, 0xa8a298, 0x6c7074, 0x76726a, 0x9c9488];
     let c = hex(cols[(r.next() * cols.len() as f32) as usize % cols.len()]);
-    if bleached { mix(c, hex(0xD8D4CC), 0.3) } else { c }
+    if bleached { mix(c, hex(0xbcb8b0), 0.24) } else { c }
 }
 
 pub fn pebble_heap_mesh(q: u8) -> Mesh {
     let mut mb = Mb::new();
     let mut r = Rng(4040 + q as u32);
     let start = mb.len();
-    mb.ellipsoid_g(v(0.0, -0.02, 0.0), v(0.46, 0.06 + 0.02 * q as f32, 0.4), hex(0x6E6454), hex(0x9A8E7A), 12, 4);
+    mb.ellipsoid_g(v(0.0, -0.02, 0.0), v(0.46, 0.06 + 0.02 * q as f32, 0.4), hex(0x6E6454), hex(0x9A8E7A), 10, 4);
     mb.displace(start, |p| {
         let a = p.z.atan2(p.x);
         let k = 1.0 + 0.14 * (3.0 * a + 0.5).sin() + 0.08 * (5.0 * a).cos();
         v(p.x * k, p.y.max(-0.04), p.z * k)
     });
     mb.renormal(start);
-    let n = 10 + 12 * q as usize;
-    let top = 0.08 + 0.06 * q as f32;
+    let n = 12 + 12 * q as usize;
+    let top = 0.08 + 0.055 * q as f32;
     for i in 0..n {
         let a = i as f32 * 2.399 + r.range(-0.2, 0.2);
-        let d = 0.42 * ((i as f32 + 0.5) / n as f32).sqrt();
-        let h = top * (1.0 - (d / 0.45).powi(2)).max(0.0);
-        let s = r.range(0.035, 0.075);
-        stone(&mut mb, v(a.cos() * d, h + s * 0.32, a.sin() * d * 0.9), s, r.range(0.0, TAU), pebble_colour(&mut r, false), &mut r);
+        let d = 0.44 * ((i as f32 + 0.4) / n as f32).sqrt();
+        let h = top * (1.0 - (d / 0.48).powi(2)).max(0.0);
+        let s = r.range(0.055, 0.115) * (1.15 - 0.35 * d / 0.44);
+        stone(&mut mb, v(a.cos() * d, h + s * 0.22, a.sin() * d * 0.9), s, r.range(0.0, TAU), pebble_colour(&mut r, false), &mut r);
     }
     mb.build()
 }
@@ -105,77 +105,102 @@ pub fn gravel_bar_mesh(q: u8) -> Mesh {
     let mut mb = Mb::new();
     let mut r = Rng(5050 + q as u32);
     let start = mb.len();
-    mb.ellipsoid_g(v(0.0, -0.03, 0.0), v(0.56, GRAVEL_BAR_H, 0.34), hex(0x6C6456), hex(0xA49884), 12, 6);
+    mb.ellipsoid_g(v(0.0, -0.03, 0.0), v(0.56, GRAVEL_BAR_H, 0.34), hex(0x6C6456), hex(0x9C9282), 10, 5);
     mb.displace(start, |p| {
         let a = p.z.atan2(p.x);
         let k = 1.0 + 0.1 * (2.0 * a + 0.8).sin() + 0.06 * (5.0 * a).cos();
         v(p.x * k, p.y.max(-0.04), p.z * k)
     });
     mb.renormal(start);
-    let n = 8 + 10 * q as usize;
+    let n = 10 + 10 * q as usize;
     for i in 0..n {
         let a = i as f32 * 2.399;
-        let d = ((i as f32 + 0.5) / n as f32).sqrt();
-        let (x, z) = (a.cos() * d * 0.5, a.sin() * d * 0.28);
-        let h = (1.0 - (x / 0.55).powi(2) - (z / 0.32).powi(2)).max(0.0).sqrt();
-        let s = r.range(0.04, 0.08);
-        stone(&mut mb, v(x, (h * GRAVEL_BAR_H - 0.03).max(0.0), z), s, r.range(0.0, TAU), pebble_colour(&mut r, true), &mut r);
+        let d = ((i as f32 + 0.4) / n as f32).sqrt();
+        let (x, z) = (a.cos() * d * 0.52, a.sin() * d * 0.30);
+        let h = (1.0 - (x / 0.58).powi(2) - (z / 0.35).powi(2)).max(0.0).sqrt();
+        let s = r.range(0.06, 0.115) * (1.1 - 0.3 * d);
+        stone(&mut mb, v(x, (h * GRAVEL_BAR_H - 0.035).max(0.0), z), s, r.range(0.0, TAU), pebble_colour(&mut r, true), &mut r);
     }
     mb.build()
 }
 
-pub fn mud_heap_mesh() -> Mesh {
+pub fn mud_heap_mesh(variant: usize) -> Mesh {
     let mut mb = Mb::new();
-    let mut r = Rng(6060);
-    let (wet, mud, pale) = (hex(0x3A2E26), hex(0x645244), hex(0x8E7C66));
+    let mut r = Rng(6060 + variant as u32 * 919);
+    let (wet, mud, pale) = (hex(0x362B22), hex(0x5C4B3C), hex(0x826E58));
     let start = mb.len();
-    mb.ellipsoid_g(v(0.0, -0.02, 0.0), v(0.62, 0.05, 0.5), wet, mix(wet, mud, 0.3), 14, 4);
-    mb.displace(start, |p| {
+    let seed = variant as f32 * 2.1;
+    mb.ellipsoid_g(v(0.0, -0.02, 0.0), v(0.62 + 0.04 * (variant as f32 - 1.0), 0.055, 0.50), wet, mix(wet, mud, 0.35), 14, 4);
+    mb.displace(start, move |p| {
         let a = p.z.atan2(p.x);
-        let k = 1.0 + 0.12 * (3.0 * a + 0.7).sin() + 0.06 * (7.0 * a).cos();
+        let k = 1.0 + 0.14 * (3.0 * a + 0.7 + seed).sin() + 0.07 * (5.0 * a - 0.3 - seed).cos();
         v(p.x * k, p.y, p.z * k)
     });
-    let start = mb.len();
-    mb.ellipsoid_g(v(0.05, 0.02, 0.0), v(0.42, 0.26, 0.34), mud, pale, 14, 8);
-    mb.displace(start, |p| {
-        let q = p - v(0.05, 0.02, 0.0);
-        let a = q.z.atan2(q.x);
-        let k = 1.0 + 0.08 * (4.0 * a + q.y * 6.0).sin() + 0.05 * (9.0 * a).cos();
-        let scoop = (-(q.x + 0.25).powi(2) * 18.0 - (q.z - 0.05).powi(2) * 12.0).exp() * 0.12;
-        v(0.05 + q.x * k + scoop, q.y * k * (1.0 - scoop * 2.0), q.z * k)
-    });
     mb.renormal(start);
-    for k in 0..5 {
-        let a = k as f32 * 1.3 + 0.4;
-        let p = v(0.05 + a.cos() * 0.15, 0.25 - 0.02 * k as f32, a.sin() * 0.12);
-        mb.ellipsoid_r(p, v(0.09, 0.006, 0.008), Quat::from_rotation_y(a + 0.8), hex(0x5A4A3A));
+    let lobes = [
+        (v(0.02 + 0.06 * seed.sin(), 0.02, -0.02), v(0.40, 0.20 + 0.03 * (variant % 2) as f32, 0.34), 0.4 + seed),
+        (v(-0.20, 0.01, 0.14 * seed.cos()), v(0.28, 0.14, 0.24), 2.1 + seed),
+        (v(0.22, 0.0, 0.12 - 0.08 * (variant as f32 - 1.0)), v(0.24, 0.12, 0.22), 4.0 + seed),
+    ];
+    for (c, rad, ph) in lobes {
+        let s0 = mb.len();
+        mb.ellipsoid_g(c, rad, wet, mix(mud, pale, 0.75), 12, 6);
+        mb.displace(s0, move |p| {
+            let q = p - c;
+            let a = q.z.atan2(q.x);
+            let k = 1.0 + 0.1 * (3.0 * a + ph + q.y * 5.0).sin() + 0.05 * (7.0 * a - ph).cos();
+            v(c.x + q.x * k, (c.y + q.y * (1.0 - 0.18 * (q.x * 4.0 + ph).cos())).max(-0.04), c.z + q.z * k)
+        });
+        mb.renormal(s0);
     }
-    for k in 0..3 {
-        let a = 3.6 + k as f32 * 0.5;
-        let s = r.range(0.07, 0.09);
-        mb.ellipsoid_g(v(a.cos() * 0.5, s * 0.8, a.sin() * 0.45), v(s, s * 0.85, s), mud, mix(mud, pale, 0.6), 8, 5);
+    for (p, yaw, len) in [(v(0.1, 0.17, -0.05), 0.7f32, 0.18f32), (v(-0.14, 0.11, 0.08), 2.2, 0.15)] {
+        let d = v(yaw.cos(), -0.18, yaw.sin()) * len;
+        mb.cyl(p - d * 0.5, p + d * 0.5, 0.015, 0.011, hex(0x523E2E), hex(0x6E5640), 4);
+    }
+    for (pos, sx, sy, sz) in [
+        (v(-0.46, 0.03, -0.14), 0.11, 0.06, 0.085),
+        (v(0.44, 0.025, -0.22), 0.085, 0.05, 0.075),
+        (v(-0.22, 0.02, 0.42), 0.095, 0.05, 0.07),
+    ] {
+        let s0 = mb.len();
+        mb.ellipsoid_g(pos, v(sx, sy, sz), wet, mud, 7, 4);
+        mb.displace(s0, move |p| p + v(0.0, 0.01 * (p.x * 18.0 + p.z * 14.0).sin(), 0.0));
+        mb.renormal(s0);
+    }
+    for _ in 0..3 {
+        let a = r.range(0.0, TAU);
+        let d = r.range(0.28, 0.52);
+        stone(&mut mb, v(a.cos() * d, 0.02, a.sin() * d * 0.8), r.range(0.035, 0.055), r.range(0.0, TAU), pebble_colour(&mut r, false), &mut r);
     }
     mb.build()
 }
 
 pub fn river_mud_mesh() -> Mesh {
     let mut mb = Mb::new();
-    let (grey, slick, ochre) = (hex(0x6E7274), hex(0xA2A6A4), hex(0xA0804E));
+    let mut r = Rng(7070);
+    let (deep, silt, clay, sand) = (hex(0x302923), hex(0x4E4338), hex(0x685A4B), hex(0x887660));
     let start = mb.len();
-    mb.ellipsoid_g(v(0.0, -0.02, 0.0), v(0.6, 0.16, 0.42), mix(grey, hex(0x2E3032), 0.4), slick, 16, 6);
+    mb.ellipsoid_g(v(0.0, -0.02, 0.0), v(0.62, 0.14, 0.44), deep, clay, 16, 6);
     mb.displace(start, |p| {
         let a = p.z.atan2(p.x);
-        let k = 1.0 + 0.1 * (2.0 * a + 1.1).sin() + 0.05 * (5.0 * a).cos();
-        v(p.x * k, p.y * (1.0 + 0.4 * (p.x * 2.0).sin().max(0.0)), p.z * k)
+        let k = 1.0 + 0.12 * (2.0 * a + 1.1).sin() + 0.06 * (5.0 * a).cos();
+        let ripple = 0.016 * (p.x * 14.0 + (p.z * 5.0).sin() * 1.4).sin();
+        v(p.x * k, (p.y * (1.0 + 0.25 * (p.x * 2.2).sin()) + ripple).max(-0.04), p.z * k)
     });
     mb.renormal(start);
-    mb.paint(start, move |p, _, c| {
-        let band = ((p.y * 70.0).sin() * 0.5 + 0.5).powi(4);
-        mix(c, ochre, band * 0.35 * (1.0 - (p.y / 0.15).clamp(0.0, 1.0)))
+    mb.paint(start, move |p, n, c| {
+        let rim = (1.0 - (p.y / 0.13).clamp(0.0, 1.0)).powf(1.5);
+        let streak = ((p.x * 11.0 + p.z * 4.0).sin() * 0.5 + 0.5) * 0.35;
+        let base = mix(c, silt, streak);
+        let c = mix(base, deep, rim * 0.5);
+        mix(c, sand, ((n.y - 0.65) * 2.5).clamp(0.0, 0.35))
     });
-    for k in 0..4 {
-        let a = k as f32 * 1.6 + 0.3;
-        mb.ellipsoid_g(v(a.cos() * 0.3, 0.12, a.sin() * 0.2), v(0.12, 0.05, 0.09), grey, slick, 8, 4);
+    for i in 0..5 {
+        let a = i as f32 * 2.399 + 0.4;
+        let d = 0.14 + 0.28 * (i as f32 / 4.0);
+        stone(&mut mb, v(a.cos() * d, 0.065 - d * 0.08, a.sin() * d * 0.72), r.range(0.045, 0.075), r.range(0.0, TAU), pebble_colour(&mut r, false), &mut r);
     }
+    mb.cyl(v(-0.32, 0.08, 0.12), v(0.06, 0.11, 0.03), 0.018, 0.012, hex(0x4E3E30), hex(0x766450), 5);
+    mb.cyl(v(0.14, 0.09, -0.16), v(0.38, 0.05, -0.05), 0.014, 0.009, hex(0x5A4838), hex(0x7E6B56), 4);
     mb.build()
 }

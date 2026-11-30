@@ -104,8 +104,9 @@ pub fn body(c: &Ctx, u: &mut Ui, id: BuildingId) {
             });
         });
         r.spacer();
-        if b.kind.is_home() && b.is_complete() {
-            r.small_button(Some(Icon::Home), Some("Family tree"), Some(HudAction::Overlay(Some(Overlay::Ledger(super::LedgerView::lodge(id))))), Tip::name("Open family page"), Small::Idle);
+        if b.kind.is_home() {
+            let tip = if b.is_complete() { Tip::name("Open family page") } else { Tip::name("Open family page").line("Finish lodge first", "") };
+            r.small_button(Some(Icon::Home), Some("Family tree"), b.is_complete().then_some(HudAction::OpenLodge(id, super::LodgeTab::FamilyTree)), tip, Small::Idle);
         }
         r.small_button(Some(Icon::Focus), Some("Locate"), Some(HudAction::GoTo(NoticeAt::Building(id))), Tip::name("Show on the map"), Small::Idle);
     });

@@ -1,5 +1,4 @@
 use crate::grid::Grid;
-pub use crate::inventory::Kind;
 use std::fmt;
 pub use crate::tuning::buildings::*;
 
@@ -7,7 +6,6 @@ pub use crate::content::{Good, PerId};
 
 impl Good {
     pub fn food() -> Good { crate::content::content().food }
-    pub fn seedling() -> Good { crate::content::content().seedling }
 }
 
 pub type Amount = (Good, f32);
@@ -74,6 +72,11 @@ impl Use {
     }
 }
 
+fn deserialize_pond_flows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<(crate::ponds::PondId, Good), f32>, D::Error> {
+    use serde::Deserialize;
+    if crate::save::reading_format() < 20 { Ok(Default::default()) } else { std::collections::BTreeMap::deserialize(d) }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stores {
     pub(crate) inventory: crate::inventory::Inventory,
@@ -82,6 +85,10 @@ pub struct Stores {
     pub consumed_total: PerId<Good, f32>,
     pub produced_by: std::collections::BTreeMap<(Producer, Good), f32>,
     pub consumed_by: [PerId<Good, f32>; Use::COUNT],
+    #[serde(deserialize_with = "deserialize_pond_flows")]
+    pub pond_in: std::collections::BTreeMap<(crate::ponds::PondId, Good), f32>,
+    #[serde(deserialize_with = "deserialize_pond_flows")]
+    pub pond_out: std::collections::BTreeMap<(crate::ponds::PondId, Good), f32>,
 }
 
 impl Default for Stores {
@@ -93,22 +100,37 @@ impl Default for Stores {
             consumed_total: PerId::default(),
             produced_by: Default::default(),
             consumed_by: std::array::from_fn(|_| PerId::default()),
+            pond_in: Default::default(),
+            pond_out: Default::default(),
         }
     }
 }
 
 impl Stores {
-    pub(crate) fn book_delivery(&mut self, good: Good, amount: f32, fresh: Option<Producer>, use_: Use) {
+    pub(crate) fn book_pond_in(&mut self, pond: crate::ponds::PondId, good: Good, amount: f32) {
+        if amount > 0.0 {
+            *self.pond_in.entry((pond, good)).or_default() += amount;
+        }
+    }
+    pub(crate) fn book_pond_out(&mut self, pond: crate::ponds::PondId, good: Good, amount: f32) {
+        if amount > 0.0 {
+            *self.pond_out.entry((pond, good)).or_default() += amount;
+        }
+    }
+    pub(crate) fn book_delivery(&mut self, pond: crate::ponds::PondId, good: Good, amount: f32, fresh: Option<Producer>, use_: Use) {
         if let Some(who) = fresh {
             self.produced_total[good] += amount;
-            *self.produced_by.entry((who,good)).or_insert(0.0) += amount;
+            *self.produced_by.entry((who, good)).or_insert(0.0) += amount;
+            self.book_pond_in(pond, good, amount);
         }
         self.consumed_total[good] += amount;
         self.consumed_by[use_.index()][good] += amount;
+        self.book_pond_out(pond, good, amount);
     }
-    pub(crate) fn book_used(&mut self, good: Good, amount: f32, use_: Use) {
+    pub(crate) fn book_used(&mut self, pond: crate::ponds::PondId, good: Good, amount: f32, use_: Use) {
         self.consumed_total[good] += amount;
         self.consumed_by[use_.index()][good] += amount;
+        self.book_pond_out(pond, good, amount);
     }
     pub fn amount(&self, g: Good) -> f32 {
         self.inventory.total(g)
@@ -119,12 +141,6 @@ impl Stores {
     pub fn capacity(&self, g: Good) -> f32 {
         self.capacity[g]
     }
-    pub fn space(&self, g: Good) -> f32 {
-        (self.capacity[g] - self.amount(g)).max(0.0)
-    }
-    pub fn deposit(&mut self, g: Good, amount: f32) -> Result<f32, StoresError> {
-        self.deposit_by(g, amount, Producer::Other)
-    }
 
     fn note(&self, op: &str, g: Good, asked: f32, moved: f32, detail: std::fmt::Arguments) {
         if (asked > 0.0 || moved > 0.0) && crate::trace::enabled() {
@@ -132,77 +148,31 @@ impl Stores {
         }
     }
 
-    pub fn deposit_by(&mut self, g: Good, amount: f32, who: Producer) -> Result<f32, StoresError> {
-        let taken = self.put_raw(g, amount)?;
-        self.note("DEPOSIT", g, amount, taken, format_args!("by={who:?}"));
-        self.produced_total[g] += taken;
-        if taken > 0.0 {
-            *self.produced_by.entry((who, g)).or_insert(0.0) += taken;
-        }
-        Ok(taken)
-    }
-
-    pub fn withdraw_for(&mut self, g: Good, amount: f32, use_: Use) -> Result<(), StoresError> {
-        let r = self.take_raw(g, amount);
-        self.note("WITHDRAW", g, amount, if r.is_ok() { amount } else { 0.0 }, format_args!("use={use_:?} result={r:?}"));
-        r?;
-        self.consumed_total[g] += amount;
-        self.consumed_by[use_.index()][g] += amount;
-        Ok(())
-    }
-
-    pub fn refund(&mut self, g: Good, amount: f32) -> Result<f32, StoresError> {
-        let r = self.put_raw(g, amount);
-        self.note("REFUND", g, amount, *r.as_ref().unwrap_or(&0.0), format_args!(""));
-        r
-    }
-
-    pub(crate) fn put_raw(&mut self, g: Good, amount: f32) -> Result<f32, StoresError> {
-        check_amount(amount)?;
-        let taken = amount.min(self.space(g));
-        self.inventory.put(crate::agents::SUPPLIES, g, None, taken);
-        Ok(taken)
-    }
-    pub(crate) fn take_raw(&mut self, g: Good, amount: f32) -> Result<(), StoresError> {
-        check_amount(amount)?;
-        let have = self.amount(g);
-        if have < amount {
-            return Err(StoresError::Insufficient { good: g, needed: amount, have });
-        }
-        self.inventory.consume(g, amount);
-        Ok(())
-    }
-
     pub fn take_from(&mut self, owner: BuildingId, good: Good, amount: f32) -> f32 {
         let got = self.inventory.take(owner, good, amount);
         self.note("TAKE", good, amount, got, format_args!("from={}", owner.0));
         got
     }
-    pub fn kinds_at(&self, owner: BuildingId, good: Good) -> Vec<(Kind, f32)> {
-        self.inventory.kinds(owner, good)
-    }
-    pub fn take_kind_from(&mut self, owner: BuildingId, good: Good, amount: f32) -> (f32, Kind) {
-        let got = self.inventory.take_kind(owner, good, amount);
-        self.note("TAKE", good, amount, got.0, format_args!("from={} kind={:?}", owner.0, got.1));
+    pub fn withdraw_from_for(&mut self, owner: BuildingId, pond: crate::ponds::PondId, good: Good, amount: f32, use_: Use) -> f32 {
+        let got = self.inventory.take(owner, good, amount);
+        self.note("WITHDRAW", good, amount, got, format_args!("from={} pond={} use={use_:?}", owner.0, pond.0));
+        if got > 0.0 {
+            self.book_used(pond, good, got, use_);
+        }
         got
     }
-    pub fn take_this_kind_from(&mut self, owner: BuildingId, good: Good, kind: Kind, amount: f32) -> f32 {
-        let got = self.inventory.take_this(owner, good, kind, amount);
-        self.note("TAKE", good, amount, got, format_args!("from={} kind={kind:?}", owner.0));
-        got
-    }
-    pub fn put_kind_at(&mut self, owner: BuildingId, good: Good, kind: Kind, amount: f32) -> Result<f32, StoresError> {
+    pub fn put_at(&mut self, owner: BuildingId, good: Good, amount: f32) -> Result<f32, StoresError> {
         check_amount(amount)?;
-        let taken = amount.min(self.space(good));
-        self.inventory.put(owner, good, kind, taken);
-        self.note("PUT", good, amount, taken, format_args!("into={} kind={kind:?}", owner.0));
-        Ok(taken)
+        self.inventory.put(owner, good, amount);
+        self.note("PUT", good, amount, amount, format_args!("into={}", owner.0));
+        Ok(amount)
     }
-    pub fn produce_kind_at(&mut self, owner: BuildingId, good: Good, kind: Kind, amount: f32, who: Producer) -> Result<f32, StoresError> {
-        let taken = self.put_kind_at(owner, good, kind, amount)?;
-        self.note("PRODUCED", good, amount, taken, format_args!("into={} by={who:?}", owner.0));
+    pub fn produce_at(&mut self, owner: BuildingId, pond: crate::ponds::PondId, good: Good, amount: f32, who: Producer) -> Result<f32, StoresError> {
+        let taken = self.put_at(owner, good, amount)?;
+        self.note("PRODUCED", good, amount, taken, format_args!("into={} pond={} by={who:?}", owner.0, pond.0));
         self.produced_total[good] += taken;
         *self.produced_by.entry((who, good)).or_default() += taken;
+        self.book_pond_in(pond, good, taken);
         Ok(taken)
     }
 }
@@ -278,7 +248,7 @@ impl Building {
         if let Some(d) = self.dam.as_deref() {
             &d.gates
         } else if let Some(k) = self.canal.as_deref() {
-            std::slice::from_ref(&k.gate)
+            &k.gates
         } else {
             &[]
         }
@@ -287,7 +257,7 @@ impl Building {
         if let Some(d) = self.dam.as_deref_mut() {
             &mut d.gates
         } else if let Some(k) = self.canal.as_deref_mut() {
-            std::slice::from_mut(&mut k.gate)
+            &mut k.gates
         } else {
             &mut []
         }
@@ -302,6 +272,12 @@ impl Building {
     }
     pub fn is_complete(&self) -> bool {
         self.status == Status::Complete
+    }
+    pub fn blocks_cell(&self, cell: (usize, usize)) -> bool {
+        match self.basin.as_deref() {
+            Some(k) => k.cells.iter().any(|c| !c.done && c.cell == cell),
+            None => self.cells().any(|c| c == cell),
+        }
     }
     pub fn cells(&self) -> BuildingCells<'_> {
         if let Some(d) = self.dam.as_deref() {
@@ -449,7 +425,7 @@ impl Buildings {
         if cells.iter().any(|&(x, y)| !terrain.depth.in_bounds(x, y)) {
             return Err(BuildError::OutOfBounds);
         }
-        if self.buildings.iter().any(|b| b.cells().any(|c| cells.contains(&c))) {
+        if self.buildings.iter().any(|b| if kind.is_basin() { b.cells().any(|c| cells.contains(&c)) } else { cells.iter().any(|&c| b.blocks_cell(c)) }) {
             return Err(BuildError::Blocked);
         }
         let solid = |k: BuildingKind| !k.is_waterworks();
@@ -516,7 +492,7 @@ impl Buildings {
 
     pub fn store_space(&self, id: BuildingId, good: Good) -> f32 {
         let cap = self.building(id).map_or(f32::INFINITY, |b| b.kind.spec().capacity);
-        (cap - self.stores.stock_of(id, good)).max(0.0).min(self.stores.space(good))
+        (cap - self.stores.stock_of(id, good)).max(0.0)
     }
 
     pub fn step(&mut self, terrain: Terrain) {

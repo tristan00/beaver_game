@@ -1,25 +1,25 @@
 [[plant]]
 key = "Sedge"
 name = "Sedge"
-spec = { habitat = "Shore", food = 6.0, regrow = 0.4, creep = 0.03, seed = 0.002, keep = 0.15, min_depth = 0.0, max_depth = 0.15 }
+spec = { habitat = "Shore", food = 6.0, regrow = 0.4, creep = 0.03, seed = 0.004, keep = 0.25, min_depth = 0.0, max_depth = 0.15 }
 look = { model = "sedge" }
 
 [[plant]]
 key = "CanaryGrass"
 name = "Reed canary grass"
-spec = { habitat = "Meadow", food = 5.0, regrow = 0.55, creep = 0.035, seed = 0.003, keep = 0.05, min_depth = 0.0, max_depth = 0.1 }
+spec = { habitat = "Meadow", food = 5.0, regrow = 0.55, creep = 0.022, seed = 0.003, keep = 0.05, min_depth = 0.0, max_depth = 0.1 }
 look = { model = "canary_grass" }
 
 [[plant]]
 key = "Meadowsweet"
 name = "Meadowsweet"
-spec = { habitat = "Meadow", food = 6.0, regrow = 0.35, creep = 0.02, seed = 0.004, keep = 0.05, min_depth = 0.0, max_depth = 0.05 }
+spec = { habitat = "Meadow", food = 6.0, regrow = 0.35, creep = 0.024, seed = 0.004, keep = 0.05, min_depth = 0.0, max_depth = 0.05 }
 look = { model = "forb", height = 0.62, stem = 0x6a7a48, leaf = [0x3e6e34, 0x6e9a54], flower = 0xf4ecd0 }
 
 [[plant]]
 key = "JoePye"
 name = "Joe-Pye weed"
-spec = { habitat = "Meadow", food = 6.0, regrow = 0.35, creep = 0.015, seed = 0.005, keep = 0.05, min_depth = 0.0, max_depth = 0.05 }
+spec = { habitat = "Meadow", food = 6.0, regrow = 0.35, creep = 0.022, seed = 0.005, keep = 0.05, min_depth = 0.0, max_depth = 0.05 }
 look = { model = "forb", height = 0.85, stem = 0x7a4a5a, leaf = [0x4a7a3a, 0x7aa45a], flower = 0xc87aa8, variant = true }
 
 [[plant]]
@@ -31,13 +31,13 @@ look = { model = "raspberry" }
 [[plant]]
 key = "Horsetail"
 name = "Water horsetail"
-spec = { habitat = "Shore", food = 4.0, regrow = 0.45, creep = 0.04, seed = 0.0005, keep = 0.1, min_depth = 0.0, max_depth = 0.3 }
+spec = { habitat = "Shore", food = 4.0, regrow = 0.45, creep = 0.032, seed = 0.003, keep = 0.25, min_depth = 0.0, max_depth = 0.3 }
 look = { model = "horsetail" }
 
 [[plant]]
 key = "Cattail"
 name = "Cattail"
-spec = { habitat = "Shore", food = 10.0, regrow = 0.45, creep = 0.035, seed = 0.003, keep = 0.5, min_depth = 0.0, max_depth = 0.5 }
+spec = { habitat = "Shore", food = 10.0, regrow = 0.45, creep = 0.022, seed = 0.003, keep = 0.45, min_depth = 0.0, max_depth = 0.5 }
 look = { model = "cattail" }
 
 [[plant]]
@@ -49,18 +49,18 @@ look = { model = "arrowhead" }
 [[plant]]
 key = "YellowLily"
 name = "Yellow pond lily"
-spec = { habitat = "Water", food = 16.0, regrow = 0.6, creep = 0.01, seed = 0.0008, keep = 0.55, min_depth = 0.4, max_depth = 2.5 }
+spec = { habitat = "Water", food = 16.0, regrow = 0.6, creep = 0.01, seed = 0.0008, keep = 0.55, min_depth = 0.25, max_depth = 2.5 }
 look = { model = "lily" }
 
 [[plant]]
 key = "WhiteLily"
 name = "White water lily"
-spec = { habitat = "Water", food = 14.0, regrow = 0.55, creep = 0.008, seed = 0.0008, keep = 0.45, min_depth = 0.3, max_depth = 2.0 }
+spec = { habitat = "Water", food = 14.0, regrow = 0.55, creep = 0.008, seed = 0.0008, keep = 0.45, min_depth = 0.2, max_depth = 2.0 }
 look = { model = "lily", variant = true }
 
 [[plant]]
 key = "Pondweed"
 name = "Pondweed"
 flow = 4.0
-spec = { habitat = "Water", food = 9.0, regrow = 0.9, creep = 0.02, seed = 0.0015, keep = 0.15, min_depth = 0.3, max_depth = 2.2 }
+spec = { habitat = "Water", food = 9.0, regrow = 0.9, creep = 0.02, seed = 0.0015, keep = 0.15, min_depth = 0.2, max_depth = 2.2 }
 look = { model = "pondweed" }

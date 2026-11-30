@@ -329,7 +329,7 @@ fn rebuild_menu(
     let border = BorderColor { top: BARK, ..BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.08)) };
     commands.entity(e).with_children(|r| {
         r.spawn((shell, Interaction::default(), hud::Blocks, FocusPolicy::Block, BackgroundColor(PANEL), border)).with_children(|card| {
-            let vp = card.spawn((viewport, hud::scrollbar::ScrollViewport, ScrollPosition::default(), bevy::ui::RelativeCursorPosition::default())).with_children(|p| {
+            let vp = card.spawn((viewport, hud::scrollbar::ScrollViewport::Y, ScrollPosition::default(), bevy::ui::RelativeCursorPosition::default())).with_children(|p| {
                 if menu.loading { hud::bold(p, "Preparing your valley...", 20.0, INK); hud::text(p, menu.map.label(), 13.0, MUTED); return; }
                 if let Some(error) = &menu.load_error { hud::text(p, error, 13.0, BAD); }
                 match screen {
@@ -339,7 +339,7 @@ fn rebuild_menu(
                     Screen::Load => load_screen(p, &menu),
                 }
             }).id();
-            hud::scrollbar::spawn_scrollbar(card, vp, 12.0, 12.0, 6.0);
+            hud::scrollbar::spawn_scrollbar(card, vp, hud::scrollbar::Axis::Y, 12.0, 12.0, 6.0);
         });
     });
 }

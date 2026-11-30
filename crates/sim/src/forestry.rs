@@ -1,18 +1,13 @@
 include!(concat!(env!("OUT_DIR"), "/forestry_constants.rs"));
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use rand_core::{Rng, SeedableRng};
 use rand_pcg::Pcg32;
 
-use crate::calendar::Season;
-use crate::colony::BeaverId;
 use crate::grid::{Grid, VegetationGrid, WaterGrid};
 use crate::resources::{Resource, ResourceId};
-use crate::inventory::Species;
-use crate::plants::Plant;
 use crate::trees::Tree;
 use crate::water::Cell;
-use crate::work::Area;
 use crate::{SimError, SimState};
 
 const FLOOD_GRID_EVERY_DAYS: f32 = 0.25;
@@ -81,17 +76,15 @@ pub struct Forestry {
     flood_pending_days: f32,
     #[serde(skip)]
     told: crate::grid::Own<crate::grid::Told<f32>>,
-    growth: std::sync::Arc<Vec<f32>>,
-    flood_plan: std::sync::Arc<BTreeSet<Cell>>,
-    unreachable: BTreeMap<Cell, f64>,
+    #[serde(skip)]
+    moisture: std::sync::Arc<Vec<f32>>,
     day: Option<i64>,
     rng: Pcg32,
-    pub planted: BTreeMap<ResourceId, (BeaverId, f64, f32)>,
 }
 
 crate::grid::clone_fields!(Forestry {
     history, vegetation, flood_days, flood_pending_days, told,
-    growth, flood_plan, unreachable, day, rng, planted
+    moisture, day, rng
 });
 
 impl Forestry {
@@ -102,12 +95,9 @@ impl Forestry {
             flood_days: Grid::new(size, size, 0.0),
             flood_pending_days: 0.0,
             told: Default::default(),
-            growth: Default::default(),
-            flood_plan: Default::default(),
-            unreachable: BTreeMap::new(),
+            moisture: Default::default(),
             day: None,
             rng: Pcg32::seed_from_u64(seed ^ 0xF0E5_7E1D),
-            planted: BTreeMap::new(),
         }
     }
 
@@ -150,7 +140,9 @@ pub fn start_age(seed: u64, cell: Cell) -> f32 {
         ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
     };
     let (u, v) = (next(), next());
-    if u < START_YOUNG_SHARE {
+    if u < START_SEEDLING_SHARE {
+        v * YOUNG_AGE
+    } else if u < START_YOUNG_SHARE {
         YOUNG_AGE + v * (MATURE_AGE - YOUNG_AGE)
     } else if u < START_OLD_CUMULATIVE_SHARE {
         OLD_AGE + v * START_OLD_SPREAD_YEARS * crate::calendar::YEAR_DAYS as f32
@@ -179,9 +171,22 @@ pub fn drowning(sim: &SimState, r: &Resource) -> Option<f32> {
     Some((fd / drown_days(stage, sp)).clamp(0.0, 1.0))
 }
 
-pub fn ground_growth(sim: &SimState, cell: Cell) -> f32 {
+pub fn moisture_at(sim: &SimState, cell: Cell) -> f32 {
     let n = sim.forestry.vegetation.width();
-    if cell.0 < n && cell.1 < n { sim.forestry.growth.get(cell.1 * n + cell.0).copied().unwrap_or(1.0) } else { 1.0 }
+    if cell.0 < n && cell.1 < n && sim.forestry.moisture.len() == n * n {
+        sim.forestry.moisture[cell.1 * n + cell.0]
+    } else {
+        sim.world.moisture.get(cell.0, cell.1).copied().unwrap_or(0.0)
+    }
+}
+
+fn growth_for_moisture(m: f32) -> f32 {
+    let t = ((m - DRY_MOISTURE) / (crate::resources::WET_MOISTURE - DRY_MOISTURE)).clamp(0.0, 1.0);
+    DRY_GROWTH + (MOIST_GROWTH - DRY_GROWTH) * t
+}
+
+pub fn ground_growth(sim: &SimState, cell: Cell) -> f32 {
+    growth_for_moisture(moisture_at(sim, cell))
 }
 
 pub fn days_to_next_stage(sim: &SimState, r: &Resource) -> Option<(TreeStage, f32)> {
@@ -192,8 +197,8 @@ pub fn days_to_next_stage(sim: &SimState, r: &Resource) -> Option<(TreeStage, f3
         TreeStage::Mature => (TreeStage::Old, OLD_AGE),
         TreeStage::Old | TreeStage::Snag => return None,
     };
-    let boost = 1.0 + sim.forestry.planted.get(&r.id).map_or(0.0, |p| p.2);
-    let rate = ground_growth(sim, r.cell) * sp.spec().growth * boost;
+    let mult = sim.fields.tree_boost(r.cell, sp).unwrap_or_else(|| ground_growth(sim, r.cell));
+    let rate = mult * sp.spec().growth;
     Some((next, (at - r.age_days).max(0.0) / rate.max(1e-3)))
 }
 
@@ -220,13 +225,13 @@ pub fn init(sim: &mut SimState) {
         f.flood_days = Grid::new(n, n, 0.0);
     }
     f.day = Some(sim.time_days.floor() as i64);
-    refresh_growth(sim);
+    refresh_moisture(sim);
     derive_ecology(sim);
 }
 
 pub fn step(sim: &mut SimState, dt_days: f32) {
     let n = sim.world.size;
-    if sim.forestry.growth.len() != n * n {
+    if sim.forestry.moisture.len() != n * n {
         init(sim);
     }
     let _ = dt_days;
@@ -242,18 +247,49 @@ fn chance(rng: &mut Pcg32, p: f32) -> bool {
     ((rng.next_u32() >> 8) as f32 / (1u32 << 24) as f32) < p
 }
 
-fn can_hold_tree(sim: &SimState, cell: Cell) -> bool {
-    let (x, y) = cell;
-    (sim.world.forest.get(x, y).is_some_and(|t| t.is_some())
-        || (x % 2 == 0 && y % 2 == 0 && sim.nav.surface_at(cell) == Some(crate::nav::Surface::Land)))
-        && !sim.world.river.get(x, y).copied().unwrap_or(false)
-        && !sim.world.lake.get(x, y).copied().unwrap_or(false)
-}
-
 fn is_dry(sim: &SimState, cell: Cell) -> bool {
     sim.water.depth.get(cell.0, cell.1).is_some_and(|d| *d < crate::buildings::WET_DEPTH)
+        && !sim.water.has_dam(cell.0, cell.1)
         && !sim.world.river.get(cell.0, cell.1).copied().unwrap_or(false)
         && !sim.world.lake.get(cell.0, cell.1).copied().unwrap_or(false)
+}
+
+fn canopy_counts(sim: &SimState) -> Vec<u8> {
+    let n = sim.world.size;
+    if n == 0 { return Vec::new(); }
+    let r = 3usize;
+    let mut tree = vec![0u8; n * n];
+    for res in sim.resources.items().iter().filter(|res| res.stage().is_some_and(TreeStage::is_grown)) {
+        if res.cell.0 < n && res.cell.1 < n {
+            tree[res.cell.1 * n + res.cell.0] = 1;
+        }
+    }
+    let mut across = vec![0u8; n * n];
+    let mut pref = vec![0u16; n + 1];
+    for y in 0..n {
+        let row = y * n;
+        for x in 0..n { pref[x + 1] = pref[x] + tree[row + x] as u16; }
+        for x in 0..n { across[row + x] = (pref[(x + r).min(n - 1) + 1] - pref[x.saturating_sub(r)]) as u8; }
+    }
+    let mut out = vec![0u8; n * n];
+    let mut col = vec![0u16; n];
+    for y in 0..=r.min(n - 1) {
+        let row = y * n;
+        for x in 0..n { col[x] += across[row + x] as u16; }
+    }
+    for y in 0..n {
+        let row = y * n;
+        for x in 0..n { out[row + x] = col[x].min(255) as u8; }
+        if y + r + 1 < n {
+            let add = (y + r + 1) * n;
+            for x in 0..n { col[x] += across[add + x] as u16; }
+        }
+        if y >= r {
+            let sub = (y - r) * n;
+            for x in 0..n { col[x] -= across[sub + x] as u16; }
+        }
+    }
+    out
 }
 
 fn building_cells(sim: &SimState) -> HashSet<Cell> {
@@ -262,17 +298,17 @@ fn building_cells(sim: &SimState) -> HashSet<Cell> {
 
 fn daily(sim: &mut SimState, day: i64) {
     let _p = crate::prof::scope("step/forestry/daily");
-    { let _p = crate::prof::scope("step/forestry/daily/moist ground"); refresh_growth(sim); }
-    { let _p = crate::prof::scope("step/forestry/daily/flood plan"); refresh_flood_plan(sim); }
+    { let _p = crate::prof::scope("step/forestry/daily/moist ground"); refresh_moisture(sim); }
     let _trees = crate::prof::scope("step/forestry/daily/trees");
-    let winter = Season::at(day as f64 - 0.5) == Season::Winter;
+    let growth = sim.water.sky.vegetation_growth(day as f64 - 0.5);
     let n = sim.world.size;
-    let occupied: HashSet<Cell> = sim.resources.taken_cells().collect();
+    let mut occupied: HashSet<Cell> = sim.resources.taken_cells().collect();
     let built = building_cells(sim);
-    let mut occupied = occupied;
+    let canopy = canopy_counts(sim);
     let mut gone: HashSet<ResourceId> = HashSet::new();
     let mut seeds: Vec<(Cell, Tree)> = Vec::new();
     let depth = &sim.water.depth;
+    let fields = &sim.fields;
     {
         let f = &mut sim.forestry;
         sim.resources.each_mut(|r| {
@@ -303,114 +339,120 @@ fn daily(sim: &mut SimState, day: i64) {
                 }
                 return;
             }
-            if !winter {
-                let ground = if x < n && y < n { f.growth[y * n + x] } else { 1.0 };
-                let boost = 1.0 + f.planted.get(&r.id).map_or(0.0, |p| p.2);
-                r.age_days += ground * sp.spec().growth * boost;
+            let nearby = if x < n && y < n { canopy[y * n + x] } else { 0 };
+            let field_boost = fields.tree_boost(r.cell, sp);
+            if growth > 0.0 {
+                if field_boost.is_none() && stage == TreeStage::Seedling && nearby >= 3 && chance(&mut f.rng, SEEDLING_SHADE_DEATH * growth * (nearby - 2) as f32) {
+                    gone.insert(r.id);
+                    return;
+                }
+                let m = if x < n && y < n { f.moisture[y * n + x] } else { 0.5 };
+                let mult = field_boost.unwrap_or_else(|| growth_for_moisture(m));
+                r.age_days += growth * mult * sp.spec().growth;
             }
             let stage = TreeStage::of_age(r.age_days);
-            if stage == TreeStage::Old && chance(&mut f.rng, OLD_DEATH_CHANCE) {
+            let death = match stage {
+                TreeStage::Old => OLD_DEATH_CHANCE,
+                TreeStage::Mature => MATURE_DEATH_CHANCE,
+                _ => 0.0,
+            };
+            if death > 0.0 && chance(&mut f.rng, death) {
                 crate::resources::note("DIED_STANDING", r, format_args!("why=old age"));
                 r.snag = true;
                 r.age_days = 0.0;
                 return;
             }
-            if !winter && matches!(stage, TreeStage::Mature | TreeStage::Old) && chance(&mut f.rng, SPREAD_CHANCE) {
-                let mut k = (f.rng.next_u32() % 24) as i64;
-                if k >= 12 { k += 1; }
-                let (dx, dy) = (k % 5 - 2, k / 5 - 2);
+            if growth > 0.0 && matches!(stage, TreeStage::Mature | TreeStage::Old) && chance(&mut f.rng, SPREAD_CHANCE * growth) {
+                let range = if chance(&mut f.rng, 0.45) { SPREAD_WIND_RANGE as i64 } else { 4 };
+                let span = (2 * range + 1) as u32;
+                let dx = (f.rng.next_u32() % span) as i64 - range;
+                let dy = (f.rng.next_u32() % span) as i64 - range;
                 let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-                if nx >= 0 && ny >= 0 && (nx as usize) < n && (ny as usize) < n {
+                if (dx != 0 || dy != 0) && nx >= 0 && ny >= 0 && (nx as usize) < n && (ny as usize) < n {
                     seeds.push(((nx as usize, ny as usize), sp));
                 }
             }
         });
     }
     sim.resources.keep(|r| !gone.contains(&r.id));
+    let flora = if sim.resources.flora.is_empty() { "default" } else { sim.resources.flora.as_str() };
+    let mix = crate::trees::flora(flora);
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &h in sim.world.surface.as_slice() {
+        low = low.min(h);
+        high = high.max(h);
+    }
+    let span_h = (high - low).max(1.0);
     for (c, sp) in seeds {
         let free = !occupied.contains(&c) && !built.contains(&c) && sim.work.supplies != Some(c);
-        let flooded = sim.forestry.flood_days.get(c.0, c.1).is_some_and(|d| *d > 0.0);
-        if free && !flooded && can_hold_tree(sim, c) && is_dry(sim, c) && !sim.forestry.flood_plan.contains(&c) {
-            sim.resources.add_tree(c, 0.0, sp);
-            occupied.insert(c);
+        if free && is_dry(sim, c) {
+            let k = canopy[c.1 * n + c.0];
+            let light = match k { 0 => 1.0, 1 => 0.30, 2 => 0.06, 3 => 0.015, _ => 0.003 };
+            let m = moisture_at(sim, c);
+            let slope = sim.world.slope.get(c.0, c.1).copied().unwrap_or(0.0);
+            let height = ((sim.world.surface.get(c.0, c.1).copied().unwrap_or(low) - low) / span_h).clamp(0.0, 1.0);
+            let h = crate::trees::Habitat { moisture: m, slope, height, cover: if k == 0 { 30 } else { 10 } };
+            let fit = crate::trees::affinity(mix, sp, h);
+            let germ = (light * fit * growth_for_moisture(m)).min(1.0);
+            if chance(&mut sim.forestry.rng, germ) {
+                sim.resources.add_tree(c, 0.0, sp);
+                occupied.insert(c);
+            }
         }
     }
-    let f = &mut sim.forestry;
     let today = day as f64;
-    f.unreachable.retain(|_, until| *until > today);
-    let planted = std::mem::take(&mut sim.forestry.planted);
-    sim.forestry.planted = planted.into_iter().filter(|(id, _)| sim.resources.get(*id).is_some()).collect();
     drop(_trees);
     { let _p = crate::prof::scope("step/forestry/daily/forest cover"); derive_ecology(sim); }
     record_history(sim, today);
 }
 
-fn refresh_growth(sim: &mut SimState) {
+pub(crate) fn refresh_moisture(sim: &mut SimState) {
     let n = sim.world.size;
+    if n == 0 {
+        return;
+    }
     let (depth, river, lake) = (sim.water.depth.as_slice(), sim.world.river.as_slice(), sim.world.lake.as_slice());
-    let wet = |i: usize| depth.get(i).is_some_and(|d| *d > crate::tuning::ecology::FLOOD_DEPTH)
-        || river.get(i).copied().unwrap_or(false)
-        || lake.get(i).copied().unwrap_or(false);
-    let r = MOIST_RANGE;
-    let mut rows = vec![false; n * n];
-    let mut count = vec![0u32; n + 1];
-    for y in 0..n {
-        for x in 0..n {
-            count[x + 1] = count[x] + wet(y * n + x) as u32;
-        }
-        for x in 0..n {
-            rows[y * n + x] = count[(x + r).min(n - 1) + 1] > count[x.saturating_sub(r)];
-        }
-    }
-    let mut growth = vec![1.0; n * n];
-    let mut near = vec![0u32; n];
-    for y in 0..r.min(n) {
-        for x in 0..n {
-            near[x] += rows[y * n + x] as u32;
+    let cap = (MOIST_RANGE * 2) as u16;
+    let mut dist = vec![cap; n * n];
+    for i in 0..n * n {
+        if depth.get(i).is_some_and(|d| *d > crate::tuning::ecology::FLOOD_DEPTH)
+            || river.get(i).copied().unwrap_or(false)
+            || lake.get(i).copied().unwrap_or(false)
+        {
+            dist[i] = 0;
         }
     }
     for y in 0..n {
-        if y + r < n {
-            for x in 0..n {
-                near[x] += rows[(y + r) * n + x] as u32;
-            }
-        }
-        if y > r {
-            for x in 0..n {
-                near[x] -= rows[(y - r - 1) * n + x] as u32;
-            }
-        }
         for x in 0..n {
-            let moist = near[x] > 0;
-            let dry = sim.world.moisture.get(x, y).is_some_and(|m| *m < DRY_MOISTURE);
-            growth[y * n + x] = if moist { MOIST_GROWTH } else if dry { DRY_GROWTH } else { 1.0 };
+            let i = y * n + x;
+            let mut d = dist[i];
+            if x > 0 { d = d.min(dist[i - 1].saturating_add(1)); }
+            if y > 0 { d = d.min(dist[i - n].saturating_add(1)); }
+            dist[i] = d;
         }
     }
-    sim.forestry.growth = std::sync::Arc::new(growth);
-}
-
-fn refresh_flood_plan(sim: &mut SimState) {
-    type Kept = (Vec<crate::dam_preview::GroundKey>, std::sync::Arc<BTreeSet<Cell>>);
-    thread_local! {
-        static LAST: std::cell::RefCell<Option<Kept>> = const { std::cell::RefCell::new(None) };
-    }
-    let (mut keys, mut ponds) = (Vec::new(), Vec::new());
-    for b in sim.buildings.buildings.iter().filter(|b| b.dam.is_some() && crate::dams::has_work(sim, b.id)) {
-        let d = b.dam.as_deref().expect("filtered dams");
-        let (cells, heights): (Vec<_>, Vec<_>) = d.cells.iter().map(|c| (c.cell, c.target)).filter(|c| c.1 > 0.0).unzip();
-        if let Some((key, ground)) = crate::dam_preview::flooded_kept(sim, &cells, &heights) {
-            keys.push(key);
-            ponds.push(ground);
+    for y in (0..n).rev() {
+        for x in (0..n).rev() {
+            let i = y * n + x;
+            let mut d = dist[i];
+            if x + 1 < n { d = d.min(dist[i + 1].saturating_add(1)); }
+            if y + 1 < n { d = d.min(dist[i + n].saturating_add(1)); }
+            dist[i] = d;
         }
     }
-    let kept = LAST.with(|last| last.borrow().as_ref().filter(|(k, _)| *k == keys).map(|(_, plan)| plan.clone()));
-    sim.forestry.flood_plan = kept.unwrap_or_else(|| {
-        let mut cells: Vec<Cell> = ponds.iter().flat_map(|g| g.flooded.iter().copied()).collect();
-        cells.sort_unstable();
-        let plan = std::sync::Arc::new(cells.into_iter().collect::<BTreeSet<Cell>>());
-        LAST.with(|last| *last.borrow_mut() = Some((keys, plan.clone())));
-        plan
-    });
+    let cell_m = sim.world.cell_m.max(0.1);
+    let base = sim.world.moisture.as_slice();
+    let moisture: Vec<f32> = dist.iter().enumerate().map(|(i, &d)| {
+        let b = base.get(i).copied().unwrap_or(0.0);
+        if d == 0 {
+            1.0
+        } else if d < cap {
+            b.max((0.25 + 0.70 * (-(d as f32) * cell_m / MOIST_REACH_M).exp()).min(1.0))
+        } else {
+            b
+        }
+    }).collect();
+    sim.forestry.moisture = std::sync::Arc::new(moisture);
 }
 
 fn derive_ecology(sim: &mut SimState) {
@@ -476,133 +518,5 @@ pub fn forest_trend(sim: &SimState) -> Option<(usize, usize)> {
     let h = &sim.forestry.history;
     let (first, last) = (h.front()?, h.back()?);
     (last.0 - first.0 >= FALLING_DAYS - 0.5).then_some((first.1, last.1))
-}
-
-fn planting_blocked(sim: &SimState) -> (HashSet<Cell>, HashSet<Cell>) {
-    let occupied = sim.resources.taken_cells().collect();
-    let mut near = HashSet::new();
-    for b in &sim.buildings.buildings {
-        for c in b.cells() {
-            for y in c.1.saturating_sub(2)..=c.1 + 2 {
-                for x in c.0.saturating_sub(2)..=c.0 + 2 {
-                    near.insert((x, y));
-                }
-            }
-        }
-    }
-    (occupied, near)
-}
-
-fn plantable_with(sim: &SimState, c: Cell, occupied: &HashSet<Cell>, near: &HashSet<Cell>) -> bool {
-    !occupied.contains(&c) && !near.contains(&c) && plantable_ground(sim, c)
-}
-
-fn plantable_ground(sim: &SimState, c: Cell) -> bool {
-    let n = sim.world.size;
-    c.0 < n && c.1 < n && c.0 % 2 == 0 && c.1 % 2 == 0
-        && is_dry(sim, c)
-        && sim.work.supplies != Some(c)
-        && !sim.forestry.flood_plan.contains(&c)
-        && sim.forestry.flood_days.get(c.0, c.1).is_none_or(|d| *d <= 0.0)
-        && sim.nav.surface_at(c) == Some(crate::nav::Surface::Land)
-        && sim.forestry.unreachable.get(&c).is_none_or(|until| sim.time_days >= *until)
-}
-
-pub fn plantable(sim: &SimState, who: BeaverId, c: Cell, species: Option<Species>) -> bool {
-    let near_building = sim.buildings.buildings.iter().any(|b| b.cells().any(|k| k.0.abs_diff(c.0) <= 2 && k.1.abs_diff(c.1) <= 2));
-    if near_building || sim.resources.at(c).next().is_some() || sim.resources.boulder_at(c)
-        || !crate::agents::in_lodge_range(sim, who, c)
-        || !crate::agents::within_shore(sim, who, crate::jobs::Job::with_duty(crate::content::Duty::Forest), c)
-    {
-        return false;
-    }
-    match species {
-        Some(Species::Plant(p)) => plant_ground(sim, p, c) && !crate::wetland::Crowding::of(sim).crowded(p, c),
-        _ => plantable_ground(sim, c),
-    }
-}
-
-fn plant_ground(sim: &SimState, p: Plant, c: Cell) -> bool {
-    let n = sim.world.size;
-    c.0 < n && c.1 < n
-        && !(p.aquatic() && crate::agents::frozen(sim))
-        && (p.aquatic() || !sim.forestry.flood_plan.contains(&c))
-        && sim.work.supplies != Some(c)
-        && crate::wetland::suits(sim, p, c)
-        && sim.forestry.unreachable.get(&c).is_none_or(|until| sim.time_days >= *until)
-}
-
-pub fn plant_cell(sim: &SimState, area: Area, from: Cell, who: BeaverId, species: Option<Species>) -> Option<Cell> {
-    let claimed: HashSet<Cell> = sim
-        .agents
-        .by_id
-        .values()
-        .filter(|a| a.id != who)
-        .filter_map(|a| match a.task { crate::agents::Task::Plant { cell, .. } => Some(cell), _ => None })
-        .collect();
-    let (occupied, near) = planting_blocked(sim);
-    let plant = match species { Some(Species::Plant(p)) => Some(p), _ => None };
-    let crowding = plant.map(|_| crate::wetland::Crowding::of(sim));
-    let n = sim.world.size;
-    let draw = (sim.time_days * 6.0).floor() as u64 ^ who.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let lot = |c: Cell| {
-        let mut z = draw ^ ((c.0 as u64) << 32 | c.1 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (z ^ (z >> 31)) as usize
-    };
-    let mut best: Option<((i32, usize, Cell), Cell)> = None;
-    for y in area.min.1..=area.max.1.min(n.saturating_sub(1)) {
-        for x in area.min.0..=area.max.0.min(n.saturating_sub(1)) {
-            let c = (x, y);
-            if claimed.contains(&c) || !area.contains(c) || !crate::agents::in_lodge_range(sim, who, c)
-                || !crate::agents::within_shore(sim, who, crate::jobs::Job::with_duty(crate::content::Duty::Forest), c) {
-                continue;
-            }
-            let growth = if plant.is_some() { 0 } else { -((ground_growth(sim, c) * 3.0).round() as i32) };
-            let key = (growth, lot(c), c);
-            if best.as_ref().is_some_and(|(k, _)| key >= *k) {
-                continue;
-            }
-            let fits = match (plant, &crowding) {
-                (Some(p), Some(crowd)) => !occupied.contains(&c) && !near.contains(&c) && plant_ground(sim, p, c) && !crowd.crowded(p, c),
-                _ => plantable_with(sim, c, &occupied, &near),
-            };
-            if !fits || !sim.nav.may_reach_beside(from, c) {
-                continue;
-            }
-            best = Some((key, c));
-        }
-    }
-    best.map(|b| b.1)
-}
-
-pub fn valid_plant_cells(sim: &SimState, area: Area, sort: crate::inventory::SeedlingSort) -> usize {
-    let (occupied, near) = planting_blocked(sim);
-    let n = sim.world.size;
-    let plants: Vec<Plant> = match sort {
-        crate::inventory::SeedlingSort::Tree => Vec::new(),
-        crate::inventory::SeedlingSort::Land => Plant::all().filter(|p| !p.aquatic()).collect(),
-        crate::inventory::SeedlingSort::Water => Plant::all().filter(|p| p.aquatic()).collect(),
-    };
-    let crowding = (!plants.is_empty()).then(|| crate::wetland::Crowding::of(sim));
-    let mut count = 0usize;
-    for y in area.min.1..=area.max.1.min(n.saturating_sub(1)) {
-        for x in area.min.0..=area.max.0.min(n.saturating_sub(1)) {
-            let c = (x, y);
-            let ok = match sort {
-                crate::inventory::SeedlingSort::Tree => plantable_with(sim, c, &occupied, &near),
-                _ => !occupied.contains(&c) && !near.contains(&c)
-                    && plants.iter().any(|&p| plant_ground(sim, p, c) && !crowding.as_ref().unwrap().crowded(p, c)),
-            };
-            if ok { count += 1; }
-        }
-    }
-    count
-}
-
-pub(crate) fn mark_unreachable(sim: &mut SimState, c: Cell) {
-    let until = sim.time_days + crate::agents::UNREACHABLE_RETRY_DAYS;
-    sim.forestry.unreachable.insert(c, until);
 }
 

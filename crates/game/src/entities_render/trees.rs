@@ -10,7 +10,7 @@ use super::meshgen::v;
 
 const INK: u32 = pack(palette::INK);
 
-const FOLIAGE_SATURATION: f32 = 1.22;
+const FOLIAGE_SATURATION: f32 = 1.06;
 
 fn foliage(t: Tree, s: Season) -> ([f32; 3], [f32; 3]) {
     let k = t.row().look.leaves;
@@ -54,17 +54,59 @@ fn shape(t: Tree) -> Shape {
     }
 }
 
-fn root_flare(mb: &mut Mb, at: Vec3, r: f32, bark: [f32; 3]) {
-    mb.lathe(Mat4::from_translation(at), &[(0.0, -0.1), (r * 1.8, -0.1), (r * 1.2, 0.1), (r, 0.4)], 8, mix(bark, hex(INK), 0.25), bark, true);
-}
-
-fn stem(mb: &mut Mb, a: Vec3, b: Vec3, r0: f32, r1: f32, foot: [f32; 3], bark: [f32; 3], foot_h: f32, seg: usize) {
+fn stem(mb: &mut Mb, a: Vec3, b: Vec3, r0: f32, r1: f32, foot: [f32; 3], bark: [f32; 3], foot_h: f32, flare: f32, seg: usize) {
     let d = b - a;
-    let t = (foot_h / d.length().max(0.01)).clamp(0.0, 0.9);
-    let m = a + d * t;
+    let len = d.length();
+    if len < 1e-4 {
+        return;
+    }
+    let dir = d / len;
+    let m = Mat4::from_rotation_translation(Quat::from_rotation_arc(Vec3::Y, dir), a);
+    let t = (foot_h / len).clamp(0.14, 0.85);
     let rm = r0 + (r1 - r0) * t;
-    mb.cyl(a + v(0.0, -0.1, 0.0), m, r0, rm, foot, mix(foot, bark, 0.6), seg);
-    mb.cyl(m, b, rm, r1, mix(foot, bark, 0.6), bark, seg);
+    let start = mb.len();
+    let h1 = (len * 0.14).min(0.18);
+    let h2 = (len * 0.34).min(0.45);
+    mb.lathe(
+        m,
+        &[
+            (0.0, -0.18),
+            (r0 * flare, -0.14),
+            (r0 * (1.0 + (flare - 1.0) * 0.42), h1),
+            (r0 * (1.0 + (flare - 1.0) * 0.08), h2),
+            (rm, (len * t).max(h2 + 0.05)),
+            (r1, len),
+            (0.0, len),
+        ],
+        seg,
+        foot,
+        bark,
+        true,
+    );
+    if flare > 1.15 && seg >= 7 {
+        mb.displace(start, move |p| {
+            let q = p - a;
+            let h = q.dot(dir);
+            let k = smooth01(0.5, -0.05, h);
+            if k <= 0.001 {
+                return p;
+            }
+            let ang = q.z.atan2(q.x);
+            let buttress = 1.0 + 0.12 * k * (4.0 * ang + a.x * 3.0).cos();
+            a + v(q.x * buttress, q.y, q.z * buttress)
+        });
+        mb.renormal(start);
+    }
+    let fh = foot_h.max(0.22);
+    let dark_foot = mix(foot, hex(INK), 0.16);
+    mb.paint(start, move |p, _, _| {
+        let q = p - a;
+        let h = q.dot(dir);
+        let ang = q.z.atan2(q.x);
+        let grain = 0.94 + 0.06 * (8.0 * ang + h * 0.7).sin();
+        let c = mix(dark_foot, bark, smooth01(-0.08, fh * 1.45, h));
+        [c[0] * grain, c[1] * grain, c[2] * grain]
+    });
 }
 
 fn clump(mb: &mut Mb, c: Vec3, r: Vec3, lo: [f32; 3], hi: [f32; 3], (seg, rings): (usize, usize), seed: f32) {
@@ -76,6 +118,7 @@ fn clump(mb: &mut Mb, c: Vec3, r: Vec3, lo: [f32; 3], hi: [f32; 3], (seg, rings)
         let k = 1.0 + 0.14 * (q.x * 5.3 + seed).sin() * (q.z * 4.7 - seed * 1.7).cos() + 0.07 * (q.y * 6.1 + seed * 2.3).sin();
         c + (p - c) * k
     });
+    mb.renormal(start);
 }
 
 fn crown(mb: &mut Mb, sh: &Shape, forks: &[Vec3], leaves: f32, bark: [f32; 3], dark: [f32; 3], light: [f32; 3], detail: bool) -> Vec<(Vec3, f32)> {
@@ -103,7 +146,7 @@ fn crown(mb: &mut Mb, sh: &Shape, forks: &[Vec3], leaves: f32, bark: [f32; 3], d
         mb.cyl(elbow, split, sh.limb * 0.7, sh.limb * 0.45, bark, bark, seg);
         for &(t, _) in pair {
             mb.cyl(split, t, sh.limb * 0.42, (sh.limb * 0.15).max(0.012), bark, tip_col, seg - 1);
-            if detail && leaves < 0.3 {
+            if detail && leaves < 0.08 {
                 let out = (t - sh.centre).normalize_or_zero();
                 for k in [-1.0f32, 1.0] {
                     let side = out.cross(Vec3::Y).normalize_or_zero() * 0.35 * k;
@@ -117,6 +160,7 @@ fn crown(mb: &mut Mb, sh: &Shape, forks: &[Vec3], leaves: f32, bark: [f32; 3], d
     if leaves < 0.02 {
         return tips;
     }
+    let leaves_start = mb.len();
     let grow = leaves.powf(0.6);
     let fill = smooth01(0.3, 1.0, leaves);
     let res = if detail { (9, 6) } else { (6, 4) };
@@ -152,37 +196,60 @@ fn crown(mb: &mut Mb, sh: &Shape, forks: &[Vec3], leaves: f32, bark: [f32; 3], d
             clump(mb, p, v(s, s * 0.82 * sh.flat, s), lo, hi, res, rng.range(0.0, 9.0));
         }
     }
+    let centre = sh.centre;
+    let rad = sh.radius.max(Vec3::splat(0.1));
+    mb.paint(leaves_start, move |p, n, c| {
+        let q = (p - centre) / rad;
+        let radial = q.length().clamp(0.0, 1.25);
+        let up = (n.y * 0.5 + 0.5).clamp(0.0, 1.0);
+        let ao = 0.58 + 0.42 * (0.55 * smooth01(0.2, 1.05, radial) + 0.45 * up);
+        [c[0] * ao, c[1] * ao, c[2] * ao]
+    });
     tips
 }
 
 fn willow_strands(mb: &mut Mb, sh: &Shape, tips: &[(Vec3, f32)], leaves: f32, dark: [f32; 3], light: [f32; 3], detail: bool) {
-    let withy = hex(0xB0984A);
+    let withy = mix(hex(0x887C44), dark, 0.28);
     let grow = leaves.powf(0.6);
     let mut r = Rng(19);
     let per = if detail { 3 } else { 1 };
     for &(t, y) in tips.iter().filter(|t| t.1 < 0.6) {
         let out = v(t.x - sh.centre.x, 0.0, t.z - sh.centre.z).normalize_or_zero();
         for k in 0..per {
-            let side = out.cross(Vec3::Y) * (k as f32 - (per as f32 - 1.0) * 0.5) * 0.45;
-            let len = r.range(1.4, 2.0) * (1.0 - 0.3 * y.max(0.0));
-            let p1 = t + out * 0.3 + side + Vec3::Y * 0.06;
-            let p2 = p1 + out * 0.12 - Vec3::Y * len * 0.5;
-            let p3 = p2 + out * 0.04 - Vec3::Y * len * 0.5;
-            for (a, b) in [(t, p1), (p1, p2), (p2, p3)] {
-                mb.cyl(a, b, 0.018, 0.01, withy, withy, 3);
+            let side = out.cross(Vec3::Y) * (k as f32 - (per as f32 - 1.0) * 0.5) * 0.42;
+            let reach = r.range(0.32, 0.52);
+            let len = r.range(1.45, 2.15) * (1.0 - 0.28 * y.max(0.0));
+            let pt = |u: f32| {
+                let spread = 1.0 - (1.0 - u).powi(2);
+                t + (out * reach + side) * spread + Vec3::Y * (0.28 * u - (0.28 + len) * u * u)
+            };
+            let pts = [pt(0.0), pt(0.25), pt(0.55), pt(0.8), pt(1.0)];
+            for seg_i in 0..4 {
+                let r0 = 0.017 * (1.0 - seg_i as f32 * 0.17);
+                let r1 = 0.017 * (1.0 - (seg_i + 1) as f32 * 0.17);
+                mb.cyl(pts[seg_i], pts[seg_i + 1], r0, r1.max(0.004), withy, withy, 3);
             }
-            if grow < 0.02 {
+            if grow < 0.08 {
                 continue;
             }
-            let n = if detail { 7 } else { 3 };
-            for i in 0..n {
-                let u = (i as f32 + 0.5) / n as f32;
-                let (p, d) = if u < 0.5 { (p1.lerp(p2, u * 2.0), p2 - p1) } else { (p2.lerp(p3, (u - 0.5) * 2.0), p3 - p2) };
-                let s = 0.11 * grow * (1.0 - 0.3 * u);
-                let rot = Quat::from_rotation_arc(Vec3::Y, -d.normalize_or_zero());
-                let c = mix(mix(dark, light, 0.2 + 0.4 * r.next()), withy, 0.1);
-                mb.ellipsoid_m(Mat4::from_rotation_translation(rot, p + out * 0.04) * Mat4::from_scale(v(s, s * 3.2, s * 0.7)), 5, 3, c, mix(c, light, 0.3));
-            }
+            let c0 = mix(mix(dark, hex(INK), 0.16), light, 0.2 + 0.35 * r.next());
+            let c1 = mix(c0, light, 0.35);
+            let f_start = mb.len();
+            let s = 0.13 * grow;
+            let frond: Vec<(Vec3, f32, f32)> = (0..6).map(|i| {
+                let u = 0.16 + 0.84 * (i as f32 / 5.0) * grow.max(0.45);
+                let w = s * (0.25 + 0.9 * (std::f32::consts::PI * i as f32 / 5.0).sin());
+                (pt(u.min(1.0)) + out * 0.02, w, w * 0.65)
+            }).collect();
+            mb.loft(&frond, if detail { 6 } else { 4 }, c0);
+            let y_top = pt(0.16).y;
+            let y_bot = pt(1.0).y;
+            mb.paint(f_start, move |p, n, _| {
+                let t = ((p.y - y_bot) / (y_top - y_bot).max(0.1)).clamp(0.0, 1.0);
+                let lit = 0.72 + 0.28 * (n.y * 0.5 + 0.5);
+                let c = mix(c0, c1, t * 0.7);
+                [c[0] * lit, c[1] * lit, c[2] * lit]
+            });
         }
     }
 }
@@ -192,9 +259,9 @@ fn bark_eyes(mb: &mut Mb, h: f32, r0: f32, r1: f32, n: usize, seed: u32) {
     for _ in 0..n {
         let y = rng.range(0.6, h * 0.9);
         let a = rng.range(0.0, TAU);
-        let rr = r0 + (r1 - r0) * (y / h) + 0.004;
+        let rr = (r0 + (r1 - r0) * (y / h)) * 0.94;
         let rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 - a);
-        mb.ellipsoid_r(v(a.cos() * rr, y, a.sin() * rr), v(0.07, 0.03, 0.018), rot, hex(0x3E362E));
+        mb.ellipsoid_r(v(a.cos() * rr, y, a.sin() * rr), v(0.062, 0.024, 0.004), rot, hex(0x3E362E));
     }
 }
 
@@ -206,9 +273,9 @@ fn birch_dashes(mb: &mut Mb, a: Vec3, b: Vec3, r0: f32, r1: f32, n: usize, seed:
         let t = rng.range(0.15, 0.9);
         let ang = rng.range(0.0, TAU);
         let out = Quat::from_axis_angle(d, ang) * side;
-        let r = r0 + (r1 - r0) * t + 0.003;
+        let r = (r0 + (r1 - r0) * t) * 0.92;
         let rot = Quat::from_rotation_arc(Vec3::X, d.cross(out).normalize_or_zero());
-        mb.ellipsoid_m(Mat4::from_rotation_translation(rot, a.lerp(b, t) + out * r) * Mat4::from_scale(v(rng.range(0.05, 0.1), 0.012, 0.014)), 5, 3, hex(0x2E2A26), hex(0x2E2A26));
+        mb.ellipsoid_m(Mat4::from_rotation_translation(rot, a.lerp(b, t) + out * r) * Mat4::from_scale(v(rng.range(0.045, 0.095), 0.01, 0.003)), 5, 3, hex(0x2E2A26), hex(0x2E2A26));
     }
 }
 
@@ -236,13 +303,11 @@ fn broadleaf(mb: &mut Mb, t: Tree, sh: &Shape, phase: f32, dark: [f32; 3], light
     let detail = lod == 0;
     let seg = if detail { 8 } else { 5 };
     let stems = stems(style, sh);
-    if detail && !matches!(style, TreeStyle::Clump | TreeStyle::Twin) {
-        root_flare(mb, Vec3::ZERO, sh.trunk_r, mix(foot, bark, 0.4));
-    }
-    let foot_h = match style { TreeStyle::Twin => 0.55, TreeStyle::Slim => 0.7, _ => 0.4 };
+    let flare = if matches!(style, TreeStyle::Clump | TreeStyle::Twin) { 1.24 } else { 1.48 };
+    let foot_h = match style { TreeStyle::Twin => 0.55, TreeStyle::Slim => 0.7, _ => 0.45 };
     let used: &[_] = if detail { &stems } else { &stems[..1.min(stems.len())] };
     for &(a, b, r0, r1) in used {
-        stem(mb, a, b, r0, r1, foot, bark, foot_h, seg);
+        stem(mb, a, b, r0, r1, foot, bark, foot_h, flare, seg);
         if detail && style == TreeStyle::Twin {
             birch_dashes(mb, a, b, r0, r1, 14, (b.x * 100.0).abs() as u32 + 3);
         }
@@ -294,79 +359,107 @@ fn broadleaf(mb: &mut Mb, t: Tree, sh: &Shape, phase: f32, dark: [f32; 3], light
     }
 }
 
+fn conifer_snow(mb: &mut Mb, from: usize, snow: f32) {
+    if snow < 0.04 {
+        return;
+    }
+    mb.paint(from, move |p, n, c| {
+        let drift = 0.12 * (p.x * 3.7 + p.z * 2.9).sin();
+        let w = smooth01(0.48 + drift, 0.88 + drift, n.y) * snow;
+        mix(c, hex(0xDEE8EE), w * 0.68)
+    });
+}
+
 fn pine_crown(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
     let bark = hex(sh.bark);
-    let top = mix(light, hex(0xE6EEF0), snow * 0.45);
+    let under = mix(dark, hex(INK), 0.34);
     let detail = lod == 0;
-    let res = if detail { (9, 5) } else { (6, 3) };
+    let res = if detail { (8, 5) } else { (6, 3) };
     let mut r = Rng(sh.seed);
     let whorls: &[f32] = if lod == 0 { &[2.3, 2.95, 3.6, 4.2, 4.75] } else { &[2.5, 3.5, 4.4] };
     for (w, &y) in whorls.iter().enumerate() {
         let n = if detail { 3 } else { 2 };
-        let reach = 1.4 * (1.0 - (y - 2.3) / 3.2 * 0.55);
+        let reach = 1.42 * (1.0 - (y - 2.3) / 3.2 * 0.55);
         for k in 0..n {
-            if detail && w > 0 && r.next() < 0.2 {
+            if detail && w > 0 && r.next() < 0.18 {
                 continue;
             }
             let a = k as f32 * TAU / n as f32 + w as f32 * 1.1 + r.range(-0.4, 0.4);
             let l = reach * r.range(0.8, 1.15);
-            let tip = v(a.cos() * l, y + r.range(0.1, 0.3), a.sin() * l);
-            mb.cyl(v(0.0, y, 0.0), tip, sh.limb, sh.limb * 0.4, bark, bark, 4);
-            let s = r.range(0.85, 1.1) * (1.0 - 0.25 * w as f32 / whorls.len() as f32);
+            let tip = v(a.cos() * l, y + r.range(0.08, 0.28), a.sin() * l);
+            mb.cyl(v(0.0, y, 0.0), tip, sh.limb * 1.35, sh.limb * 0.55, bark, bark, 4);
+            let s = r.range(0.85, 1.12) * (1.0 - 0.24 * w as f32 / whorls.len() as f32);
             let rot = Quat::from_rotation_y(-a);
-            for (f, k) in [(1.0f32, 1.0f32), (0.55, 0.7)] {
-                let c = v(0.0, y, 0.0).lerp(tip, f) + v(0.0, 0.08, 0.0);
+            let side = v(-a.sin(), 0.0, a.cos());
+            let puffs: &[(f32, f32, f32, f32)] = if detail {
+                &[(0.96, 0.0, 0.06, 0.78), (0.78, 0.16, 0.03, 0.62), (0.72, -0.15, 0.02, 0.60), (0.48, 0.03, 0.08, 0.58)]
+            } else {
+                &[(0.96, 0.0, 0.06, 0.9), (0.55, 0.0, 0.06, 0.65)]
+            };
+            for &(f, lat, dy, ks) in puffs {
+                let c = v(0.0, y, 0.0).lerp(tip, f) + side * (lat * s) + v(0.0, dy, 0.0);
                 let start = mb.len();
-                mb.ellipsoid_m(Mat4::from_rotation_translation(rot, c) * Mat4::from_scale(v(0.7, 0.28, 0.55) * s * k), res.0, res.1, mix(dark, hex(INK), 0.15), top);
-                let sd = a + y;
+                mb.ellipsoid_m(Mat4::from_rotation_translation(rot, c) * Mat4::from_scale(v(0.54, 0.26, 0.46) * s * ks), res.0, res.1, under, light);
+                let sd = a + y + lat * 7.0;
                 mb.displace(start, move |p| {
                     let q = p - c;
-                    c + q * (1.0 + 0.16 * (q.x * 6.0 + sd).sin() * (q.z * 5.0 - sd).cos())
+                    c + q * (1.0 + 0.20 * (q.x * 6.5 + sd).sin() * (q.z * 5.5 - sd).cos())
                 });
+                mb.renormal(start);
+                conifer_snow(mb, start, snow);
             }
         }
     }
-    mb.ellipsoid_g(v(0.0, 5.35, 0.0), v(0.5, 0.45, 0.5), mix(dark, hex(INK), 0.1), top, res.0, res.1);
+    let cap = mb.len();
+    mb.ellipsoid_g(v(0.0, 5.35, 0.0), v(0.48, 0.42, 0.48), under, light, res.0, res.1);
+    mb.displace(cap, |p| {
+        let q = p - v(0.0, 5.35, 0.0);
+        v(0.0, 5.35, 0.0) + q * (1.0 + 0.18 * (q.x * 7.0).sin() * (q.z * 6.0).cos())
+    });
+    mb.renormal(cap);
+    conifer_snow(mb, cap, snow);
 }
 
 fn pine(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
     let (bark, foot) = (hex(sh.bark), hex(sh.foot));
     let detail = lod == 0;
-    if detail {
-        root_flare(mb, Vec3::ZERO, sh.trunk_r, foot);
-    }
-    mb.cyl(v(0.0, -0.1, 0.0), v(0.0, 5.5, 0.0), sh.trunk_r, 0.05, foot, bark, if detail { 7 } else { 5 });
+    stem(mb, Vec3::ZERO, v(0.0, 5.5, 0.0), sh.trunk_r, 0.05, foot, bark, 0.52, 1.48, if detail { 8 } else { 5 });
     pine_crown(mb, sh, dark, light, snow, lod);
 }
 
 fn spruce_crown(mb: &mut Mb, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
-    let top = mix(mix(dark, light, 0.6), hex(0xEAF0F2), snow * 0.5);
-    let under = mix(dark, hex(INK), 0.2);
+    let under = mix(dark, hex(INK), 0.42);
+    let top = mix(dark, light, 0.62);
     let tiers = match lod { 0 => 8, 1 => 5, _ => 3 };
     let seg = match lod { 0 => 14, 1 => 9, _ => 7 };
-    let (base, height) = (0.55f32, 6.0f32);
-    let step = (height - base - 0.6) / tiers as f32;
+    let (base, height) = (1.12f32, 6.1f32);
+    let step = (height - base - 0.55) / tiers as f32;
+    let crown_start = mb.len();
     for k in 0..tiers {
         let t = k as f32 / tiers as f32;
         let y0 = base + k as f32 * step;
-        let rr = 1.35 * (1.0 - t).powf(1.1) + 0.15;
-        let h = step * 1.9;
-        let prof = [(0.1, y0 + 0.2), (rr * 0.92, y0 - 0.16), (rr, y0 - 0.05), (rr * 0.7, y0 + h * 0.35), (rr * 0.3, y0 + h * 0.75), (0.0, y0 + h)];
+        let rr = 1.32 * (1.0 - t).powf(1.08) + 0.16;
+        let h = step * 1.95;
+        let prof = [(0.1, y0 + 0.22), (rr * 0.90, y0 - 0.22), (rr, y0 - 0.08), (rr * 0.68, y0 + h * 0.35), (rr * 0.28, y0 + h * 0.76), (0.0, y0 + h)];
         let start = mb.len();
-        mb.lathe(Mat4::from_rotation_y(k as f32 * 0.9), &prof, seg, under, mix(top, light, 0.1 * t), true);
-        let ph = k as f32 * 1.7;
+        mb.lathe(Mat4::from_rotation_y(k as f32 * 0.9), &prof, seg, under, mix(top, light, 0.2 * t), true);
+        let ph = k as f32 * 1.9;
         mb.displace(start, move |p| {
             let a = p.z.atan2(p.x);
-            let kk = 1.0 + 0.13 * (7.0 * a + ph).cos() + 0.05 * (13.0 * a - ph).sin();
-            v(p.x * kk, p.y, p.z * kk)
+            let r_xz = p.x.hypot(p.z);
+            let lobe = 1.0 + 0.18 * (6.0 * a + ph).cos() + 0.09 * (11.0 * a - ph * 1.3).sin();
+            let droop = -0.14 * (r_xz / rr.max(0.1)).powi(2) * (0.5 + 0.5 * (6.0 * a + ph).cos());
+            v(p.x * lobe, p.y + droop, p.z * lobe)
         });
+        mb.renormal(start);
     }
     mb.cyl(v(0.0, height - 0.3, 0.0), v(0.0, height + 0.5, 0.0), 0.06, 0.01, under, top, 4);
+    conifer_snow(mb, crown_start, snow);
 }
 
 fn spruce(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
     let (bark, foot) = (hex(sh.bark), hex(sh.foot));
-    mb.cyl(v(0.0, -0.1, 0.0), v(0.0, 1.2, 0.0), sh.trunk_r, sh.trunk_r * 0.85, foot, bark, 6);
+    stem(mb, Vec3::ZERO, v(0.0, 1.5, 0.0), sh.trunk_r, sh.trunk_r * 0.78, foot, bark, 0.45, 1.42, if lod == 0 { 8 } else { 5 });
     spruce_crown(mb, dark, light, snow, lod);
 }
 
@@ -412,33 +505,53 @@ fn far_tree(mb: &mut Mb, t: Tree, sh: &Shape, phase: f32, dark: [f32; 3], light:
 pub fn tree_cutaway_mesh(t: Tree) -> Mesh {
     let mut mb = Mb::new();
     let sh = shape(t);
-    let trunk = mix(hex(sh.bark), hex(0x3e3024), 0.75);
-    root_flare(&mut mb, Vec3::ZERO, sh.trunk_r, trunk);
-    mb.cyl(v(0.0, -0.1, 0.0), v(0.0, 0.55, 0.0), sh.trunk_r, sh.trunk_r * 0.6, trunk, trunk, 7);
-    for i in 0..3 {
-        let angle = i as f32 * TAU / 3.0;
-        mb.cyl(v(0.0, 0.35, 0.0), v(angle.cos() * 0.3, 0.5, angle.sin() * 0.3), 0.07, 0.025, trunk, trunk, 5);
+    let style = TreeStyle::of(t);
+    let (bark, foot, cut) = (hex(sh.bark), hex(sh.foot), mix(hex(0xD8BC8E), hex(sh.bark), 0.35));
+    let flare = if matches!(style, TreeStyle::Clump | TreeStyle::Twin) { 1.24 } else { 1.48 };
+    let cap_h = (sh.fork.y * 0.34).clamp(0.55, 0.95);
+    for (i, (a, b, r0, r1)) in stems(style, &sh).into_iter().enumerate() {
+        let frac = (cap_h / (b.y - a.y).max(0.2)).clamp(0.18, 0.95);
+        let top = a.lerp(b, frac);
+        let r_top = r0 + (r1 - r0) * frac;
+        stem(&mut mb, a, top, r0, r_top, foot, bark, 0.35, flare, 7);
+        mb.disc(top + v(0.0, 0.006, 0.0), r_top * 0.94, r_top * 0.94, cut, 7);
+        if style == TreeStyle::Twin {
+            birch_dashes(&mut mb, a, top, r0, r_top, 4, i as u32 * 13 + 7);
+        }
+    }
+    if style == TreeStyle::Slim {
+        bark_eyes(&mut mb, cap_h, sh.trunk_r, sh.trunk_r * 0.78, 2, 11);
     }
     mb.build()
 }
 
-pub fn snag_mesh() -> Mesh {
+pub fn snag_mesh(variant: usize, winter: bool) -> Mesh {
     let mut mb = Mb::new();
     let (g0, g1) = (hex(0x6e675d), hex(0x9a9283));
-    mb.cyl(v(0.0, -0.4, 0.0), v(0.28, 3.4, 0.1), 0.24, 0.12, g0, g1, 7);
-    mb.cyl(v(0.28, 3.3, 0.1), v(0.4, 3.9, 0.12), 0.12, 0.03, g1, hex(0xc8c0b0), 5);
-    mb.cyl(v(0.15, 2.2, 0.05), v(1.0, 3.0, 0.3), 0.08, 0.03, g0, g1, 5);
-    mb.cyl(v(0.2, 1.5, 0.0), v(-0.65, 2.2, 0.3), 0.07, 0.03, g0, g1, 5);
-    mb.cyl(v(0.1, 2.9, 0.0), v(-0.4, 3.5, -0.2), 0.05, 0.02, g0, g1, 4);
-    mb.ellipsoid_g(v(0.0, 0.1, 0.0), v(0.36, 0.25, 0.36), hex(0x4f6b2c), hex(0x7da83f), 8, 4);
+    if variant == 0 {
+        mb.cyl(v(0.0, -0.4, 0.0), v(0.28, 3.4, 0.1), 0.24, 0.12, g0, g1, 7);
+        mb.cyl(v(0.28, 3.3, 0.1), v(0.4, 3.9, 0.12), 0.12, 0.03, g1, hex(0xc8c0b0), 5);
+        mb.cyl(v(0.15, 2.2, 0.05), v(1.0, 3.0, 0.3), 0.08, 0.03, g0, g1, 5);
+        mb.cyl(v(0.2, 1.5, 0.0), v(-0.65, 2.2, 0.3), 0.07, 0.03, g0, g1, 5);
+        mb.cyl(v(0.1, 2.9, 0.0), v(-0.4, 3.5, -0.2), 0.05, 0.02, g0, g1, 4);
+    } else {
+        mb.cyl(v(0.0, -0.4, 0.0), v(-0.14, 2.5, -0.06), 0.25, 0.14, g0, g1, 7);
+        mb.cyl(v(-0.14, 2.4, -0.06), v(-0.85, 3.65, 0.25), 0.12, 0.035, g1, hex(0xc8c0b0), 5);
+        mb.cyl(v(-0.14, 2.4, -0.06), v(0.68, 3.45, -0.3), 0.11, 0.03, g1, hex(0xc8c0b0), 5);
+        mb.cyl(v(0.24, 2.9, -0.18), v(0.95, 3.3, 0.12), 0.055, 0.02, g0, g1, 4);
+    }
+    let (m0, m1) = if winter { (hex(0x98a4a6), hex(0xdce8ee)) } else { (hex(0x4f6b2c), hex(0x7da83f)) };
+    mb.ellipsoid_g(v(0.0, 0.1, 0.0), v(0.36, 0.25, 0.36), m0, m1, 8, 4);
+    if winter {
+        super::models::snow_cap(&mut mb, 0);
+    }
     mb.build()
 }
 
 fn add_stump(mb: &mut Mb, r: f32, foot: [f32; 3], bark: [f32; 3], snag: bool) {
     let (cut, heart) = if snag { (hex(0xa89f8e), hex(0xc2b9a8)) } else { (hex(0xe4c690), hex(0xf6e2b8)) };
-    root_flare(mb, Vec3::ZERO, r, mix(foot, bark, 0.35));
-    mb.lathe(Mat4::IDENTITY, &[(r * 1.12, 0.02), (r * 0.96, 0.14), (r * 0.72, 0.27), (r * 0.62, 0.34)], 9, foot, bark, true);
-    mb.lathe(Mat4::IDENTITY, &[(r * 0.62, 0.34), (r * 0.32, 0.39), (0.0, 0.41)], 9, cut, heart, false);
+    stem(mb, Vec3::ZERO, v(0.0, 0.34, 0.0), r * 0.98, r * 0.64, foot, bark, 0.2, 1.48, 9);
+    mb.lathe(Mat4::IDENTITY, &[(r * 0.64, 0.34), (r * 0.32, 0.39), (0.0, 0.41)], 9, cut, heart, false);
     let mut rng = Rng((r * 1000.0) as u32 + 41);
     for k in 0..5 {
         let a = k as f32 * TAU / 5.0 + rng.range(-0.3, 0.3);
@@ -454,6 +567,7 @@ fn tip_to_ground(mb: &mut Mb, from: usize, pivot_y: f32, x_shift: f32, scale: Ve
         * Mat4::from_translation(v(0.0, -pivot_y, 0.0));
     mb.place(from, m);
     mb.displace(from, |p| v(p.x, p.y.max(0.06), p.z));
+    mb.renormal(from);
 }
 
 pub fn felled_tree_mesh(t: Tree, season: Season, logs: u8, branches: bool, snag: bool) -> Mesh {

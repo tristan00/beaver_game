@@ -54,11 +54,11 @@ pub fn preview(sim: &crate::SimState, cells: &[Cell], height: f32) -> Option<Dam
     preview_heights(sim, cells, &vec![height; cells.len()])
 }
 
-pub(crate) struct Ground {
+struct Ground {
     level: f32,
     crest: f32,
     spill_at: Option<Cell>,
-    pub(crate) flooded: Vec<Cell>,
+    flooded: Vec<Cell>,
     in_pond: Vec<bool>,
     watershed: Vec<bool>,
 }
@@ -107,7 +107,7 @@ pub fn preview_heights(sim: &crate::SimState, cells: &[Cell], heights: &[f32]) -
     estimate(sim, &cells, &heights, &ground(sim, &cells, &heights)?)
 }
 
-pub(crate) type GroundKey = (u64, (u64, u64), (u64, u64), Vec<Cell>, Vec<u32>);
+type GroundKey = (u64, (u64, u64), (u64, u64), Vec<Cell>, Vec<u32>);
 const GROUNDS_KEPT: usize = 12;
 
 thread_local! {
@@ -116,11 +116,11 @@ thread_local! {
 
 pub fn preview_heights_kept(sim: &crate::SimState, cells: &[Cell], heights: &[f32]) -> Option<DamPreview> {
     let (cells, heights) = wall(cells, heights)?;
-    let (_, ground) = kept_ground(sim, &cells, &heights)?;
+    let ground = kept_ground(sim, &cells, &heights)?;
     estimate(sim, &cells, &heights, &ground)
 }
 
-fn kept_ground(sim: &crate::SimState, cells: &[Cell], heights: &[f32]) -> Option<(GroundKey, std::rc::Rc<Ground>)> {
+fn kept_ground(sim: &crate::SimState, cells: &[Cell], heights: &[f32]) -> Option<std::rc::Rc<Ground>> {
     let key: GroundKey = (sim.instance, sim.height.version(), sim.water.dam_height.version(), cells.to_vec(), heights.iter().map(|h| h.to_bits()).collect());
     let kept = GROUNDS.with(|g| {
         let mut g = g.borrow_mut();
@@ -139,17 +139,12 @@ fn kept_ground(sim: &crate::SimState, cells: &[Cell], heights: &[f32]) -> Option
                 if g.len() >= GROUNDS_KEPT {
                     g.remove(0);
                 }
-                g.push((key.clone(), ground.clone()));
+                g.push((key, ground.clone()));
             });
             ground
         }
     };
-    Some((key, ground))
-}
-
-pub(crate) fn flooded_kept(sim: &crate::SimState, cells: &[Cell], heights: &[f32]) -> Option<(GroundKey, std::rc::Rc<Ground>)> {
-    let (cells, heights) = wall(cells, heights)?;
-    kept_ground(sim, &cells, &heights)
+    Some(ground)
 }
 
 fn estimate(sim: &crate::SimState, cells: &[Cell], heights: &[f32], ground: &Ground) -> Option<DamPreview> {

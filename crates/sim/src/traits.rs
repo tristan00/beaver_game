@@ -136,7 +136,6 @@ pub enum EpithetKind {
     Surefoot,
     Mudslinger,
     Stonepicker,
-    Sproutkeeper,
     Patchpaw,
     Watchful,
     Poler,
@@ -151,7 +150,6 @@ pub enum EpithetKind {
     Deepdiver,
     Packhorse,
     RafterMaster,
-    GreenThumb,
     MasterMender,
     Warden,
     Stonewright,
@@ -162,7 +160,6 @@ pub enum EpithetKind {
     Hallraiser,
     Damkeeper,
     Forestbane,
-    Forestmaker,
     Winterkeeper,
     Provider,
     Rivermaster,
@@ -170,7 +167,6 @@ pub enum EpithetKind {
     Kinmaker,
     GreatBuilder,
     ValleyShaper,
-    LivingForest,
     Wintershield,
     Wolfscourge,
     RiverSovereign,
@@ -206,7 +202,6 @@ pub struct Modifier {
     pub mood: f32,
     pub learn: f32,
     pub crowd_ease: f32,
-    pub plant_growth: f32,
 }
 
 impl Modifier {
@@ -214,7 +209,7 @@ impl Modifier {
         work: 0.0, move_land: 0.0, move_swim: 0.0, load: 0.0,
         load_ease: 0.0, steady: 0.0, hunger: 0.0, cold: 0.0,
         sight: 0.0, heal: 0.0, rest: 0.0, mood: 0.0,
-        learn: 0.0, crowd_ease: 0.0, plant_growth: 0.0,
+        learn: 0.0, crowd_ease: 0.0,
     };
 
     pub fn add(self, o: Modifier) -> Modifier {
@@ -233,7 +228,6 @@ impl Modifier {
             mood: self.mood + o.mood,
             learn: self.learn + o.learn,
             crowd_ease: self.crowd_ease + o.crowd_ease,
-            plant_growth: self.plant_growth + o.plant_growth,
         }
     }
 }
@@ -262,14 +256,13 @@ const fn s(
 
 const Z: Modifier = Modifier::ZERO;
 
-const SPECS: [EpithetSpec; 46] = [
+const SPECS: [EpithetSpec; 42] = [
     s(1, "epithet/t1/quickpaw", "Early building skill", "+8% steady", "Pond: +3% steady", Modifier { steady: 0.08, ..Z }, Modifier { steady: 0.03, ..Z }),
     s(1, "epithet/t1/sharpchip", "Early felling skill", "+5% work", "Pond: +2% work", Modifier { work: 0.05, ..Z }, Modifier { work: 0.02, ..Z }),
     s(1, "epithet/t1/swiftgrazer", "Early foraging skill", "-5% hunger", "Pond: -2% hunger", Modifier { hunger: -0.05, ..Z }, Modifier { hunger: -0.02, ..Z }),
     s(1, "epithet/t1/surefoot", "Early hauling skill", "+8% load ease", "Pond: +3% load ease", Modifier { load_ease: 0.08, ..Z }, Modifier { load_ease: 0.03, ..Z }),
     s(1, "epithet/t1/mudslinger", "Early mud digging skill", "+5% swim", "Pond: +2% swim", Modifier { move_swim: 0.05, ..Z }, Modifier { move_swim: 0.02, ..Z }),
     s(1, "epithet/t1/stonepicker", "Early pebbling skill", "+6% load", "Pond: +3% load", Modifier { load: 0.06, ..Z }, Modifier { load: 0.03, ..Z }),
-    s(1, "epithet/t1/sproutkeeper", "Early planting skill", "+8% planted growth", "Pond: +4% planted growth", Modifier { plant_growth: 0.08, ..Z }, Modifier { plant_growth: 0.04, ..Z }),
     s(1, "epithet/t1/patchpaw", "Early mending skill", "+6% rest", "Pond: +3% rest", Modifier { rest: 0.06, ..Z }, Modifier { rest: 0.03, ..Z }),
     s(1, "epithet/t1/watchful", "Early sentry skill", "+10% wolf sight", "Pond: +4% wolf sight", Modifier { sight: 0.10, ..Z }, Modifier { sight: 0.04, ..Z }),
     s(1, "epithet/t1/poler", "Early rafting skill", "+6% swim", "Pond: +3% swim", Modifier { move_swim: 0.06, ..Z }, Modifier { move_swim: 0.03, ..Z }),
@@ -285,7 +278,6 @@ const SPECS: [EpithetSpec; 46] = [
     s(2, "epithet/t2/deepdiver", "Mastery of water foraging", "+10% swim", "Pond: +5% swim", Modifier { move_swim: 0.10, ..Z }, Modifier { move_swim: 0.05, ..Z }),
     s(2, "epithet/t2/packhorse", "Mastery of hauling", "+18% load ease", "Pond: +8% load ease", Modifier { load_ease: 0.18, ..Z }, Modifier { load_ease: 0.08, ..Z }),
     s(2, "epithet/t2/rafter", "Mastery of rafting", "+12% load", "Pond: +6% load", Modifier { load: 0.12, ..Z }, Modifier { load: 0.06, ..Z }),
-    s(2, "epithet/t2/greenthumb", "Mastery of planting", "+15% planted growth", "Pond: +8% planted growth", Modifier { plant_growth: 0.15, ..Z }, Modifier { plant_growth: 0.08, ..Z }),
     s(2, "epithet/t2/mender", "Mastery of mending", "+10% rest", "Pond: +5% rest", Modifier { rest: 0.10, ..Z }, Modifier { rest: 0.05, ..Z }),
     s(2, "epithet/t2/warden", "Mastery of keeping watch", "+16% wolf sight", "Pond: +8% wolf sight", Modifier { sight: 0.16, ..Z }, Modifier { sight: 0.08, ..Z }),
     s(2, "epithet/t2/stonewright", "Mastery of pebbling", "+8% work", "Pond: +4% work", Modifier { work: 0.08, ..Z }, Modifier { work: 0.04, ..Z }),
@@ -297,7 +289,6 @@ const SPECS: [EpithetSpec; 46] = [
     s(3, "deed/lodges", "Built many lodges", "+15% rest", "Pond: +12% rest", Modifier { rest: 0.15, ..Z }, Modifier { rest: 0.12, ..Z }),
     s(3, "deed/leaks", "Sealed many dam leaks", "+25% steady", "Pond: +12% steady", Modifier { steady: 0.25, ..Z }, Modifier { steady: 0.12, ..Z }),
     s(3, "deed/great_trees", "Felled mighty timber", "+20% load", "Pond: +10% load", Modifier { load: 0.20, ..Z }, Modifier { load: 0.10, ..Z }),
-    s(3, "deed/grown", "Raised a mature forest", "+35% planted growth", "Pond: +20% planted growth", Modifier { plant_growth: 0.35, ..Z }, Modifier { plant_growth: 0.20, ..Z }),
     s(3, "deed/winter_food", "Fed the colony through winter", "-20% cold harm", "Pond: -15% cold harm", Modifier { cold: -0.20, ..Z }, Modifier { cold: -0.15, ..Z }),
     s(3, "deed/to_cache", "Major colony provisioner", "-15% hunger", "Pond: -10% hunger", Modifier { hunger: -0.15, ..Z }, Modifier { hunger: -0.10, ..Z }),
     s(3, "deed/rafted", "Master of river trade and swimming", "+25% load ease", "Pond: +15% load ease", Modifier { load_ease: 0.25, ..Z }, Modifier { load_ease: 0.15, ..Z }),
@@ -306,7 +297,6 @@ const SPECS: [EpithetSpec; 46] = [
 
     s(4, "legend/great_builder", "Historic legend of colony architecture", "+25% work", "Pond: +15% work", Modifier { work: 0.25, ..Z }, Modifier { work: 0.15, ..Z }),
     s(4, "legend/valley_shaper", "Historic legend of canals, ponds, and dams", "+25% swim", "Pond: +15% swim", Modifier { move_swim: 0.25, ..Z }, Modifier { move_swim: 0.15, ..Z }),
-    s(4, "legend/living_forest", "Historic legend of reforestation", "+50% planted growth", "Pond: +30% planted growth", Modifier { plant_growth: 0.50, ..Z }, Modifier { plant_growth: 0.30, ..Z }),
     s(4, "legend/wintershield", "Historic legend of winter survival", "-30% cold harm", "Pond: -20% cold harm", Modifier { cold: -0.30, ..Z }, Modifier { cold: -0.20, ..Z }),
     s(4, "legend/wolfscourge", "Historic legend of colony watch", "+40% wolf sight", "Pond: +25% wolf sight", Modifier { sight: 0.40, ..Z }, Modifier { sight: 0.25, ..Z }),
     s(4, "legend/river_king", "Historic legend of pond leadership", "+12% mood", "Pond: +25% crowd calm", Modifier { mood: 0.12, ..Z }, Modifier { crowd_ease: 0.25, ..Z }),
@@ -315,9 +305,9 @@ const SPECS: [EpithetSpec; 46] = [
 ];
 
 impl EpithetKind {
-    pub const TIER1: [EpithetKind; 14] = [
+    pub const TIER1: [EpithetKind; 13] = [
         Self::Quickpaw, Self::Sharpchip, Self::Swiftgrazer, Self::Surefoot,
-        Self::Mudslinger, Self::Stonepicker, Self::Sproutkeeper, Self::Patchpaw,
+        Self::Mudslinger, Self::Stonepicker, Self::Patchpaw,
         Self::Watchful, Self::Poler, Self::Stoutheart, Self::Swifttail,
         Self::Thickcoat, Self::Keeneye,
     ];

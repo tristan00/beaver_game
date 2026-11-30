@@ -97,9 +97,8 @@ pub struct Bonus {
     pub from: &'static str,
 }
 
-pub fn bonuses(b: &Beaver) -> [Bonus; 12] {
+pub fn bonuses(b: &Beaver) -> [Bonus; 11] {
     let bonus = |stat, change, less_is_better, from| Bonus { stat, change, less_is_better, from };
-    let m = beaver_mods(b, b.pond_aura);
     [
         bonus("Work effort", work_x(b) - 1.0, false, "Traits & pond"),
         bonus("Walking", move_x(b) - 1.0, false, "Experience & traits"),
@@ -112,6 +111,5 @@ pub fn bonuses(b: &Beaver) -> [Bonus; 12] {
         bonus("Harm from cold", cold_x(b) - 1.0, true, "Experience & traits"),
         bonus("Wolf sight", sight_x(b) - 1.0, false, "Traits & pond"),
         bonus("Healing", heal_x(b) - 1.0, false, "Traits & pond"),
-        bonus("Planted growth", m.plant_growth, false, "Epithets & pond"),
     ]
 }

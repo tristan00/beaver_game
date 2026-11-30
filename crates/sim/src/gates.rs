@@ -39,7 +39,7 @@ pub(crate) fn check_unlocked(sim: &SimState) -> Result<(), String> {
 }
 pub fn gate_cells(sim: &SimState, building: BuildingId, cell: Cell) -> Vec<Cell> {
     if let Some(d) = crate::dams::dam(sim, building) { crate::dams::gate_cells(d, cell) }
-    else if let Some(k) = crate::canals::canal(sim, building) { crate::canals::gate_cells(k) }
+    else if let Some(k) = crate::canals::canal(sim, building) { crate::canals::gate_cells(k, cell) }
     else { vec![cell] }
 }
 pub(crate) fn claimed_work(sim: &SimState, id: BuildingId, except: BeaverId, kinds: &[WorkKind]) -> Vec<Cell> {
@@ -114,8 +114,8 @@ pub fn request(g: &mut Gate, setting: GateSetting) -> Result<(), SimError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Piece { Build, Turn, Lock }
 
-pub fn piece(sim: &SimState, building: BuildingId, g: &Gate) -> Option<Piece> {
-    if !g.built { return (crate::canals::canal(sim, building).is_none() || g.pending.is_some()).then_some(Piece::Build); }
+pub fn piece(sim: &SimState, _building: BuildingId, g: &Gate) -> Option<Piece> {
+    if !g.built { return Some(Piece::Build); }
     if g.pending.is_some() { return Some(Piece::Turn); }
     crate::locks::pending(sim, g.cell).then_some(Piece::Lock)
 }
@@ -147,7 +147,7 @@ pub fn work(sim: &mut SimState, building: BuildingId, cell: Cell, amount: f32) -
     if done + 1e-3 < labour || !crate::supply::take(sim, spot, mats) { return Ok(None); }
     crate::supply::set_labour(sim, spot, 0.0);
     match p {
-        Piece::Build | Piece::Turn if crate::canals::canal(sim, building).is_some() => crate::canals::turn_gate(sim, building)?,
+        Piece::Build | Piece::Turn if crate::canals::canal(sim, building).is_some() => crate::canals::turn_gate(sim, building, cell)?,
         Piece::Build | Piece::Turn => crate::dams::work_gate(sim, building, cell)?,
         Piece::Lock => crate::locks::build(sim, cell),
     }
@@ -159,9 +159,8 @@ pub fn gate_of(sim: &SimState, building: BuildingId, cell: Cell) -> Option<Gate>
 }
 
 pub fn set_gate(sim: &mut SimState, building: BuildingId, cell: Cell, setting: GateSetting) -> Result<(), SimError> {
-    if let Some(k) = crate::canals::canal(sim, building) {
-        if k.gate.cell != cell { return Err(invalid("no gate there")); }
-        crate::canals::set_gate(sim, building, setting)
+    if crate::canals::canal(sim, building).is_some() {
+        crate::canals::set_gate(sim, building, cell, setting)
     } else {
         crate::dams::set_gate(sim, building, cell, setting)
     }
@@ -171,9 +170,7 @@ pub fn remove(sim: &mut SimState, building: BuildingId, cell: Cell) -> Result<()
     gate_of(sim, building, cell).ok_or_else(|| invalid("no gate there"))?;
     let cells = gate_cells(sim, building, cell);
     if crate::canals::canal(sim, building).is_some() {
-        let k = crate::canals::canal_mut(sim, building)?;
-        (k.gate.built, k.gate.pending, k.gate.setting, k.gate.lock) = (false, None, GateSetting::Shut, LockState::None);
-        k.invalidate_status();
+        crate::canals::drop_gate(sim, building, cell)?;
         for c in cells { sim.water.clear_structure(c).map_err(|e| invalid(format!("{e:?}")))?; }
     } else {
         crate::dams::drop_gate(sim, building, cell)?;

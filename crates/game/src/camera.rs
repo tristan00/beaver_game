@@ -1,6 +1,6 @@
 use bevy::light::CascadeShadowConfigBuilder;
 use bevy::prelude::*;
-use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct OrbitCamera {
@@ -70,6 +70,12 @@ impl Plugin for CameraPlugin {
             .add_systems(Startup, spawn_camera)
             .add_systems(Update, (camera_at_cell, apply_orbit).chain());
     }
+
+    fn finish(&self, app: &mut App) {
+        if let Some(mut s) = app.world_mut().get_resource_mut::<bevy::light::cluster::GlobalClusterSettings>() {
+            s.gpu_clustering = None;
+        }
+    }
 }
 
 const SUN_SHADOWS: bool = true;
@@ -91,30 +97,21 @@ fn camera_at_cell(sim: Res<crate::state::Sim>, mut orbit: ResMut<OrbitCamera>, s
 }
 
 fn spawn_camera(mut commands: Commands, orbit: Res<OrbitCamera>) {
-    commands.spawn((Camera3d::default(), Tonemapping::SomewhatBoringDisplayTransform, orbit.transform(), MainCamera));
     commands.spawn((
-        DirectionalLight { illuminance: 1_400.0, shadow_maps_enabled: SUN_SHADOWS && std::env::var_os("BC_NO_SUN_SHADOWS").is_none(), ..default() },
+        Camera3d::default(),
+        bevy::light::cluster::ClusterConfig::None,
+        Tonemapping::SomewhatBoringDisplayTransform,
+        DebandDither::Enabled,
+        DistanceFog { color: Color::srgb(0.65, 0.85, 0.93), falloff: FogFalloff::Linear { start: 135.0, end: 420.0 }, ..default() },
+        orbit.transform(),
+        MainCamera,
+    ));
+    commands.spawn((
+        DirectionalLight { illuminance: 5_200.0, shadow_maps_enabled: SUN_SHADOWS && std::env::var_os("BC_NO_SUN_SHADOWS").is_none(), ..default() },
         CascadeShadowConfigBuilder { num_cascades: 3, minimum_distance: 1.0, maximum_distance: 260.0, first_cascade_far_bound: 45.0, overlap_proportion: 0.3 }.build(),
         Transform::from_xyz(-70.0, 90.0, -45.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    if std::env::var_os("BC_NO_GLOW").is_none() {
-        spawn_glow(&mut commands);
-    }
     commands.insert_resource(GlobalAmbientLight { brightness: crate::terrain_render::AMBIENT_LUX, ..default() });
-}
-
-fn spawn_glow(commands: &mut Commands) {
-    let glow = |a: f32| Color::srgba(1.0, 0.96, 0.84, a);
-    commands.spawn((
-        Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() },
-        BackgroundGradient::from(RadialGradient::new(
-            UiPosition::TOP_LEFT,
-            RadialGradientShape::Circle(Val::Percent(70.0)),
-            vec![ColorStop::new(glow(0.16), Val::Percent(0.0)), ColorStop::new(glow(0.0), Val::Percent(100.0))],
-        )),
-        GlobalZIndex(-10),
-        Pickable::IGNORE,
-    ));
 }
 
 fn apply_orbit(orbit: Res<OrbitCamera>, mut q: Query<&mut Transform, With<MainCamera>>) {

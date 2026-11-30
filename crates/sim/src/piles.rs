@@ -1,6 +1,5 @@
 include!(concat!(env!("OUT_DIR"), "/piles_constants.rs"));
 use crate::buildings::Good;
-use crate::inventory::Species;
 use crate::water::Cell;
 use crate::SimState;
 
@@ -12,7 +11,6 @@ pub struct Pile {
     pub amount: f32,
     pub day: f64,
     #[serde(default)] pub booked: bool,
-    #[serde(default)] pub species: Option<Species>,
 }
 
 impl Pile {
@@ -32,21 +30,21 @@ impl Piles {
         self.items.iter().find(|p| p.id == id)
     }
 
-    pub fn drop_load(&mut self, cell: Cell, good: Good, amount: f32, now: f64, booked: bool, species: Option<Species>) {
+    pub fn drop_load(&mut self, cell: Cell, good: Good, amount: f32, now: f64, booked: bool) {
         if amount <= 0.0 {
             return;
         }
-        if let Some(p) = self.items.iter_mut().find(|p| p.cell == cell && p.good == good && p.booked == booked && p.species == species) {
+        if let Some(p) = self.items.iter_mut().find(|p| p.cell == cell && p.good == good && p.booked == booked) {
             p.day += (now - p.day) * (amount / (p.amount + amount)) as f64;
             p.amount += amount;
             return;
         }
         self.next_id += 1;
-        self.items.push(Pile { id: self.next_id, cell, good, amount, day: now, booked, species });
+        self.items.push(Pile { id: self.next_id, cell, good, amount, day: now, booked });
     }
 
     pub fn drop_at(&mut self, cell: Cell, good: Good, amount: f32, now: f64) {
-        self.drop_load(cell, good, amount, now, false, None);
+        self.drop_load(cell, good, amount, now, false);
     }
 
     pub fn take(&mut self, id: u64, amount: f32) -> f32 {
@@ -59,10 +57,10 @@ impl Piles {
         taken
     }
 
-    pub fn take_good(&mut self, good: Good, mut want: f32) -> (f32, f32) {
+    pub fn take_good_where(&mut self, good: Good, mut want: f32, allow: impl Fn(Cell) -> bool) -> (f32, f32) {
         let (mut booked, mut unbooked) = (0.0, 0.0);
         for p in &mut self.items {
-            if p.good != good || want <= 1e-4 { continue; }
+            if p.good != good || want <= 1e-4 || !allow(p.cell) { continue; }
             let take = want.min(p.amount).max(0.0);
             p.amount -= take;
             want -= take;

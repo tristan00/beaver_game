@@ -47,16 +47,3 @@ icon = "Pebbles"
 colour = [0.7, 0.71, 0.74]
 model = "pebbles"
 held_in_paws = true
-
-[[good]]
-key = "Seedlings"
-name = "Seedlings"
-load = 4.0
-pace = 0.5
-land_pace = 0.5
-floats = true
-carries_species = true
-icon = "Seedling"
-colour = [0.52, 0.8, 0.42]
-model = "seedlings"
-held_in_paws = true

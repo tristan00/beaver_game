@@ -63,26 +63,27 @@ pub(super) fn spawn_gallery(
     let white = m.white.clone();
     if what == "all" || what == "build" {
         let stages: Vec<u8> = (0..=models::STAGES).chain([models::DRY_STAGE]).collect();
-        for (row, kind) in sim::buildings::BuildingKind::all().filter(|k| !k.is_waterworks()).enumerate() {
+        for (row, kind) in sim::buildings::BuildingKind::all().filter(|k| !k.is_waterworks() && !k.is_field()).enumerate() {
             for (i, &stage) in stages.iter().enumerate() {
                 let (x, z) = (cx + (i as f32 - stages.len() as f32 / 2.0) * 4.0, cz - 3.0 - row as f32 * 4.5);
                 let base = (0..9).map(|k| ground(x + (k % 3) as f32 - 1.0, z + (k / 3) as f32 - 1.0)).fold(f32::MIN, f32::max);
-                let look_bits = models::season_band(season.phase) | 8;
+                let look_bits = models::season_band(season.phase) | 8 | 32;
                 let mesh = meshes.add(models::struct_mesh(kind, stage, look_bits, false));
                 commands.spawn((Mesh3d(mesh), MeshMaterial3d(white.clone()), Transform::from_xyz(x, base, z).with_scale(Vec3::splat(super::sim_sync::BUILDING_SIZE))));
             }
         }
         use super::structures::{dam_cell_mesh, DamStage};
+        let sb = models::season_band(season.phase);
         for (k, st) in [DamStage::Staked, DamStage::Rising, DamStage::Done].into_iter().enumerate() {
             for i in 0..4u8 {
                 let (x, z) = (cx - 8.0 + k as f32 * 6.0 + i as f32, cz - 40.0);
-                let mesh = meshes.add(dam_cell_mesh(4 + (i % 2) * 2, 1.35, i as u32, st, false, false));
+                let mesh = meshes.add(dam_cell_mesh(4 + (i % 2) * 2, 1.35, i as u32, st, false, sb, false));
                 commands.spawn((Mesh3d(mesh), MeshMaterial3d(white.clone()), Transform::from_xyz(x, ground(x, z), z)));
             }
         }
         for (i, steps) in [1u8, 2, 4, 4, 6, 8, 8, 12].into_iter().enumerate() {
             let (x, z) = (cx - 4.0 + i as f32, cz - 46.0);
-            let mesh = meshes.add(dam_cell_mesh(steps, 1.35, i as u32 % 3, DamStage::Done, true, false));
+            let mesh = meshes.add(dam_cell_mesh(steps, 1.35, i as u32 % 3, DamStage::Done, true, sb, false));
             commands.spawn((Mesh3d(mesh), MeshMaterial3d(white.clone()), Transform::from_xyz(x, ground(x, z), z).with_rotation(Quat::from_rotation_y(std::f32::consts::PI))));
         }
     }
@@ -113,7 +114,7 @@ pub(super) fn spawn_gallery(
             place(&mut commands, m.pebble_heaps[q].clone(), &white, cx - 6.0 + q as f32 * 1.4, cz - 11.0, 1.0);
             place(&mut commands, m.gravel_bars[q].clone(), &white, cx + 1.0 + q as f32 * 1.4, cz - 11.0, 1.0);
         }
-        place(&mut commands, m.mud_heap.clone(), &m.wet, cx - 2.0, cz - 13.0, 1.0);
+        place(&mut commands, m.mud_heaps[0].clone(), &m.damp, cx - 2.0, cz - 13.0, 1.0);
         place(&mut commands, m.river_mud.clone(), &m.wet, cx + 1.0, cz - 13.0, 1.0);
     }
     if let (true, Some(hm)) = (what == "raft_landing", raft_landing_meshes.as_deref()) {
@@ -133,7 +134,7 @@ pub(super) fn spawn_gallery(
         let mut put = |id: u64, pose: Pose, look: Look, x: f32, z: f32, yaw: f32, paces: bool, lp: Option<GalleryLoop>| {
             let (x, z) = match only {
                 Some(o) if o != entry(id) => return,
-                Some(_) => (cx + if (120..140).contains(&id) { if id % 2 == 0 { -0.45 } else { 0.45 } } else { 0.0 }, cz),
+                Some(_) => (cx + if (120..140).contains(&id) { if id % 2 == 0 { -0.62 } else { 0.62 } } else { 0.0 }, cz),
                 None => (x, z),
             };
             let base = Vec3::new(x, ground(x, z), z);
@@ -164,8 +165,8 @@ pub(super) fn spawn_gallery(
         for (k, pose) in [Pose::Court, Pose::Groom].into_iter().enumerate() {
             let x = cx + (k as f32 * 2.0 - 1.0) * 2.4;
             let z = cz - 1.5;
-            put(120 + 2 * k as u64, pose, d, x - 0.45, z, std::f32::consts::FRAC_PI_2, false, None);
-            put(121 + 2 * k as u64, pose, d, x + 0.45, z, -std::f32::consts::FRAC_PI_2, false, None);
+            put(120 + 2 * k as u64, pose, d, x - 0.62, z, std::f32::consts::FRAC_PI_2, false, None);
+            put(121 + 2 * k as u64, pose, d, x + 0.62, z, -std::f32::consts::FRAC_PI_2, false, None);
         }
         let looks = [
             (Pose::Walk, Look { thin: 1.0, ..d }, true, None),
@@ -215,7 +216,7 @@ pub(super) fn spawn_gallery(
     }
 }
 
-pub(super) fn shuffle_gallery(time: Res<Time>, clock: Res<super::RenderClock>, mut q: Query<(&mut Transform, &GalleryBeaver, &mut BeaverSprite, Option<&GalleryLoop>)>) {
+pub(super) fn shuffle_gallery(clock: Res<super::RenderClock>, mut q: Query<(&mut Transform, &GalleryBeaver, &mut BeaverSprite, Option<&GalleryLoop>)>) {
     let speed: f32 = std::env::var("BC_GALLERY_SPEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
     let t = clock.0;
     for (mut tr, g, mut s, lp) in &mut q {
@@ -233,7 +234,7 @@ pub(super) fn shuffle_gallery(time: Res<Time>, clock: Res<super::RenderClock>, m
         }
         let pace = if s.pose == Pose::Run { 3.2 } else { 1.0 };
         let fwd = Vec3::new(s.yaw.sin(), 0.0, s.yaw.cos());
-        tr.translation = g.0 + fwd * (time.elapsed_secs() * speed * pace).rem_euclid(2.0 * pace);
+        tr.translation = g.0 + fwd * (t * speed * pace).rem_euclid(2.0 * pace);
     }
 }
 

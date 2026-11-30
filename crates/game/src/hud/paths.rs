@@ -66,24 +66,20 @@ pub fn legend(s: &sim::SimState, active: super::MapLens, only: Option<Option<Job
     let walking_now: Vec<Option<Job>> = walking(s).map(|(_, r)| r).collect();
     let picked = only.is_some();
     let roles = Job::all().map(Some).chain(std::iter::once(None));
-    let mut ui = Ui::default();
-    ui.node(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(8.0), padding: UiRect::axes(Val::Px(10.0), Val::Px(4.0)), ..node }, |u| {
-        u.icon(Icon::Walk, 14.0, INK).tip(Tip::name("Paths").key("F5"));
+    super::water_legend::legend_box(node, Icon::Walk, INK, "Paths", "F5", |u| {
         for r in roles {
             let on = shown(only, r);
             let busy = walking_now.contains(&r);
             let swatch = if on { role_color(r) } else { role_color(r).with_alpha(0.25) };
             let ink = if !on { FAINT.with_alpha(0.5) } else if busy { INK } else { MUTED };
-            u.col(2.0, |x| {
-                x.icon(r.map_or(Icon::Idle, job_icon), 14.0, ink);
-                x.add(VNode::new(Node { width: Val::Px(14.0), height: Val::Px(if picked && on { 5.0 } else { 3.0 }), ..default() })).bg(swatch);
+            let name = r.map_or("Free", |j| j.name());
+            u.row(6.0, |x| {
+                x.add(VNode::new(Node { width: Val::Px(14.0), height: Val::Px(if picked && on { 10.0 } else { 8.0 }), ..default() })).bg(swatch);
+                x.icon(r.map_or(Icon::Idle, job_icon), 13.0, ink);
+                x.text(name, 11.0, ink);
             })
-            .style(|n| n.align_items = AlignItems::Center)
-            .tip(Tip::name(r.map_or("Free", |j| j.name())).line(if picked && on { "Show all" } else { "Show only these" }, ""))
+            .tip(Tip::name(name).line(if picked && on { "Show all" } else { "Show only these" }, ""))
             .action(super::HudAction::PathsOnly(r));
         }
-    });
-    let mut v = ui.nodes.pop()?;
-    panel(&mut v);
-    Some(v)
+    })
 }

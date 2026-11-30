@@ -33,7 +33,7 @@ pub(super) fn hotkeys(
         return;
     }
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    for (k, l) in [(KeyCode::F1, MapLens::Water), (KeyCode::F2, MapLens::Forest), (KeyCode::F3, MapLens::Elevation), (KeyCode::F4, MapLens::Deposits), (KeyCode::F5, MapLens::Paths), (KeyCode::F6, MapLens::Rafts)] {
+    for (k, l) in [(KeyCode::F1, MapLens::Water), (KeyCode::F2, MapLens::Ecology), (KeyCode::F3, MapLens::Elevation), (KeyCode::F4, MapLens::Deposits), (KeyCode::F5, MapLens::Paths), (KeyCode::F6, MapLens::Rafts)] {
         if keys.just_pressed(k) {
             *lens = if *lens == l { MapLens::World } else { l };
         }
@@ -53,13 +53,10 @@ pub(super) fn hotkeys(
         next_idle(&sim.0, &mut hud, &mut sel, &mut flow);
     }
     if !ctrl {
-        let tools: Vec<(KeyCode, BuildingKind, Tool)> = BuildingKind::all().filter_map(|k| Some((letter(k.row().hotkey.as_deref()?)?, k, Tool::of(k)))).collect();
-        for (k, kind, t) in tools {
+        let keys_map: Vec<(KeyCode, BuildingKind)> = BuildingKind::all().filter_map(|k| Some((letter(k.row().hotkey.as_deref()?)?, k))).collect();
+        for (k, kind) in keys_map {
             if keys.just_pressed(k) && sim.0.unlocked(kind).is_ok() {
-                let next = if hud.tool == t { Tool::None } else { t };
-                hud.set_tool(next);
-                if next != Tool::None { hud.build_cat = kind.category(); }
-                hud.select(&mut sel, Selection::None);
+                hud.pick_building(kind, &mut sel);
             }
         }
     }
@@ -158,28 +155,10 @@ pub(super) fn world_input(
         }
         return;
     }
-    if let Tool::Opening(dam, o) = hud.tool {
+    if let Tool::Opening(id, o) = hud.tool {
         if mouse.just_released(MouseButton::Left) {
-            let on_dam = hover.works_cell.or(hover.cell()).filter(|c| sim::dams::dam(&sim.0, dam).is_some_and(|d| d.line().any(|x| x.cell == *c)));
-            match on_dam {
-                Some(cell) => match super::works::opening_fits(&sim.0, dam, cell, o) {
-                    Ok(()) => {
-                        let c = match o {
-                            super::Opening::Gate => sim::Command::AddDamGate { dam, cell },
-                            super::Opening::Lock => sim::Command::UpgradeLock { building: dam, cell },
-                        };
-                        match sim.0.apply(c) {
-                            Ok(_) => {
-                                hud.gate_sel = Some((dam, cell));
-                                if !shift {
-                                    hud.set_tool(Tool::None);
-                                }
-                            }
-                            Err(e) => hud.refuse(sim_error(&e.to_string())),
-                        }
-                    }
-                    Err(e) => hud.refuse(e),
-                },
+            match hover.works_cell.or(hover.cell()).and_then(|c| super::works::opening_cell(&sim.0, id, c)) {
+                Some(cell) => super::works::place_opening(&mut sim.0, &mut hud, id, cell, o, shift),
                 None => hud.set_tool(Tool::None),
             }
         }
@@ -250,23 +229,7 @@ pub(super) fn world_input(
             }
         }
         Tool::Opening(_, _) => {}
-        Tool::PlantArea(id, sort) => {
-            if mouse.just_pressed(MouseButton::Left) {
-                hud.drag_from = Some(cell);
-            } else if mouse.just_released(MouseButton::Left)
-                && let Some(a) = hud.drag_from.take()
-            {
-                let area = sim::work::Area {
-                    min: (a.0.min(cell.0), a.1.min(cell.1)),
-                    max: (a.0.max(cell.0), a.1.max(cell.1)),
-                };
-                match sim.0.apply(sim::Command::SetPlantArea { building: id, sort, area: Some(area) }) {
-                    Ok(()) => hud.set_tool(Tool::None),
-                    Err(e) => hud.refuse(sim_error(&e.to_string())),
-                }
-            }
-        }
-        Tool::Building(_) | Tool::Dam | Tool::Canal | Tool::Basin if mouse.just_pressed(MouseButton::Left) && !sim.0.fog.explored(cell) => {
+        Tool::Building(_) | Tool::Dam | Tool::Canal | Tool::Basin | Tool::Field(_) if mouse.just_pressed(MouseButton::Left) && !sim.0.fog.explored(cell) => {
             hud.refuse("Unexplored");
         }
         Tool::Basin => {
@@ -329,6 +292,26 @@ pub(super) fn world_input(
             let line = if hud.tool == Tool::Canal { sim::sandbox::canal_line(&live) } else { sim::sandbox::line(&live) };
             if line != hud.line {
                 hud.line = line;
+            }
+        }
+        Tool::Field(species) => {
+            if mouse.just_pressed(MouseButton::Left) {
+                hud.drag_from = Some(cell);
+            } else if mouse.just_released(MouseButton::Left)
+                && let Some(a) = hud.drag_from.take()
+            {
+                match sim::fields::check_box(&sim.0, species, a, cell) {
+                    Ok((seedbed, cells)) => match sim.0.apply(sim::Command::PlaceField { seedbed, species, cells }) {
+                        Ok(()) => {
+                            if let Some(id) = sim.0.fields.items.last().map(|f| f.id) {
+                                hud.select(&mut sel, Selection::Field(id));
+                            }
+                            if !shift { hud.finish_placement(); }
+                        }
+                        Err(e) => hud.refuse(sim_error(&e.to_string())),
+                    },
+                    Err(why) => hud.refuse(why),
+                }
             }
         }
     }

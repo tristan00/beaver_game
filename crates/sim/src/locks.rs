@@ -148,8 +148,13 @@ pub fn reserved(sim: &SimState, c: Cell, except: Option<BuildingId>) -> bool {
 }
 
 pub fn check_room(sim: &SimState, building: BuildingId, cell: Cell) -> Result<(), String> {
-    for c in footprint(sim, &Lock { cell, building, built: false }) {
+    let cand = Lock { cell, building, built: false };
+    for c in footprint(sim, &cand) {
         crate::gates::check_cell_open(sim, c, Some(building), false)?;
+    }
+    let taken: Vec<Cell> = lock_cells(sim, &cand).into_iter().chain(wall_cells(sim, &cand)).collect();
+    if all(sim).any(|l| l.building == building && l.cell != cell && (lock_cells(sim, &l).into_iter().chain(wall_cells(sim, &l)).any(|c| taken.contains(&c)))) {
+        return Err("too close to another lock".into());
     }
     Ok(())
 }
@@ -180,6 +185,7 @@ pub fn check_order(sim: &SimState, building: BuildingId, cell: Cell) -> Result<(
     if has(sim, cell) { return Err("that gate is already a lock".into()); }
     match crate::gates::gate_of(sim, building, cell) {
         None if crate::dams::dam(sim, building).is_some() => { crate::dams::plan_gate(sim, building, cell)?; }
+        None if crate::canals::canal(sim, building).is_some() => { crate::canals::plan_gate(sim, building, cell)?; }
         None => return Err("no gate there".into()),
         Some(g) if !g.built => crate::gates::check_unlocked(sim)?,
         Some(_) => {}
@@ -190,14 +196,14 @@ pub fn check_order(sim: &SimState, building: BuildingId, cell: Cell) -> Result<(
 pub fn order(sim: &mut SimState, building: BuildingId, cell: Cell) -> Result<(), SimError> {
     check_order(sim, building, cell).map_err(invalid)?;
     if crate::gates::gate_of(sim, building, cell).is_none() {
-        crate::dams::add_gate(sim, building, cell)?;
+        if crate::canals::canal(sim, building).is_some() {
+            crate::canals::add_gate(sim, building, cell)?;
+        } else {
+            crate::dams::add_gate(sim, building, cell)?;
+        }
     }
     let b = sim.buildings.buildings.iter_mut().find(|b| b.id == building).ok_or_else(|| invalid("no such building"))?;
-    let is_canal = b.canal.is_some();
     let g = b.gates_mut().iter_mut().find(|g| g.cell == cell).ok_or_else(|| invalid("no gate there"))?;
-    if is_canal && !g.built && g.pending.is_none() {
-        g.pending = Some(g.setting);
-    }
     g.lock = LockState::Pending;
     Ok(())
 }

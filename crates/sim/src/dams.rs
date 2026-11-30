@@ -9,6 +9,8 @@ use crate::water::Cell;
 use crate::{SimError, SimState};
 
 const EPS: f32 = 1e-3;
+const POND_LEVEL_DROP: f32 = 0.20;
+const POND_LEVEL_RISE: f32 = 0.15;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DamCell { pub cell: Cell, pub target: f32, pub row: u8 }
@@ -190,7 +192,7 @@ pub fn next_cell(sim: &SimState, id: BuildingId, from: Cell, taken: &[Cell], upk
         .map(|c| c.cell)
 }
 
-pub(crate) fn pack(sim: &mut SimState, id: BuildingId, cell: Cell, sticks: f32, fresh: Option<crate::buildings::Producer>, use_kind: crate::buildings::Use) -> f32 {
+pub(crate) fn pack(sim: &mut SimState, id: BuildingId, cell: Cell, sticks: f32, pond: crate::ponds::PondId, fresh: Option<crate::buildings::Producer>, use_kind: crate::buildings::Use) -> f32 {
     let Some((target, rows, span)) = dam(sim, id).and_then(|d| d.cells.iter().find(|c| c.cell == cell).map(|c| (c.target, d.rows, span_in(&d.cells, cell)))) else { return 0.0 };
     let h = built(sim, cell);
     let share = (sticks / sticks_per_step()).clamp(0.0, 1.0);
@@ -204,7 +206,7 @@ pub(crate) fn pack(sim: &mut SimState, id: BuildingId, cell: Cell, sticks: f32, 
     }
     let dur = rows as f32 * facing(sim, id);
     if let Some(v) = sim.water.dam_durability.get_mut(cell.0, cell.1) { *v = dur; }
-    sim.buildings.stores.book_delivery(material(), sticks, fresh, use_kind);
+    sim.buildings.stores.book_delivery(pond, material(), sticks, fresh, use_kind);
     if let Ok(d) = dam_mut(sim, id) { d.pond_day = f64::NEG_INFINITY; }
     sticks
 }
@@ -216,10 +218,44 @@ fn offset(c: Cell, d: (i32, i32), k: i32, n: usize) -> Option<Cell> {
 
 fn downstream(sim: &SimState, cells: &[Cell]) -> (i32, i32) {
     let n = sim.height.width();
-    [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().max_by(|&a, &b| {
-        let off = |c: Cell, d, k| offset(c, d, k, n).filter(|o| !cells.contains(o));
-        let score = |d| -> f32 { cells.iter().filter_map(|&c| Some(surface(sim, off(c, d, -1)?) - surface(sim, off(c, d, 1)?))).sum() };
-        score(a).total_cmp(&score(b))
+    let order = chain(cells);
+    let (dx, dy) = match (order.first(), order.last()) {
+        (Some(&a), Some(&b)) => (cells[a].0.abs_diff(cells[b].0), cells[a].1.abs_diff(cells[b].1)),
+        _ => (0, 0),
+    };
+    let dirs: &[(i32, i32)] = if dx < dy { &[(1, 0), (-1, 0)] } else if dx > dy { &[(0, 1), (0, -1)] } else { &[(1, 0), (-1, 0), (0, 1), (0, -1)] };
+    let off = |c: Cell, d, k| offset(c, d, k, n).filter(|o| !cells.contains(o));
+    let vel_dot = |c: Cell, d: (i32, i32)| {
+        let v = sim.water.velocity.get(c.0, c.1).copied().unwrap_or((0.0, 0.0));
+        v.0 * d.0 as f32 + v.1 * d.1 as f32
+    };
+    let key = |d: (i32, i32)| {
+        let (mut up, mut dn, mut flow, mut slope) = ((0.0f32, 0usize), (0.0f32, 0usize), 0.0f32, 0.0f32);
+        for &c in cells {
+            flow += vel_dot(c, d);
+            let (u, w) = (off(c, d, -1), off(c, d, 1));
+            if let (Some(u), Some(w)) = (u, w) { slope += surface(sim, u) - surface(sim, w); }
+            for (side, acc) in [(u, &mut up), (w, &mut dn)] {
+                if let Some(o) = side && depth(sim, o) > crate::water::WET_EPS {
+                    *acc = (acc.0 + surface(sim, o), acc.1 + 1);
+                    flow += vel_dot(o, d);
+                }
+            }
+        }
+        let head = match (up.1 > 0, dn.1 > 0) {
+            (true, false) => 1.0,
+            (false, true) => -1.0,
+            (true, true) => up.0 / up.1 as f32 - dn.0 / dn.1 as f32,
+            (false, false) => 0.0,
+        };
+        if head.abs() > 0.05 { (2 * head.signum() as i8, head) }
+        else if flow.abs() > 1e-4 { (flow.signum() as i8, flow) }
+        else if head.abs() > 1e-3 { (head.signum() as i8, head) }
+        else { (0, slope) }
+    };
+    dirs.iter().copied().max_by(|&a, &b| {
+        let (ka, kb) = (key(a), key(b));
+        ka.0.cmp(&kb.0).then_with(|| ka.1.total_cmp(&kb.1))
     }).unwrap_or((0, 1))
 }
 
@@ -359,19 +395,37 @@ pub(crate) fn refresh_durability(sim: &mut SimState, id: BuildingId) {
 
 fn live_pond(sim: &SimState, d: &Dam) -> Option<(f32, Vec<Cell>)> {
     let n = sim.height.width();
-    let on_dam: HashSet<Cell> = d.cells.iter().map(|c| c.cell).collect();
-    let starts: Vec<Cell> = d.line()
+    let dam_cells: HashSet<Cell> = sim.buildings.buildings.iter()
+        .filter_map(|b| b.dam.as_deref())
+        .flat_map(|x| x.cells.iter().map(|c| c.cell))
+        .collect();
+    let is_barrier = |c: Cell| dam_cells.contains(&c) || built(sim, c) > 0.0;
+    let is_canal = |c: Cell| sim.water.canal.get(c.0, c.1).copied().unwrap_or(false);
+    let mut starts: Vec<Cell> = d.line()
+        .filter(|c| built(sim, c.cell) > 0.0 || is_gate(d, c.cell))
         .filter_map(|c| offset(c.cell, (-d.downstream.0, -d.downstream.1), 1, n))
-        .filter(|c| !on_dam.contains(c) && depth(sim, *c) > crate::buildings::WET_DEPTH).collect();
-    let face = starts.iter().map(|&c| surface(sim, c)).fold(f32::NEG_INFINITY, f32::max);
+        .filter(|&c| !is_barrier(c) && !is_canal(c) && depth(sim, c) > crate::buildings::WET_DEPTH)
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let &deepest = starts.iter().max_by(|&&a, &&b| {
+        depth(sim, a).total_cmp(&depth(sim, b)).then_with(|| surface(sim, b).total_cmp(&surface(sim, a)))
+    })?;
+    let face = surface(sim, deepest);
     if !face.is_finite() { return None; }
+    let in_level = |c: Cell| {
+        let s = surface(sim, c);
+        s >= face - POND_LEVEL_DROP && s <= face + POND_LEVEL_RISE
+    };
+    starts.retain(|&c| in_level(c));
+    if starts.is_empty() { return None; }
     let (mut seen, mut stack, mut cells) = (starts.iter().copied().collect::<HashSet<_>>(), starts, Vec::new());
     while let Some(c) = stack.pop() {
         cells.push(c);
         if cells.len() > 40_000 { break; }
-        for dir in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let Some(m) = offset(c, dir, 1, n) else { continue };
-            if !on_dam.contains(&m) && !seen.contains(&m) && depth(sim, m) > crate::buildings::WET_DEPTH && surface(sim, m) >= face - 0.3 {
+        for m in crate::water::neighbours8(n, c.1 * n + c.0).map(|i| (i % n, i / n)) {
+            let blocked = m.0 != c.0 && m.1 != c.1 && [(m.0, c.1), (c.0, m.1)].into_iter().any(is_barrier);
+            if !blocked && !is_barrier(m) && !is_canal(m) && !seen.contains(&m) && depth(sim, m) > crate::buildings::WET_DEPTH && in_level(m) {
                 seen.insert(m);
                 stack.push(m);
             }
@@ -381,7 +435,12 @@ fn live_pond(sim: &SimState, d: &Dam) -> Option<(f32, Vec<Cell>)> {
 }
 
 fn measure(sim: &SimState, d: &Dam) -> Option<Pond> {
-    let (cells, heights): (Vec<Cell>, Vec<f32>) = d.cells.iter().map(|c| (c.cell, built(sim, c.cell))).filter(|c| c.1 > 0.0 || is_gate(d, c.0)).map(|c| (c.0, c.1.max(0.01))).unzip();
+    let (cells, heights): (Vec<Cell>, Vec<f32>) = (0..d.rows)
+        .flat_map(|r| in_order(d.cells.iter().filter(move |c| c.row == r)))
+        .map(|c| (c.cell, built(sim, c.cell)))
+        .filter(|c| c.1 > 0.0 || is_gate(d, c.0))
+        .map(|c| (c.0, c.1.max(0.01)))
+        .unzip();
     if cells.is_empty() { return None; }
     let p = { let _p = crate::prof::scope("step/dams/measure pond/still-pond estimate"); crate::dam_preview::preview_heights_kept(sim, &cells, &heights)? };
     let live = { let _p = crate::prof::scope("step/dams/measure pond/live pond"); live_pond(sim, d) };
@@ -404,7 +463,9 @@ fn measure(sim: &SimState, d: &Dam) -> Option<Pond> {
     let mut outlet = None;
     for b in &sim.buildings.buildings {
         for g in b.dam.iter().flat_map(|x| &x.gates).filter(|g| g.built && g.sill() < level - 0.01 && touches(g.cell)) { outlet = Some(g.cell); }
-        if let Some(k) = b.canal.as_deref().filter(|k| k.through && k.gate.built && k.gate.sill() < level - 0.01 && k.cells.iter().any(|c| touches(c.cell))) { outlet = Some(k.gate.cell); }
+        if let Some(k) = b.canal.as_deref().filter(|k| k.through && k.cells.iter().any(|c| touches(c.cell))) {
+            for g in k.gates.iter().filter(|g| g.built && g.sill() < level - 0.01) { outlet = Some(g.cell); }
+        }
     }
     let lowest = d.line().filter(|c| !is_gate(d, c.cell) && built(sim, c.cell) > 0.0)
         .min_by(|a, b| (ground(sim, a.cell) + built(sim, a.cell)).total_cmp(&(ground(sim, b.cell) + built(sim, b.cell))));
@@ -424,6 +485,7 @@ fn measure(sim: &SimState, d: &Dam) -> Option<Pond> {
 
 pub fn step(sim: &mut SimState) {
     let today = sim.time_days.floor();
+    let mut changed = false;
     for id in sim.buildings.buildings.iter().filter(|b| b.dam.is_some()).map(|b| b.id).collect::<Vec<_>>() {
         let Some(d) = dam(sim, id) else { continue };
         if d.pond_day >= today { continue; }
@@ -434,12 +496,28 @@ pub fn step(sim: &mut SimState) {
             }
         }
         let Some(d) = dam(sim, id) else { continue };
+        if d.rows == 1 {
+            let line: Vec<Cell> = d.line().map(|c| c.cell).collect();
+            let dir = downstream(sim, &line);
+            if dir != d.downstream && let Ok(d) = dam_mut(sim, id) { d.downstream = dir; }
+        }
+        let Some(d) = dam(sim, id) else { continue };
         let new_day = (d.pond_day.is_finite() && d.pond_day < today) || d.history.is_empty();
         let pond = { let _p = crate::prof::scope("step/dams/measure pond"); measure(sim, d) };
         let Ok(d) = dam_mut(sim, id) else { continue };
         if new_day && let Some(p) = &pond { push_history(&mut d.history, HISTORY_DAYS, DamDay { level: p.level, inflow: p.inflow, outflow: p.outflow }); }
         (d.pond, d.pond_day) = (pond, today);
+        crate::ponds::invalidate(sim);
+        changed = true;
     }
+    if changed { crate::names::name_ponds(sim); }
+}
+
+pub(crate) fn refresh_all(sim: &mut SimState) {
+    for b in &mut sim.buildings.buildings {
+        if let Some(d) = b.dam.as_deref_mut() { d.pond_day = f64::NEG_INFINITY; }
+    }
+    step(sim);
 }
 
 pub struct DamWear { pub age: f32, pub overtop: f32, pub faced: f32, pub overtopped: usize }

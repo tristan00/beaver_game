@@ -156,6 +156,11 @@ impl Sky {
         per_day_m / crate::tuning::water::EVAPORATION * (1.2 - 0.6 * cloud)
     }
 
+    pub fn vegetation_growth(&self, time: f64) -> f32 {
+        let t = ((monthly(&self.climate.temp_c, time) - 2.0) / 11.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
     fn temp(&self, time: f64) -> f32 {
         let c = self.climate;
         let mean = monthly(&c.temp_c, time);

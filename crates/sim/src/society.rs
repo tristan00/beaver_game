@@ -70,7 +70,7 @@ impl Society {
         Ok(id)
     }
 
-    pub fn newcomers(&self, sim_time: f64, colony: &Colony, food: f32) -> Result<f32, &'static str> {
+    pub fn newcomers(&self, sim_time: f64, colony: &Colony, food_per_head: f32) -> Result<f32, &'static str> {
         if colony.migration_remaining() == 0 {
             return Err("This year's newcomers have joined");
         }
@@ -80,7 +80,7 @@ impl Society {
         if self.requests.len() >= JOIN_MAX_PENDING {
             return Err("A request is waiting");
         }
-        if food / (colony.beavers.len().max(1) as f32) < JOIN_MIN_FOOD_PER_HEAD {
+        if food_per_head < JOIN_MIN_FOOD_PER_HEAD {
             return Err("Too little food a head");
         }
         let year = (sim_time / crate::calendar::YEAR_DAYS).floor() as i64;
@@ -94,7 +94,8 @@ impl Society {
         (JOIN_EXPIRES_DAYS - (sim_time - r.arrived_day)).max(0.0)
     }
 
-    pub fn step(&mut self, seed: u64, flora: &str, dt_days: f32, sim_time: f64, colony: &mut Colony, buildings: &crate::buildings::Buildings) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, seed: u64, flora: &str, dt_days: f32, sim_time: f64, colony: &mut Colony, buildings: &crate::buildings::Buildings, food_per_head: f32) {
         let (due, waiting): (Vec<JoinRequest>, Vec<JoinRequest>) = std::mem::take(&mut self.requests).into_iter().partition(|r| sim_time - r.arrived_day >= JOIN_EXPIRES_DAYS);
         self.requests = waiting;
         for r in due {
@@ -106,8 +107,7 @@ impl Society {
             self.requests.clear();
             return;
         }
-        let food = buildings.stores.amount(crate::buildings::Good::food());
-        if self.newcomers(sim_time, colony, food).is_err() {
+        if self.newcomers(sim_time, colony, food_per_head).is_err() {
             return;
         }
         let year = (sim_time / crate::calendar::YEAR_DAYS).floor() as i64;

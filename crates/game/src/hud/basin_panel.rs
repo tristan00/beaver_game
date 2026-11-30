@@ -110,6 +110,9 @@ pub fn basin_panel(c: &Ctx, id: BuildingId, k: &Basin) -> VNode {
             };
             r.big_button(BigButton { icon: Icon::Down, word: "Deepen", cost, action, tip, hint: false, on: false });
         });
+        if k.status.as_ref().is_some_and(|st| st.wet >= 4) {
+            super::dam_panel::pond_resources_row(s, u, sim::ponds::PondId::of_dam(id));
+        }
         super::costs::upkeep_row(c, u, id);
         let crew = sim::agents::builders_on(s, id);
         u.row(6.0, |r| {
@@ -118,9 +121,9 @@ pub fn basin_panel(c: &Ctx, id: BuildingId, k: &Basin) -> VNode {
             face_button(s, r, id);
             works::pause_button(r, s, id);
             r.spacer();
-            if k.status.as_ref().is_some_and(|st| st.wet >= 4) {
-                r.pebble(Icon::Drop, 12.0, HudAction::ManagePond(sim::ponds::PondId::of_dam(id)), Peb::Idle).tip(Tip::name("Pond jobs & leader"));
-            }
+            let has_pond = k.status.as_ref().is_some_and(|st| st.wet >= 4);
+            let ptip = if has_pond { Tip::name("Pond jobs & leader") } else { Tip::name("Pond jobs & leader").line("No pond yet", "") };
+            r.pebble_opt(Icon::Drop, 12.0, has_pond.then_some(HudAction::ManagePond(sim::ponds::PondId::of_dam(id))), if has_pond { Peb::Idle } else { Peb::Faded }).tip(ptip);
             super::costs::page_button(c, r, id);
             works::remove_button(c, r, id);
         });

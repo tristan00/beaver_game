@@ -39,7 +39,7 @@ pub fn flora(map: &str) -> &'static [Mix] {
     f.get(map).unwrap_or(&f["default"])
 }
 
-pub fn choose(mix: &[Mix], h: Habitat, draw: f32) -> Tree {
+fn weights(mix: &[Mix], h: Habitat) -> Vec<f32> {
     let steep = h.slope.clamp(0.0, 1.0);
     let high = ((h.height - 0.55) / 0.4).clamp(0.0, 1.0);
     let upland = steep.max(high * high * (3.0 - 2.0 * high));
@@ -49,7 +49,17 @@ pub fn choose(mix: &[Mix], h: Habitat, draw: f32) -> Tree {
         wet = wet.max(0.85);
     }
     let open = if h.cover == 10 { 0.0 } else { 1.0 };
-    let weights: Vec<f32> = mix.iter().map(|m| (m.dry + (m.wet - m.dry) * wet + m.upland * upland + m.open * open).max(0.0)).collect();
+    mix.iter().map(|m| (m.dry + (m.wet - m.dry) * wet + m.upland * upland + m.open * open).max(0.0)).collect()
+}
+
+pub fn affinity(mix: &[Mix], tree: Tree, h: Habitat) -> f32 {
+    let ws = weights(mix, h);
+    let best = ws.iter().copied().fold(0.0f32, f32::max);
+    if best <= 0.0 { 0.0 } else { (ws.get(tree.index()).copied().unwrap_or(0.0) / best).clamp(0.0, 1.0) }
+}
+
+pub fn choose(mix: &[Mix], h: Habitat, draw: f32) -> Tree {
+    let weights = weights(mix, h);
     let mut pick = draw.clamp(0.0, 1.0) * weights.iter().sum::<f32>();
     for (tree, weight) in Tree::all().zip(weights.iter().copied()) {
         if weight > 0.0 && pick < weight {

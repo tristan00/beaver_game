@@ -23,39 +23,45 @@ pub fn raft_mesh(mb: &mut Mb) {
     }
 }
 
-fn wall(mb: &mut Mb, at: Vec3, yaw: f32, len: f32, thick: f32, variant: u32) {
+fn wall(mb: &mut Mb, at: Vec3, yaw: f32, len: f32, thick: f32, variant: u32, season: u8) {
     let start = mb.len();
-    super::structures::dam_cell(mb, 1.0, len, variant, super::structures::DamStage::Done);
+    super::structures::dam_cell(mb, 1.0, len, variant, super::structures::DamStage::Done, season);
     mb.place(start, Mat4::from_scale_rotation_translation(Vec3::new(1.0, 1.0, thick), Quat::from_rotation_y(yaw), at));
 }
 
-pub fn lock_gate_mesh(mb: &mut Mb) { wall(mb, Vec3::ZERO, 0.0, 1.4, 0.35, 7); }
+pub fn lock_gate_mesh(mb: &mut Mb, season: u8) { wall(mb, Vec3::ZERO, 0.0, 1.4, 0.35, 7, season); }
 
-pub fn lock_walls_mesh(mb: &mut Mb) {
+pub fn lock_walls_mesh(mb: &mut Mb, season: u8) {
     for s in [-1.0f32, 1.0] {
-        wall(mb, Vec3::new(s * 0.96, 0.0, 0.0), -s * std::f32::consts::FRAC_PI_2, 3.2, 0.45, if s > 0.0 { 3 } else { 4 });
+        wall(mb, Vec3::new(s * 0.96, 0.0, 0.0), -s * std::f32::consts::FRAC_PI_2, 3.2, 0.45, if s > 0.0 { 3 } else { 4 }, season);
     }
 }
 
 #[derive(Resource)]
 pub(super) struct RaftLandingMeshes {
     pub raft: Handle<Mesh>,
-    pub gate: Handle<Mesh>,
-    pub walls: Handle<Mesh>,
+    pub gate: [Handle<Mesh>; 2],
+    pub walls: [Handle<Mesh>; 2],
 }
 
 pub(super) fn init_raft_landing_meshes(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
+    let snowed = |meshes: &mut Assets<Mesh>, f: fn(&mut Mb, u8)| [
+        build_mesh(meshes, |mb| f(mb, 0)),
+        build_mesh(meshes, |mb| { f(mb, 2); super::models::snow_cap(mb, 0); }),
+    ];
     commands.insert_resource(RaftLandingMeshes {
         raft: build_mesh(&mut meshes, raft_mesh),
-        gate: build_mesh(&mut meshes, lock_gate_mesh),
-        walls: build_mesh(&mut meshes, lock_walls_mesh),
+        gate: snowed(&mut meshes, lock_gate_mesh),
+        walls: snowed(&mut meshes, lock_walls_mesh),
     });
 }
 
 #[derive(Component)]
 pub(super) struct LockVis {
+    pub walls: Entity,
     pub gates: [Entity; 2],
     pub h: f32,
+    pub half: f32,
     pub water: Entity,
     pub low: f32,
     pub high: f32,
@@ -65,6 +71,7 @@ pub(super) struct LockVis {
     pub start_level: f32,
     pub occupant: Option<u64>,
     pub iced: bool,
+    pub winter: bool,
     pub sheet: bool,
     pub looping: bool,
     pub k: f32,
@@ -85,13 +92,14 @@ const GLIDE_S: f32 = 0.15;
 const TURN: f32 = 2.5;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_lock(commands: &mut Commands, hm: &RaftLandingMeshes, m: &Models, at: Vec3, axis_yaw: f32, half: f32, floor: f32, low: f32, high: f32, looping: bool) -> Entity {
+pub(super) fn spawn_lock(commands: &mut Commands, hm: &RaftLandingMeshes, m: &Models, at: Vec3, axis_yaw: f32, half: f32, floor: f32, low: f32, high: f32, looping: bool, winter: bool) -> Entity {
     let h = (high + 0.3 - floor).max(0.4);
+    let wi = usize::from(winter);
     let root = commands.spawn((Transform::from_xyz(at.x, floor, at.z).with_rotation(Quat::from_rotation_y(axis_yaw)).with_scale(Vec3::new(WIDTH, 1.0, 1.0)), Visibility::Inherited)).id();
-    commands.spawn((Mesh3d(hm.walls.clone()), MeshMaterial3d(m.white.clone()), Transform::from_scale(Vec3::new(1.0, h, half / 1.05)), ChildOf(root)));
-    let water = commands.spawn((Transform::from_xyz(0.0, low - floor, 0.0), Visibility::Inherited, ChildOf(root), bevy::light::NotShadowCaster)).id();
-    let gates = [-half, half].map(|z| commands.spawn((Mesh3d(hm.gate.clone()), MeshMaterial3d(m.white.clone()), Transform::from_xyz(0.0, 0.0, z).with_scale(Vec3::new(1.0, h * 0.98, 1.0)), ChildOf(root))).id());
-    commands.entity(root).insert(LockVis { gates, h, water, low, high, floor, open: [0.0; 2], level: low, start_level: low, occupant: None, iced: false, sheet: false, looping, k: 0.0, up: true });
+    let walls = commands.spawn((Mesh3d(hm.walls[wi].clone()), MeshMaterial3d(m.white.clone()), Transform::from_scale(Vec3::new(1.0, h, half / 1.05)), ChildOf(root))).id();
+    let water = commands.spawn((crate::water_render::WaterSurface, Transform::from_xyz(0.0, low - floor, 0.0), Visibility::Inherited, ChildOf(root), bevy::light::NotShadowCaster)).id();
+    let gates = [-half, half].map(|z| commands.spawn((Mesh3d(hm.gate[wi].clone()), MeshMaterial3d(m.white.clone()), Transform::from_xyz(0.0, 0.0, z).with_scale(Vec3::new(1.0, h * 0.98, 1.0)), ChildOf(root))).id());
+    commands.entity(root).insert(LockVis { walls, gates, h, half, water, low, high, floor, open: [0.0; 2], level: low, start_level: low, occupant: None, iced: false, winter, sheet: false, looping, k: 0.0, up: true });
     root
 }
 
@@ -264,10 +272,24 @@ pub(super) fn glide(g: &mut LockGlide, chs: &[Chamber], target: Vec3, dt: f32, s
     next
 }
 
-pub(super) fn animate_locks(time: Res<Time>, mut locks: Query<&mut LockVis>, mut parts: Query<&mut Transform, Without<LockVis>>) {
-    let dt = time.delta_secs();
+fn chamber_water(half: f32, depth: f32, iced: bool) -> Mesh {
+    let (hx, hz) = (0.62, half);
+    crate::water_render::water_sheet([Vec3::new(-hx, 0.0, -hz), Vec3::new(-hx, 0.0, hz), Vec3::new(hx, 0.0, hz), Vec3::new(hx, 0.0, -hz)], depth.max(0.5), if iced { 1.0 } else { 0.0 })
+}
+
+pub(super) fn animate_locks(
+    mut commands: Commands, time: Res<Time>, mut locks: Query<&mut LockVis>, mut parts: Query<&mut Transform, Without<LockVis>>,
+    mut meshes: ResMut<Assets<Mesh>>, water: Option<Res<crate::water_render::SharedWater>>,
+) {
+    let dt = time.delta_secs().clamp(1e-4, 0.1);
     for mut l in &mut locks {
         if !l.looping { continue; }
+        if !l.sheet {
+            if let Some(w) = &water {
+                l.sheet = true;
+                commands.entity(l.water).insert((Mesh3d(meshes.add(chamber_water(l.half, l.high - l.floor, false))), MeshMaterial3d(w.0.clone())));
+            }
+        }
         l.k += dt / TRIP_S;
         if l.k >= 1.0 { l.k -= 1.0; l.up = !l.up; }
         let (entry, exit) = if l.up { (l.low, l.high) } else { (l.high, l.low) };
@@ -290,13 +312,15 @@ pub(super) struct LockSync { drawn: SyncedMap<(usize, usize), Entity> }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_locks(
-    mut commands: Commands, sim: Res<Sim>, clock: Option<Res<crate::sim_driver::SimClock>>,
-    time: Res<Time>, models: Option<Res<Models>>, hm: Option<Res<RaftLandingMeshes>>, mut st: Local<LockSync>,
+    mut commands: Commands, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, clock: Option<Res<crate::sim_driver::SimClock>>,
+    render: Res<RenderClock>, models: Option<Res<Models>>, hm: Option<Res<RaftLandingMeshes>>, mut st: Local<LockSync>,
     mut q: Query<&mut LockVis>, mut parts: Query<&mut Transform, Without<LockVis>>,
+    mut part_meshes: Query<&mut Mesh3d, Without<LockVis>>,
     mut meshes: ResMut<Assets<Mesh>>, water: Option<Res<crate::water_render::SharedWater>>,
 ) {
     let (Some(m), Some(hm)) = (models, hm) else { return };
     let s = &sim.0;
+    let winter = super::models::season_band(season.phase) == 2;
     st.drawn.reset_if(s.instance, &mut commands, |c, e| c.entity(e).despawn());
     let built: Vec<_> = sim::locks::built(s).collect();
     st.drawn.retain_keys(|cell| built.iter().any(|l| l.cell == *cell), &mut commands, |c, e| c.entity(e).despawn());
@@ -308,22 +332,30 @@ pub(super) fn sync_locks(
             if matches!(stage, Stage::Leaving { .. }) && matches!(e.1, Stage::Entering { .. }) { *e = (ag.id.0, stage); }
         }
     }
-    let dt = time.delta_secs();
+    let dt = render.1;
     for l in built {
         let Some(ch) = chamber(s, &l) else { continue };
         let Some(&e) = st.drawn.map.get(&l.cell) else {
-            let e = spawn_lock(&mut commands, &hm, &m, Vec3::new(ch.centre.x, 0.0, ch.centre.y), ch.axis.x.atan2(ch.axis.y), ch.half, ch.floor, ch.low, ch.high, false);
+            let e = spawn_lock(&mut commands, &hm, &m, Vec3::new(ch.centre.x, 0.0, ch.centre.y), ch.axis.x.atan2(ch.axis.y), ch.half, ch.floor, ch.low, ch.high, false, winter);
             st.drawn.map.insert(l.cell, e);
             continue;
         };
         let Ok(mut v) = q.get_mut(e) else { continue };
         (v.low, v.high) = (ch.low, ch.high);
+        if v.winter != winter {
+            v.winter = winter;
+            let wi = usize::from(winter);
+            if let Ok(mut pm) = part_meshes.get_mut(v.walls) { pm.0 = hm.walls[wi].clone(); }
+            for g in v.gates {
+                if let Ok(mut pm) = part_meshes.get_mut(g) { pm.0 = hm.gate[wi].clone(); }
+            }
+        }
         if v.iced != ch.iced || !v.sheet {
             v.iced = ch.iced;
             v.sheet = true;
-            let (hx, hz) = (0.62, ch.half);
-            let mesh = meshes.add(crate::water_render::water_sheet([Vec3::new(-hx, 0.0, -hz), Vec3::new(-hx, 0.0, hz), Vec3::new(hx, 0.0, hz), Vec3::new(hx, 0.0, -hz)], (ch.high - ch.floor).max(0.5), if ch.iced { 1.0 } else { 0.0 }));
-            if let Some(w) = &water { commands.entity(v.water).insert((Mesh3d(mesh), MeshMaterial3d(w.0.clone()))); }
+            if let Some(w) = &water {
+                commands.entity(v.water).insert((Mesh3d(meshes.add(chamber_water(ch.half, ch.high - ch.floor, ch.iced))), MeshMaterial3d(w.0.clone())));
+            }
         }
         match inside.get(&l.cell).copied() {
             Some((who, stage)) => {
@@ -347,7 +379,7 @@ pub(super) fn sync_locks(
 }
 
 #[derive(Default)]
-pub(super) struct RaftSync { drawn: SyncedMap<u32, (Entity, Entity, Option<sim::buildings::Good>)> }
+pub(super) struct RaftSync { drawn: SyncedMap<u32, (Entity, Entity, Entity, Option<sim::buildings::Good>, f32)> }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_rafts(
@@ -357,25 +389,31 @@ pub(super) fn sync_rafts(
     mut tr: Query<(&mut Transform, &mut Visibility), With<RaftMark>>,
 ) {
     let (Some(m), Some(hm)) = (models, hm) else { return };
-    let despawn_raft = |c: &mut Commands, (e, h, _): (Entity, Entity, Option<sim::buildings::Good>)| { c.entity(e).despawn(); c.entity(h).despawn(); };
+    let despawn_raft = |c: &mut Commands, (e, ..): (Entity, Entity, Entity, Option<sim::buildings::Good>, f32)| { c.entity(e).despawn(); };
     let s = &sim.0;
     st.drawn.reset_if(s.instance, &mut commands, despawn_raft);
     st.drawn.retain_keys(|id| s.fleet.get(*id).is_some(), &mut commands, despawn_raft);
     for b in &s.fleet.rafts {
         let entry = st.drawn.map.entry(b.id).or_insert_with(|| {
             let e = commands.spawn((Mesh3d(hm.raft.clone()), MeshMaterial3d(m.white.clone()), Transform::default(), Visibility::Inherited, RaftMark)).id();
-            let h = commands.spawn((Mesh3d(hm.raft.clone()), MeshMaterial3d(m.white.clone()), Transform::default(), Visibility::Hidden, RaftMark)).id();
-            (e, h, None)
+            let h = commands.spawn((Mesh3d(m.heaps[0].clone()), MeshMaterial3d(m.white.clone()), Transform::from_xyz(0.0, 0.16, -0.08).with_scale(Vec3::splat(1.25)), Visibility::Hidden, RaftMark, ChildOf(e))).id();
+            let w = commands.spawn((Mesh3d(m.wake.clone()), MeshMaterial3d(m.wake_mat.clone()), Transform::from_xyz(0.0, 0.04, 1.45).with_scale(Vec3::new(1.15, 1.0, 1.1)), Visibility::Hidden, bevy::light::NotShadowCaster, RaftMark, ChildOf(e))).id();
+            let dock_yaw = s.buildings.buildings.iter().find(|bd| bd.kind.docks_rafts() && bd.cells().any(|c| c.0.abs_diff(b.cell.0).max(c.1.abs_diff(b.cell.1)) <= 2))
+                .map_or(0.0, |bd| super::sim_sync::building_yaw(s, bd));
+            (e, h, w, None, dock_yaw)
         });
-        let (e, h) = (entry.0, entry.1);
+        let (e, h, w) = (entry.0, entry.1, entry.2);
         let pushed = b.hauler.and_then(|w| s.agents.get(w).map(|a| (w, a))).filter(|(_, a)| matches!(a.task, sim::agents::Task::Raft { leg: 1..=5, .. }));
-        let drawn_hauler = pushed.and_then(|(w, _)| beavers.iter().find(|(sp, _)| sp.id == w.0).map(|(sp, t)| (sp.yaw, t.translation)));
+        let drawn_hauler = pushed.and_then(|(w, _)| beavers.iter().find(|(sp, _)| sp.id == w.0).map(|(_, t)| (t.rotation.to_euler(EulerRot::YXZ).0, t.translation)));
         let (pos, yaw) = match drawn_hauler {
-            Some((yaw, at)) => (at + Vec3::new(yaw.sin(), 0.0, yaw.cos()) * 0.8 + Vec3::Y * 0.05, yaw),
+            Some((yaw, at)) => {
+                entry.4 = yaw;
+                (at + Vec3::new(yaw.sin(), 0.0, yaw.cos()) * 0.8 + Vec3::Y * 0.05, yaw)
+            }
             None => {
                 let xz = cell_mid(s, b.cell);
                 let surface = super::sim_view::stand_y(s, b.cell);
-                (Vec3::new(xz.x, surface + 0.02, xz.y), (b.id as f32 * 1.3).rem_euclid(std::f32::consts::TAU))
+                (Vec3::new(xz.x, surface + 0.02, xz.y), entry.4)
             }
         };
         let bob = 0.03 * (clock.0 * 1.3 + b.id as f32 * 2.1).sin();
@@ -383,15 +421,22 @@ pub(super) fn sync_rafts(
             *t = Transform::from_translation(pos + Vec3::Y * bob).with_rotation(Quat::from_rotation_y(yaw) * Quat::from_rotation_z(0.03 * (clock.0 * 1.1 + b.id as f32).sin())).with_scale(Vec3::splat(0.55));
         }
         let good = pushed.and_then(|(_, a)| a.load.map(|l| l.good));
-        if entry.2 != good {
-            entry.2 = good;
+        if entry.3 != good {
+            entry.3 = good;
             if let Some(g) = good {
                 commands.entity(h).insert(Mesh3d(m.heaps[g.index()].clone()));
             }
         }
-        if let Ok((mut t, mut v)) = tr.get_mut(h) {
-            *v = if good.is_some() { Visibility::Inherited } else { Visibility::Hidden };
-            *t = Transform::from_translation(pos + Vec3::Y * (bob + 0.1)).with_rotation(Quat::from_rotation_y(yaw)).with_scale(Vec3::splat(0.75));
+        if let Ok((_, mut v)) = tr.get_mut(h) {
+            v.set_if_neq(if good.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+        }
+        if let Ok((mut wt, mut v)) = tr.get_mut(w) {
+            let on = drawn_hauler.is_some();
+            v.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden });
+            if on {
+                let pulse = 1.0 + 0.06 * (clock.0 * 3.0 + b.id as f32).sin();
+                wt.scale = Vec3::new(1.15 * pulse, 1.0, 1.1 * pulse);
+            }
         }
     }
 }
@@ -408,5 +453,5 @@ pub(super) fn spawn_gallery(commands: &mut Commands, hm: &RaftLandingMeshes, m: 
     }
     let (x, z) = (centre.x, centre.z - 2.5);
     let g = ground(x, z);
-    spawn_lock(commands, hm, m, Vec3::new(x, g, z), std::f32::consts::FRAC_PI_2, 2.2, g - 0.2, g + 0.25, g + 1.05, true);
+    spawn_lock(commands, hm, m, Vec3::new(x, g, z), std::f32::consts::FRAC_PI_2, 2.2, g - 0.2, g + 0.25, g + 1.05, true, false);
 }

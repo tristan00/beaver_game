@@ -36,7 +36,6 @@ pub fn to_line(c: &Command) -> String {
         Command::Refit { building, refit: Some(Refit::Reinforce) } => format!("reinforce {}", building.0),
         Command::Refit { building, refit: Some(Refit::Facing) } => format!("pebble {}", building.0),
         Command::Refit { building, refit: None } => format!("cancel-refit {}", building.0),
-        Command::SetSlotOff { building, slot, off } => format!("slot-off {} {slot} {}", building.0, flag(*off)),
         Command::Settle { cell: c } => format!("settle {} {}", c.0, c.1),
         Command::BreachDam { x, y } => format!("breach {x} {y}"),
         Command::DigCanal { cells: v, depth } => format!("dig-canal {depth} {}", cells_str(v)),
@@ -62,6 +61,7 @@ pub fn to_line(c: &Command) -> String {
                 Some(Assignment::Mend(Some(b))) => format!("upkeep {}", b.0),
                 Some(Assignment::Build(None)) => "build".into(),
                 Some(Assignment::Build(Some(b))) => format!("build {}", b.0),
+                Some(Assignment::Farm) => "farm".into(),
             };
             format!("{} {} {to}", if *queue { "queue" } else { "assign" }, ids_str(who))
         }
@@ -70,19 +70,18 @@ pub fn to_line(c: &Command) -> String {
         Command::SetPaused { building, paused } => format!("pause {} {}", building.0, flag(*paused)),
         Command::AdjustRole { pond, role, delta } => format!("role {} {role:?} {delta}", pond.0),
         Command::SetShoreLimit { pond, role, cells } => format!("shore {} {role:?} {}", pond.0, cells.map_or("none".into(), |n| n.to_string())),
+        Command::SetAutoAssign { pond, on } => format!("auto-assign {} {}", pond.0, flag(*on)),
         Command::SetBalance { building, on } => format!("balance {} {}", building.0, flag(*on)),
         Command::FillStore { store, on } => format!("fill-store {} {}", store.0, flag(*on)),
-        Command::SetPlantArea { building, sort, area } => match area {
-            Some(a) => format!("plant-area {} {sort:?} {} {} {} {}", building.0, a.min.0, a.min.1, a.max.0, a.max.1),
-            None => format!("plant-area {} {sort:?} none", building.0),
-        },
-        Command::SetPlantPriority { building, priority } => format!("plant-priority {} {priority:?}", building.0),
         Command::AnswerJoin { id, answer, pond } => format!("answer {} {}{}", id.0, if *answer == Answer::Accept { "accept" } else { "decline" }, pond.map_or(String::new(), |p| format!(" {}", p.0))),
         Command::CancelSite { building } => format!("cancel {}", building.0),
         Command::SetPondLeader { pond, beaver } => format!("leader {} {}", pond.0, beaver.map_or("none".into(), |b| b.0.to_string())),
         Command::PairBeavers { a, b, lodge } => format!("pair {} {} {}", a.0, b.0, lodge.0),
         Command::MigrateFamily { family, lodge } => format!("migrate {} {}", family.0, lodge.0),
         Command::ExileBeaver { beaver } => format!("exile {}", beaver.0),
+        Command::PlaceField { seedbed, species, cells } => format!("field {} {} {}", seedbed.0, species.key(), cells_str(cells)),
+        Command::RemoveField { field } => format!("remove-field {}", field.0),
+        Command::SetFieldHarvest { field, harvest } => format!("field-harvest {} {}", field.0, harvest.key()),
     }
 }
 
@@ -122,15 +121,14 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "reinforce" => Command::Refit { building: b(1)?, refit: Some(Refit::Reinforce) },
         "pebble" => Command::Refit { building: b(1)?, refit: Some(Refit::Facing) },
         "cancel-refit" => Command::Refit { building: b(1)?, refit: None },
-        "slot-off" => Command::SetSlotOff { building: b(1)?, slot: num(t.get(2), "slot")?, off: on(3)? },
         "settle" => Command::Settle { cell: (num(t.get(1), "x")?, num(t.get(2), "y")?) },
         "breach" => Command::BreachDam { x: num(t.get(1), "x")?, y: num(t.get(2), "y")? },
         "dig-canal" => Command::DigCanal { depth: num(t.get(1), "depth")?, cells: parse_cells(&t[2..])? },
         "canal" => Command::PlaceCanal { cells: parse_cells(&t[1..])? },
         "grow-canal" => Command::GrowCanal {
             canal: b(1)?,
-            growth: [crate::canals::CanalGrowth::Deepen, crate::canals::CanalGrowth::Widen, crate::canals::CanalGrowth::Extend].into_iter()
-                .find(|g| t.get(2).is_some_and(|x| format!("{g:?}").eq_ignore_ascii_case(x))).ok_or("grow-canal takes deepen, widen or extend")?,
+            growth: [crate::canals::CanalGrowth::Deepen, crate::canals::CanalGrowth::Raftable, crate::canals::CanalGrowth::Widen, crate::canals::CanalGrowth::Extend].into_iter()
+                .find(|g| t.get(2).is_some_and(|x| format!("{g:?}").eq_ignore_ascii_case(x))).ok_or("grow-canal takes deepen, raftable, widen or extend")?,
             cells: parse_cells(&t[3..])?,
         },
         "basin" => Command::PlaceBasin { area: parse_area(&t, 1)? },
@@ -157,6 +155,7 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
                 Some("go") => Some(Assignment::Go((num(t.get(3), "x")?, num(t.get(4), "y")?))),
                 Some("upkeep") => Some(Assignment::Mend(t.get(3).map(|_| b(3)).transpose()?)),
                 Some("build") => Some(Assignment::Build(t.get(3).map(|_| b(3)).transpose()?)),
+                Some("farm") => Some(Assignment::Farm),
                 o => return Err(format!("unknown assignment {o:?}")),
             };
             Command::Assign { who: parse_beavers(t.get(1))?, to, queue }
@@ -172,25 +171,13 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
                 cells: if t.get(i + 1) == Some(&"none") { None } else { Some(num(t.get(i + 1), "cells")?) },
             }
         }
+        "auto-assign" => Command::SetAutoAssign { pond: crate::ponds::PondId(num(t.get(1), "pond id")?), on: on(2)? },
         "role" => {
             let (pond, i) = t.get(1).and_then(|s| s.parse::<u64>().ok()).map_or((crate::ponds::PondId::HOME, 1), |p| (crate::ponds::PondId(p), 2));
             Command::AdjustRole { pond, role: parse_role(t.get(i).ok_or("missing role")?)?, delta: num(t.get(i + 1), "delta")? }
         }
         "balance" => Command::SetBalance { building: b(1)?, on: on(2)? },
         "fill-store" => Command::FillStore { store: b(1)?, on: on(2)? },
-        "plant-area" => {
-            let sort = crate::inventory::SeedlingSort::ALL.into_iter()
-                .find(|s| t.get(2).is_some_and(|x| format!("{s:?}").eq_ignore_ascii_case(x)))
-                .ok_or("plant-area takes tree, land or water")?;
-            let area = if t.get(3) == Some(&"none") { None } else { Some(parse_area(&t, 3)?) };
-            Command::SetPlantArea { building: b(1)?, sort, area }
-        }
-        "plant-priority" => {
-            let priority = crate::inventory::SeedlingSort::ALL.into_iter()
-                .find(|s| t.get(2).is_some_and(|x| format!("{s:?}").eq_ignore_ascii_case(x)))
-                .ok_or("plant-priority takes tree, land or water")?;
-            Command::SetPlantPriority { building: b(1)?, priority }
-        }
         "answer" => Command::AnswerJoin {
             id: RequestId(num(t.get(1), "request id")?),
             answer: match t.get(2).copied() { Some("accept") => Answer::Accept, Some("decline") => Answer::TurnAway, o => return Err(format!("want accept/decline, got {o:?}")) },
@@ -204,6 +191,17 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "pair" => Command::PairBeavers { a: BeaverId(num(t.get(1), "beaver a")?), b: BeaverId(num(t.get(2), "beaver b")?), lodge: b(3)? },
         "migrate" => Command::MigrateFamily { family: crate::colony::FamilyId(num(t.get(1), "family id")?), lodge: b(2)? },
         "exile" => Command::ExileBeaver { beaver: BeaverId(num(t.get(1), "beaver id")?) },
+        "field" => {
+            let sp = t.get(2).ok_or("missing species")?;
+            let species = crate::fields::Species::parse(sp).ok_or_else(|| format!("unknown species '{sp}'"))?;
+            Command::PlaceField { seedbed: b(1)?, species, cells: parse_cells(&t[3..])? }
+        }
+        "remove-field" => Command::RemoveField { field: crate::fields::FieldId(num(t.get(1), "field id")?) },
+        "field-harvest" => {
+            let h = t.get(2).ok_or("missing harvest level")?;
+            let harvest = crate::fields::HarvestAt::parse(h).ok_or_else(|| format!("unknown harvest level '{h}'"))?;
+            Command::SetFieldHarvest { field: crate::fields::FieldId(num(t.get(1), "field id")?), harvest }
+        }
         other => return Err(format!("unknown command '{other}'")),
     })
 }

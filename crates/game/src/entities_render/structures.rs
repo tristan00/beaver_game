@@ -27,18 +27,18 @@ fn wall_face(h: f32, t: f32, base: f32) -> f32 {
     base + (WALL_CREST - base) * t + 0.12 * h.min(1.5) * t * (1.0 - t)
 }
 
-pub fn dam_cell(mb: &mut Mb, h: f32, len: f32, variant: u32, stage: DamStage) {
-    dam_cell_ex(mb, h, len, variant, stage, false, false);
+pub fn dam_cell(mb: &mut Mb, h: f32, len: f32, variant: u32, stage: DamStage, season: u8) {
+    dam_cell_ex(mb, h, len, variant, stage, false, season, false);
 }
 
-fn dam_cell_ex(mb: &mut Mb, h: f32, len: f32, variant: u32, stage: DamStage, faced: bool, far: bool) {
+fn dam_cell_ex(mb: &mut Mb, h: f32, len: f32, variant: u32, stage: DamStage, faced: bool, season: u8, far: bool) {
     if stage == DamStage::Staked {
         stake(mb, v(0.0, 0.0, 0.0), 0.9, !far);
         mud_lump(mb, v(0.0, 0.0, 0.0), 0.35);
         return;
     }
     let site = stage == DamStage::Rising;
-    let hl = len * 0.5;
+    let hl = len * 0.5 + 0.14;
     let h = h.max(0.1);
     let wt = WALL_CREST;
     let (up_b, down_b) = wall_feet(h);
@@ -64,32 +64,28 @@ fn dam_cell_ex(mb: &mut Mb, h: f32, len: f32, variant: u32, stage: DamStage, fac
         return;
     }
     let dark_bark = |r: &mut Rng| mix(col(palette::BARK_DARK), col(palette::BARK), r.next());
-    let n = if faced { 3 } else { (len * h * 16.0) as usize + 6 };
-    for _ in 0..n {
-        let t = if faced { r.range(0.76, 0.96) } else { r.range(0.04, 0.95) };
-        let slope = (down((t + 0.05).min(1.0)) - down((t - 0.05).max(0.0))) / (0.1 * h);
-        let upv = v(0.0, 1.0, -slope).normalize();
-        let c = v(r.range(-hl, hl), t * h, -(down(t) + 0.035));
-        let across = r.next() < 0.3;
-        let j = if across { FRAC_PI_2 + r.range(-0.3, 0.3) } else { r.range(-0.5, 0.5) };
-        let d = (upv * j.cos() + Vec3::X * j.sin()).normalize();
-        let l = r.range(0.5, 1.1) * (0.55 + 0.45 * (h / 1.5).min(1.0));
-        let rad = r.range(0.035, 0.065);
-        let pick = r.next();
-        if pick < 0.12 {
-            stick_c(mb, c - d * l * 0.5, c + d * l * 0.5, rad, peeled());
-        } else if pick < 0.45 {
-            let colr = dark_bark(&mut r);
-            stick_c(mb, c - d * l * 0.5, c + d * l * 0.5, rad, colr);
-        } else {
-            stick(mb, c - d * l * 0.5, c + d * l * 0.5, rad, r.range(0.0, 0.6));
+    let down_n = if faced && !site { 3 } else { (len * h * 22.0) as usize + 10 };
+    let up_n = (len * h * 14.0) as usize + 6;
+    for (sign, base, count, lo_t) in [(-1.0f32, down_b, down_n, if faced { 0.76 } else { 0.04 }), (1.0, up_b, up_n, 0.08)] {
+        for _ in 0..count {
+            let t = r.range(lo_t, 0.95);
+            let slope = (face((t + 0.05).min(1.0), base) - face((t - 0.05).max(0.0), base)) / (0.1 * h);
+            let upv = v(0.0, 1.0, sign * slope).normalize();
+            let c = v(r.range(-hl, hl), t * h, sign * (face(t, base) + 0.03));
+            let j = if r.next() < 0.34 { FRAC_PI_2 + r.range(-0.32, 0.32) } else { r.range(-0.58, 0.58) };
+            let d = (upv * j.cos() + Vec3::X * j.sin()).normalize();
+            let l = r.range(0.45, 1.02) * (0.55 + 0.45 * (h / 1.5).min(1.0));
+            let rad = r.range(0.033, 0.062);
+            let pick = r.next();
+            if pick < 0.12 {
+                stick_c(mb, c - d * l * 0.5, c + d * l * 0.5, rad, peeled());
+            } else if pick < 0.46 {
+                let colr = dark_bark(&mut r);
+                stick_c(mb, c - d * l * 0.5, c + d * l * 0.5, rad, colr);
+            } else {
+                stick(mb, c - d * l * 0.5, c + d * l * 0.5, rad, r.range(0.0, 0.6));
+            }
         }
-    }
-    for _ in 0..((len * h * 3.0) as usize + 1) {
-        let t = r.range(0.2, 0.9);
-        let c = v(r.range(-hl, hl), t * h, up(t) + 0.01);
-        let d = v(r.range(-1.0, 1.0), r.range(-0.3, 0.3), 0.15).normalize();
-        stick(mb, c - d * 0.25, c + d * 0.25, 0.04, r.next());
     }
     for k in 0..3 {
         let z = (k as f32 - 1.0) * wt * 0.6 + r.range(-0.04, 0.04);
@@ -102,19 +98,21 @@ fn dam_cell_ex(mb: &mut Mb, h: f32, len: f32, variant: u32, stage: DamStage, fac
         }
     }
     mb.ellipsoid_g(v(r.range(-hl * 0.5, hl * 0.5), h + 0.03, 0.0), v(r.range(0.3, 0.45), 0.08, wt * 1.2), mud_lo, mud_hi, 8, 4);
-    if variant % 3 == 0 && !site {
+    if variant % 3 == 0 && !site && season != 2 {
+        let (la, _) = super::models::leaf_palette(season);
         let c = v(r.range(-hl * 0.5, hl * 0.5), h + 0.05, r.range(-0.1, 0.1));
         stick(mb, c, c + v(0.3, 0.18, 0.15), 0.03, 0.5);
         for (o, k) in [(v(0.3, 0.2, 0.15), 1.0f32), (v(0.18, 0.15, 0.25), 0.8), (v(0.36, 0.16, 0.02), 0.75)] {
-            mb.ellipsoid_r(c + o, v(0.13 * k, 0.035, 0.07 * k), Quat::from_rotation_y(o.x * 4.0), col(palette::LEAF));
+            mb.ellipsoid_r(c + o, v(0.13 * k, 0.035, 0.07 * k), Quat::from_rotation_y(o.x * 4.0), la);
         }
     }
     if !faced {
         for (s, base) in [(-1.0f32, down_b), (1.0, up_b)] {
             for _ in 0..2 {
-                let p = v(r.range(-hl, hl), 0.06, s * (base + r.range(0.0, 0.2)));
-                let k = r.range(0.12, 0.22);
-                mb.ellipsoid_g(p, v(k * 1.2, k * 0.75, k), hex(0x77777c), hex(0xb7b5b2), 7, 4);
+                let p = v(r.range(-hl, hl), 0.04, s * (base + r.range(0.0, 0.22)));
+                let k = r.range(0.11, 0.21);
+                let colr = super::deposits::pebble_colour(&mut r, false);
+                mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_y(r.range(0.0, TAU)), p) * Mat4::from_scale(v(k * 1.25, k * 0.7, k)), 7, 4, mix(colr, hex(0x2E2A26), 0.35), colr);
             }
         }
     }
@@ -124,12 +122,15 @@ fn dam_cell_ex(mb: &mut Mb, h: f32, len: f32, variant: u32, stage: DamStage, fac
     }
 }
 
-pub fn dam_cell_mesh(steps: u8, len: f32, variant: u32, stage: DamStage, faced: bool, far: bool) -> Mesh {
+pub fn dam_cell_mesh(steps: u8, len: f32, variant: u32, stage: DamStage, faced: bool, season: u8, far: bool) -> Mesh {
     let mut mb = Mb::new();
     let h = steps.max(1) as f32 * DAM_STEP;
-    dam_cell_ex(&mut mb, h, len, variant, stage, faced, far);
+    dam_cell_ex(&mut mb, h, len, variant, stage, faced, season, far);
     if faced && !far && stage != DamStage::Staked {
         pebble_face(&mut mb, h, len, variant);
+    }
+    if season == 2 && stage != DamStage::Staked {
+        super::models::snow_cap(&mut mb, 0);
     }
     mb.build()
 }
@@ -165,7 +166,7 @@ pub fn pebble_face(mb: &mut Mb, h: f32, len: f32, variant: u32) {
     let h = h.max(0.1);
     let hl = len * 0.5;
     let (_, down_b) = wall_feet(h);
-    let top = if h < 0.4 { 0.7 } else { 0.82 };
+    let top = ((h - 0.14) / h).clamp(0.55, 0.94);
     let mut line = vec![Vec2::new(down_b + WALL_BURY * 0.6, -WALL_BURY)];
     for k in 0..=12 {
         let t = top * k as f32 / 12.0;
@@ -218,12 +219,11 @@ pub const FOOTING_DEPTH: f32 = 4.2;
 pub enum Footing {
     Mound(f32, f32),
     Piles(f32, f32),
-    Ring(f32, f32),
 }
 
 const STAIN_Y: f32 = -0.42;
-fn stain() -> [f32; 3] { hex(0xd9d0bf) }
-fn dried_weed() -> [f32; 3] { hex(0x8a7a4a) }
+fn stain() -> [f32; 3] { hex(0x9e927e) }
+fn dried_weed() -> [f32; 3] { hex(0x7e7048) }
 
 pub fn footing(mb: &mut Mb, f: Footing, dry: bool, far: bool) {
     let d = FOOTING_DEPTH;
@@ -260,10 +260,6 @@ pub fn footing(mb: &mut Mb, f: Footing, dry: bool, far: bool) {
                     }
                 }
             }
-        }
-        Footing::Ring(rx, rz) => {
-            let (lo, hi) = (col(palette::MUD_WET), col(palette::DAM_MUD));
-            mb.lathe(Mat4::from_scale(v(rx, 1.0, rz)), &[(0.85, -d), (1.2, -d), (1.08, -0.3), (1.02, 0.0), (0.88, 0.0), (0.85, -d)], if far { 12 } else { 20 }, lo, hi, false);
         }
         Footing::Piles(hx, hz) => {
             let logs = if far { 4 } else { ((hz * 2.0 + 0.4) / 0.34) as usize };
@@ -310,19 +306,23 @@ pub fn footing(mb: &mut Mb, f: Footing, dry: bool, far: bool) {
 
 pub fn decay(mb: &mut Mb, hx: f32, hz: f32, far: bool) {
     mb.displace(0, |p| if p.y > 0.2 { v(p.x * (1.0 + 0.04 * p.y), 0.2 + (p.y - 0.2) * 0.82, p.z * (1.0 + 0.04 * p.y)) } else { p });
-    mb.renormal(0);
     mb.weather(col(palette::DECAY), 0.4);
     if far {
         return;
     }
     let mut r = Rng(777);
-    let grass = (hex(0x9a8a52), hex(0xd2bf7c));
+    let grass = (hex(0x887c4a), hex(0xb8a86e));
     for i in 0..12 {
         let a = i as f32 / 12.0 * TAU + r.range(-0.2, 0.2);
-        let p = v(a.cos() * (hx + 0.1), 0.05, a.sin() * (hz + 0.1));
+        let p = v(a.cos() * (hx + 0.1), 0.04, a.sin() * (hz + 0.1));
         for k in 0..3 {
             let b = k as f32 * 2.1 + a;
-            mb.cyl(p, p + v(b.cos() * 0.15, r.range(0.35, 0.6), b.sin() * 0.15), 0.05, 0.01, grass.0, grass.1, 3);
+            let h = r.range(0.34, 0.56);
+            let out = v(b.cos(), 0.0, b.sin());
+            let mid = p + out * 0.08 + v(0.0, h * 0.6, 0.0);
+            let tip = p + out * 0.24 + v(0.0, h * 0.92, 0.0);
+            mb.cyl(p, mid, 0.022, 0.014, grass.0, mix(grass.0, grass.1, 0.5), 3);
+            mb.cyl(mid, tip, 0.014, 0.005, mix(grass.0, grass.1, 0.5), grass.1, 3);
         }
     }
     for _ in 0..7 {
@@ -333,7 +333,7 @@ pub fn decay(mb: &mut Mb, hx: f32, hz: f32, far: bool) {
     }
 }
 
-pub fn raft_landing(mb: &mut Mb, f: f32, fill: u8, season: u8, far: bool) {
+pub fn raft_landing(mb: &mut Mb, f: f32, fill: u8, fill2: u8, season: u8, far: bool) {
     let (hx, hz) = (2.4f32, 2.2f32);
     let done = f >= 1.0;
     let mut r = Rng(8181);
@@ -376,11 +376,14 @@ pub fn raft_landing(mb: &mut Mb, f: f32, fill: u8, season: u8, far: bool) {
         mud_lump(mb, v(0.9, deck + 0.1, -hz + 0.18), 1.1);
     }
     if (f > 0.85 || done) && !far {
-        let g = match fill { 0 => 0.15, 1 => 0.55, _ => 1.0 };
-        stick_crib(mb, v(-1.15, deck + 0.04, -0.7), 0.55 * g, &mut r);
         if fill > 0 {
-            mud_mound(mb, v(0.45, deck + 0.02, -0.85), 0.5 * g, &mut r);
-            food_heap(mb, v(-1.35, deck + 0.02, 0.75), 0.45 * g, season, &mut r);
+            let g = if fill == 1 { 0.55 } else { 1.0 };
+            stick_crib(mb, v(-1.15, deck + 0.04, -0.7), 0.55 * g, &mut r);
+        }
+        if fill2 > 0 {
+            let g2 = if fill2 == 1 { 0.55 } else { 1.0 };
+            mud_mound(mb, v(0.45, deck + 0.02, -0.85), 0.5 * g2, &mut r);
+            food_heap(mb, v(-1.35, deck + 0.02, 0.75), 0.45 * g2, season, &mut r);
         }
     }
     if !done && !far {
@@ -396,7 +399,8 @@ pub(super) fn pebble_cairn(mb: &mut Mb, c: Vec3, grow: f32, r: &mut Rng) {
         let e = 0.75 - 0.25 * layer;
         let p = c + v(a.cos() * 0.55 * e, 0.15 + layer * 0.32, a.sin() * 0.95 * e);
         let s = r.range(0.24, 0.34);
-        mb.ellipsoid_r(p, v(s * 1.25, s * 0.8, s), Quat::from_rotation_y(a), mix(hex(0x66666b), hex(0xbdbbb6), r.next()));
+        let c = super::deposits::pebble_colour(r, false);
+        mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_y(a), p) * Mat4::from_scale(v(s * 1.25, s * 0.8, s)), 7, 4, mix(c, hex(0x2E2A26), 0.3), c);
     }
 }
 

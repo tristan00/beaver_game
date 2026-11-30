@@ -48,6 +48,9 @@ impl SimState {
         if kind.is_basin() {
             return Err(SimError::InvalidCommand("drag an area on land to dig a pond".into()));
         }
+        if kind.is_field() {
+            return Err(SimError::InvalidCommand("pick a species to place a field".into()));
+        }
         self.check_site(kind, pos).map_err(|e| SimError::InvalidCommand(e.to_string()))?;
         let terrain = buildings::Terrain { depth: &self.water.depth };
         let id = self
@@ -90,14 +93,17 @@ impl SimState {
             }
         }
         self.buildings.buildings.retain(|b| b.id != id);
+        self.fields.remove_seedbed(id);
         crate::supply::tidy(self);
         Ok(refunded)
     }
 
     fn tear_down_works(&mut self, id: buildings::BuildingId) -> Result<(), SimError> {
         let mut cells: Vec<crate::water::Cell> = crate::dams::dam(self, id).map(|d| d.cells.iter().map(|c| c.cell).collect()).unwrap_or_default();
-        if let Some(k) = crate::canals::canal(self, id).filter(|k| k.gate.built) {
-            cells.extend(crate::gates::gate_cells(self, id, k.gate.cell));
+        if let Some(k) = crate::canals::canal(self, id) {
+            for g in k.gates.iter().filter(|g| g.built) {
+                cells.extend(crate::gates::gate_cells(self, id, g.cell));
+            }
         }
         for c in cells {
             self.water.clear_structure(c).map_err(|e| SimError::InvalidCommand(format!("{e:?}")))?;
@@ -106,9 +112,22 @@ impl SimState {
     }
 
     pub(crate) fn refund_or_drop(&mut self, cell: crate::water::Cell, good: buildings::Good, amount: f32) -> f32 {
-        let stored = self.buildings.stores.refund(good, amount).unwrap_or(0.0);
+        let pond = crate::ponds::pond_of_cell(self, cell);
+        let targets: Vec<buildings::BuildingId> = self.buildings.buildings.iter()
+            .filter(|b| b.is_complete() && agents::accepts(b.kind, good) && !self.buildings.unusable(b, &self.water.depth) && crate::ponds::pond_of_building(self, b.id) == pond)
+            .map(|b| b.id)
+            .collect();
+        let mut stored = 0.0;
+        for id in targets {
+            let left = amount - stored;
+            if left <= crate::work::EPS { break; }
+            let room = self.buildings.store_space(id, good);
+            if room > crate::work::EPS {
+                stored += self.buildings.stores.put_at(id, good, left.min(room)).unwrap_or(0.0);
+            }
+        }
         if amount - stored > crate::work::EPS {
-            self.work.piles.drop_load(cell, good, amount - stored, self.time_days, true, None);
+            self.work.piles.drop_load(cell, good, amount - stored, self.time_days, true);
         }
         stored
     }
@@ -118,18 +137,18 @@ impl SimState {
         let spot = (pos.0 + w / 2, pos.1 + h / 2);
         for g in buildings::Good::all() {
             let held = self.buildings.stores.inventory.at(id, g);
-            let (got, sp) = self.buildings.stores.take_kind_from(id, g, held);
+            let got = self.buildings.stores.take_from(id, g, held);
             if got > 0.0 {
-                self.work.piles.drop_load(spot, g, got, self.time_days, true, sp);
+                self.work.piles.drop_load(spot, g, got, self.time_days, true);
             }
         }
         self.release_beavers(id);
         self.work.places.retain(|p| p.building != id);
         self.work.balanced.remove(&id);
         self.work.fills.remove(&id);
-        self.work.nurseries.remove(&id);
         self.maintenance.mending.remove(&id);
         self.buildings.buildings.retain(|b| b.id != id);
+        self.fields.remove_seedbed(id);
         crate::supply::tidy(self);
         if kind.is_home() {
             for b in self.colony.beavers.iter_mut().filter(|b| b.lodge == Some(id)) {

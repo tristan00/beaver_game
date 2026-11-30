@@ -21,7 +21,7 @@ pub fn is_shore(sim: &SimState, c: Cell) -> bool {
 
 fn slow(sim: &SimState, c: Cell, k: f32) -> bool {
     let (vx, vy) = sim.water.velocity.get(c.0, c.1).copied().unwrap_or((0.0, 0.0));
-    vx.hypot(vy) < MUD_MIN_VELOCITY * 10.0 * k
+    vx.hypot(vy) < MUD_MIN_VELOCITY * 25.0 * k
 }
 
 fn in_still_water(sim: &SimState, c: Cell) -> bool {
@@ -32,15 +32,16 @@ fn in_still_water(sim: &SimState, c: Cell) -> bool {
 pub fn suits(sim: &SimState, p: Plant, c: Cell) -> bool {
     let spec = p.spec();
     let depth = sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
-    let moisture = sim.world.moisture.get(c.0, c.1).copied().unwrap_or(0.0);
+    let moisture = crate::forestry::moisture_at(sim, c);
+    let shade = sim.forestry.vegetation.get(c.0, c.1).copied().unwrap_or(0.0);
     if sim.water.has_dam(c.0, c.1) {
         return false;
     }
     match spec.habitat {
         Habitat::Water => depth >= spec.min_depth.max(WET_DEPTH) && depth <= spec.max_depth && slow(sim, c, p.row().flow),
-        Habitat::Shore => is_shore(sim, c) && depth <= spec.max_depth,
-        Habitat::Meadow => depth < WET_DEPTH && (moisture >= WET_MOISTURE || is_shore(sim, c)),
-        Habitat::Upland => depth < WET_DEPTH && (UPLAND_MOISTURE..WET_MOISTURE).contains(&moisture) && !is_shore(sim, c),
+        Habitat::Shore => is_shore(sim, c) && depth <= spec.max_depth && shade <= 0.25,
+        Habitat::Meadow => depth < WET_DEPTH && (moisture >= WET_MOISTURE || is_shore(sim, c)) && shade <= 0.15,
+        Habitat::Upland => depth < WET_DEPTH && (UPLAND_MOISTURE..WET_MOISTURE).contains(&moisture) && !is_shore(sim, c) && shade <= 0.15,
     }
 }
 
@@ -103,6 +104,10 @@ pub fn set_flora(sim: &mut SimState, map: &str) {
     assign_plants(sim);
 }
 
+pub(crate) fn add_sprout(sim: &mut SimState, c: Cell, p: Plant) -> crate::resources::ResourceId {
+    add_plant(sim, c, p, sprout_share(p), true)
+}
+
 fn add_plant(sim: &mut SimState, c: Cell, p: Plant, share: f32, seedling: bool) -> crate::resources::ResourceId {
     let id = sim.resources.add(p.kind(), c, p.spec().food);
     if let Ok(r) = sim.resources.get_mut(id) {
@@ -112,10 +117,6 @@ fn add_plant(sim: &mut SimState, c: Cell, p: Plant, share: f32, seedling: bool) 
         r.seedling = seedling;
     }
     id
-}
-
-pub(crate) fn plant_sprout(sim: &mut SimState, c: Cell, p: Plant) -> crate::resources::ResourceId {
-    add_plant(sim, c, p, sprout_share(p), true)
 }
 
 pub fn spreads(r: &crate::resources::Resource) -> bool {
@@ -171,8 +172,7 @@ pub fn seed_water_plants(sim: &mut SimState) {
     for y in 1..n.saturating_sub(1) {
         for x in 1..n.saturating_sub(1) {
             let c = (x, y);
-            let by_land = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)].iter().any(|n| sim.water.depth.get(n.0, n.1).is_some_and(|&d| d < WET_DEPTH));
-            if taken.contains(&c) || !by_land || draw(sim.seed, 0, y * n + x) >= crate::resources::WATER_PLANT_CHANCE || !in_still_water(sim, c) {
+            if taken.contains(&c) || draw(sim.seed, 0, y * n + x) >= crate::resources::WATER_PLANT_CHANCE || !in_still_water(sim, c) {
                 continue;
             }
             if placed.iter().rev().take(8 * n).any(|(o, _)| o.0.abs_diff(x).max(o.1.abs_diff(y)) < crate::resources::WATER_PLANT_SPACING) {
@@ -224,7 +224,8 @@ pub fn step(sim: &mut SimState, day: u64) {
         .enumerate()
         .filter(|(_, r)| {
             let depth = sim.water.depth.get(r.cell.0, r.cell.1).copied().unwrap_or(0.0);
-            match r.kind {
+            let fd = sim.forestry.flood_days.get(r.cell.0, r.cell.1).copied().unwrap_or(0.0);
+            fd >= PLANT_DROWN_DAYS && match r.kind {
                 k if k.is_food_plant() && !k.aquatic() => depth > DROWN.max(r.plant.map_or(0.0, |p| p.spec().max_depth + 0.3)),
                 k if k.is_food_plant() => depth > WATER_PLANT_DEEP.max(r.plant.map_or(0.0, |p| p.spec().max_depth + 0.5)),
                 _ => false,
@@ -238,8 +239,8 @@ pub fn step(sim: &mut SimState, day: u64) {
         sim.resources.remove_at(i);
     }
     let wet: Vec<bool> = sim.resources.items().iter().map(|r| match (r.kind, r.plant) {
-        (_, Some(p)) => suits(sim, p, r.cell),
-        (k, None) if k.is_food_plant() && !k.aquatic() => is_shore(sim, r.cell) || sim.world.moisture.get(r.cell.0, r.cell.1).is_some_and(|&m| m >= WET_MOISTURE),
+        (_, Some(p)) => suits(sim, p, r.cell) || (!p.aquatic() && sim.fields.is_irrigated_for(r.cell, p)),
+        (k, None) if k.is_food_plant() && !k.aquatic() => is_shore(sim, r.cell) || crate::forestry::moisture_at(sim, r.cell) >= WET_MOISTURE,
         (k, None) if k.is_food_plant() => in_still_water(sim, r.cell),
         _ => false,
     }).collect();
@@ -253,8 +254,18 @@ pub fn step(sim: &mut SimState, day: u64) {
     let flowing: Vec<_> = sim.resources.items().iter().filter(|r|r.kind.flowing())
         .map(|r|(r.id,river_mud_active(&sim.water,r.cell))).collect();
     for (id,wet) in flowing {if let Ok(r)=sim.resources.get_mut(id) {r.wet=wet;}}
-    let growth = crate::calendar::vegetation_growth(day as f64 - 0.5);
-    if growth == 0.0 { return; }
+    let growth = sim.water.sky.vegetation_growth(day as f64 - 0.5);
+    if growth == 0.0 {
+        let died: Vec<usize> = sim.resources.items().iter().enumerate().filter_map(|(i, r)| {
+            let p = r.plant.filter(|_| r.kind.is_food_plant())?;
+            let kill = PLANT_TURNOVER * (1.0 - p.spec().keep).max(0.15);
+            (draw(sim.seed, day, r.id.0 as usize + (1 << 38)) < kill).then_some(i)
+        }).collect();
+        for i in died.into_iter().rev() {
+            sim.resources.remove_at(i);
+        }
+        return;
+    }
     let mut taken = taken_cells(sim);
     let mut crowding = Crowding::of(sim);
     let mut new: Vec<(Cell, Plant)> = Vec::new();
@@ -287,20 +298,32 @@ pub fn step(sim: &mut SimState, day: u64) {
         }
     }
     let rooting = WATER_PLANT_SPROUT_PER_DAY * growth;
-    let reach = 2 * crate::resources::WATER_PLANT_SPACING;
-    let alone = |lilies: &[u8], c: Cell| {
-        (c.1.saturating_sub(reach)..(c.1 + reach + 1).min(n)).all(|y| (c.0.saturating_sub(reach)..(c.0 + reach + 1).min(n)).all(|x| lilies[y * n + x] == 0))
+    let shore_root = SHORE_SPROUT_PER_DAY * growth;
+    let water_reach = 2 * crate::resources::WATER_PLANT_SPACING;
+    let alone = |grid: &[u8], c: Cell, r: usize| {
+        (c.1.saturating_sub(r)..(c.1 + r + 1).min(n)).all(|y| (c.0.saturating_sub(r)..(c.0 + r + 1).min(n)).all(|x| grid[y * n + x] == 0))
     };
     for y in 0..n {
         for x in 0..n {
             let c = (x, y);
-            if draw(sim.seed, day, y * n + x + (1 << 40)) >= rooting || taken.contains(&c) || !in_still_water(sim, c) || !alone(&crowding.water, c) {
+            if taken.contains(&c) {
                 continue;
             }
-            if let Some(p) = crate::plants::choose(flora(sim), draw(sim.seed, day, y * n + x + (1 << 41)), |p| p.aquatic() && suits(sim, p, c)) {
-                crowding.water[y * n + x] = 1;
-                taken.insert(c);
-                new.push((c, p));
+            if draw(sim.seed, day, y * n + x + (1 << 40)) < rooting && in_still_water(sim, c) && alone(&crowding.water, c, water_reach) {
+                if let Some(p) = crate::plants::choose(flora(sim), draw(sim.seed, day, y * n + x + (1 << 41)), |p| p.aquatic() && suits(sim, p, c)) {
+                    crowding.water[y * n + x] = 1;
+                    taken.insert(c);
+                    new.push((c, p));
+                }
+            } else if draw(sim.seed, day, y * n + x + (1 << 42)) < shore_root
+                && (is_shore(sim, c) || crate::forestry::moisture_at(sim, c) >= WET_MOISTURE)
+                && alone(&crowding.land, c, SEED_REACH)
+            {
+                if let Some(p) = crate::plants::choose(flora(sim), draw(sim.seed, day, y * n + x + (1 << 43)), |p| !p.aquatic() && suits(sim, p, c)) {
+                    crowding.land[y * n + x] = 1;
+                    taken.insert(c);
+                    new.push((c, p));
+                }
             }
         }
     }

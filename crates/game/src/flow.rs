@@ -15,6 +15,7 @@ pub enum Selection {
     Beaver(BeaverId),
     Tree(sim::resources::ResourceId),
     Site(sim::buildings::BuildingId),
+    Field(sim::fields::FieldId),
     Wolf(u32),
     Animal(u32),
 }
@@ -40,6 +41,7 @@ impl Selection {
             Selection::Cell(c) => 5 << 60 | ((c.0 as u64) << 20) | c.1 as u64,
             Selection::Wolf(id) => 6 << 60 | id as u64,
             Selection::Animal(id) => 7 << 60 | id as u64,
+            Selection::Field(id) => 8 << 60 | id.0,
         }
     }
 }

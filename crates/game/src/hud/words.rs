@@ -83,7 +83,7 @@ pub fn animal_doing(a: &sim::wildlife::Animal) -> (Icon, &'static str) {
         Doing::Wander => (Icon::Walk, "Wandering"),
         Doing::Feed { food, .. } | Doing::Digest { food, .. } => match food {
             Food::Plant(_) => (crate::hud::words::resource_icon(sim::resources::ResourceKind::food_plant(false)), "Eating a plant"),
-            Food::Seedling(_) => (crate::hud::words::good_icon(sim::buildings::Good::seedling()), "Eating a seedling"),
+            Food::Seedling(_) => (Icon::Seedling, "Eating a seedling"),
             Food::Pile(_) => (crate::hud::words::good_icon(sim::buildings::Good::food()), "Eating dropped food"),
         },
         Doing::Rest { .. } => (Icon::Idle, "Resting"),
@@ -214,4 +214,18 @@ pub fn job_icon(j: Job) -> Icon {
 
 pub fn full_name(s: &sim::SimState, id: sim::colony::BeaverId, name: &str) -> String {
     sim::deeds::full_name(s, id, name)
+}
+
+pub fn species_icon(sp: sim::fields::Species) -> Icon {
+    match sp {
+        sim::fields::Species::Tree(t) if t.row().look.evergreen => Icon::ViewForest,
+        sim::fields::Species::Tree(_) => Icon::Tree,
+        sim::fields::Species::Plant(p) if p.aquatic() => Icon::WaterPlant,
+        sim::fields::Species::Plant(_) => Icon::Plant,
+    }
+}
+
+pub fn species_color(sp: sim::fields::Species) -> Color {
+    let [r, g, b] = sp.colour();
+    Color::srgb(r, g, b)
 }

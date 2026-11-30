@@ -52,9 +52,12 @@ pub(super) fn undo_last(sim: &mut sim::SimState, hud: &mut HudState, sel: &mut S
 
 fn clean_removed_site(s: &sim::SimState, hud: &mut HudState, sel: &mut Selection, building: BuildingId) {
     if s.buildings.building(building).is_none() {
-        hud.pinned.retain(|p| *p != Selection::Site(building));
+        hud.pinned.retain(|p| *p != Selection::Site(building) && !matches!(p, Selection::Field(fid) if s.fields.get(*fid).is_none()));
         hud.dam_cells.clear();
-        if *sel == Selection::Site(building) {
+        if matches!(hud.tool, Tool::Field(_)) && sim::fields::completed_seedbeds(s).next().is_none() {
+            hud.set_tool(Tool::None);
+        }
+        if *sel == Selection::Site(building) || matches!(*sel, Selection::Field(fid) if s.fields.get(fid).is_none()) {
             *sel = Selection::None;
         }
     }
@@ -128,13 +131,7 @@ pub(super) fn button_actions(
                 hud.set_changed();
             }
             HudAction::Pick(kind) if s.unlocked(kind).is_err() => {}
-            HudAction::Pick(kind) => {
-                let t = Tool::of(kind);
-                let next = if hud.tool == t { Tool::None } else { t };
-                hud.set_tool(next);
-                if next != Tool::None { hud.build_cat = kind.category(); }
-                hud.select(&mut sel, Selection::None);
-            }
+            HudAction::Pick(kind) => hud.pick_building(kind, &mut sel),
             HudAction::BuildCategory(cat) => {
                 hud.build_cat = if hud.build_cat == Some(cat) { None } else { Some(cat) };
             }
@@ -153,7 +150,9 @@ pub(super) fn button_actions(
                     hud.swallow_click();
                     hud.dam_cells.clear();
                     hud.select(&mut sel, Selection::Site(dam));
-                    if let Some(mid) = sim::dams::dam(s, dam).and_then(|d| d.line().nth(d.line().count() / 2).map(|c| c.cell)) {
+                    let mid = sim::dams::dam(s, dam).and_then(|d| d.line().nth(d.line().count() / 2).map(|c| c.cell))
+                        .or_else(|| sim::canals::canal(s, dam).and_then(|k| k.route().nth(k.route().count() / 2).map(|c| c.cell)));
+                    if let Some(mid) = mid {
                         let (vx, vy) = crate::flow::world_cell(&s.height, orbit.target);
                         if (vx - mid.0 as f32).hypot(vy - mid.1 as f32) > 24.0 {
                             flow.focus = Some(cell_world(&s.height, (mid.0 as f32 + 0.5, mid.1 as f32 + 0.5)));
@@ -181,6 +180,12 @@ pub(super) fn button_actions(
                 }
             }
             HudAction::DamCell(c) => {
+                if let Some((id, o)) = hud.opening()
+                    && let Some(cell) = super::works::opening_cell(s, id, c)
+                {
+                    super::works::place_opening(s, &mut hud, id, cell, o, shift);
+                    continue;
+                }
                 match hud.dam_cells.iter().position(|x| *x == c) {
                     Some(i) => { hud.dam_cells.remove(i); }
                     None if shift => hud.dam_cells.push(c),
@@ -193,15 +198,23 @@ pub(super) fn button_actions(
                     hud.select(&mut sel, Selection::Site(id));
                 }
             }
+            HudAction::ToggleLenses => hud.lenses_open = !hud.lenses_open,
             HudAction::SetLens(l) => {
                 if hud.overlay.is_some() { hud.set_overlay(None); }
+                hud.lenses_open = false;
                 *lens = l;
                 hud.set_changed();
             }
             HudAction::PathsOnly(r) => {
                 hud.paths_only = if hud.paths_only == Some(r) { None } else { Some(r) };
             }
-            HudAction::Overlay(o) => hud.set_overlay(o),
+            HudAction::EcologyOnly(sp) => {
+                hud.ecology_only = if hud.ecology_only == Some(sp) { None } else { Some(sp) };
+            }
+            HudAction::Overlay(o) => {
+                if o.is_some() { hud.lenses_open = false; }
+                hud.set_overlay(o);
+            }
             HudAction::PageBack => hud.page_back(),
             HudAction::CloseWelcome => flow.welcome = false,
             HudAction::Kin(f) => hud.kin = f,
@@ -223,8 +236,8 @@ pub(super) fn button_actions(
                     }
                     NoticeAt::Pond(pid) => {
                         hud.selected_pond = pid;
-                        if let Some(info) = sim::ponds::list(s).into_iter().find(|p| p.id == pid) {
-                            flow.focus = Some(cell_world(&s.height, (info.center.0 as f32 + 0.5, info.center.1 as f32 + 0.5)));
+                        if let Some(c) = sim::ponds::pond_focus(s, pid) {
+                            flow.focus = Some(cell_world(&s.height, (c.0 as f32 + 0.5, c.1 as f32 + 0.5)));
                         }
                     }
                 }
@@ -255,17 +268,14 @@ pub(super) fn button_actions(
             HudAction::LedgerPond(p) => hud.ledger_pond = p,
             HudAction::ToggleEmptyLodges => hud.only_empty_lodges = !hud.only_empty_lodges,
             HudAction::WorksTab(wt) => hud.works_tab = wt,
+            HudAction::LodgeTab(lt) => hud.lodge_tab = lt,
+            HudAction::OpenLodge(id, lt) => {
+                hud.lodge_tab = lt;
+                hud.set_overlay(Some(Overlay::Ledger(LedgerView::lodge(id))));
+            }
             HudAction::ManagePond(pid) => {
                 hud.selected_pond = pid;
                 hud.set_overlay(Some(Overlay::Colony(ColonyTab::Ponds)));
-            }
-            HudAction::DrawPlantArea(id, sort) => {
-                let next = if hud.tool == Tool::PlantArea(id, sort) { Tool::None } else { Tool::PlantArea(id, sort) };
-                hud.set_tool(next);
-                if next != Tool::None {
-                    hud.swallow_click();
-                    hud.select(&mut sel, Selection::Site(id));
-                }
             }
             HudAction::OpenWorks(id) => {
                 hud.works_tab = match s.buildings.building(id) {
@@ -279,6 +289,18 @@ pub(super) fn button_actions(
             HudAction::OpenRafts => {
                 hud.works_tab = WorksTab::Rafts;
                 hud.set_overlay(Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Works))));
+            }
+            HudAction::StartField(species) => {
+                hud.set_overlay(None);
+                hud.build_cat = BuildingKind::field().category();
+                hud.set_tool(Tool::Field(species));
+                hud.swallow_click();
+            }
+            HudAction::RemoveField(field) => {
+                if cmd(s, &mut hud, sim::Command::RemoveField { field }) {
+                    hud.pinned.retain(|p| *p != Selection::Field(field));
+                    if *sel == Selection::Field(field) { hud.clear_selection(&mut sel); }
+                }
             }
             HudAction::Follow(id) => hud.follow = if hud.follow == Some(id) { None } else { Some(id) },
             HudAction::Badge(key) => hud.open_badge = if hud.open_badge.as_ref() == Some(&key) { None } else { Some(key) },

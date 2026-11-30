@@ -42,14 +42,24 @@ fn update_fog(
     mut commands: Commands,
     time: Res<Time>,
     sim: Res<Sim>,
+    season: Res<crate::terrain_render::Season>,
     mut state: ResMut<FogState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    sheets: Query<(Entity, &Mesh3d), With<FogSheet>>,
+    sheets: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>), With<FogSheet>>,
 ) {
     let _p = ::sim::prof::scope("game/update fog");
     if no_fog() {
         return;
+    }
+    let winter = crate::seasonal::snow(season.phase);
+    let tint = Color::srgb(1.0 + 0.28 * winter, 1.0 + 0.22 * winter, 1.0 + 0.55 * winter);
+    if season.is_changed() {
+        for (_, _, mat) in &sheets {
+            if let Some(mut m) = materials.get_mut(&mat.0) {
+                m.base_color = tint;
+            }
+        }
     }
     let now = time.elapsed_secs();
     let fresh = state.instance != Some(sim.0.instance);
@@ -60,13 +70,13 @@ fn update_fog(
     state.revision = sim.0.fog.revision;
     let mesh = fog_mesh(&sim.0);
     if fresh {
-        for (e, _) in &sheets {
+        for (e, _, _) in &sheets {
             commands.entity(e).despawn();
         }
-        let material = materials.add(StandardMaterial { base_color: Color::WHITE, unlit: true, alpha_mode: AlphaMode::Blend, double_sided: true, cull_mode: None, ..default() });
+        let material = materials.add(StandardMaterial { base_color: tint, unlit: true, alpha_mode: AlphaMode::Blend, double_sided: true, cull_mode: None, ..default() });
         commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material), Transform::IDENTITY, FogSheet, bevy::light::NotShadowCaster));
         state.instance = Some(sim.0.instance);
-    } else if let Some((_, m)) = sheets.iter().next() {
+    } else if let Some((_, m, _)) = sheets.iter().next() {
         if let Some(mut old) = meshes.get_mut(&m.0) {
             *old = mesh;
         }
@@ -94,11 +104,21 @@ fn fog_mesh(s: &sim::SimState) -> Mesh {
             uns_h[row + x] = u;
         }
     }
-    let (mut pos, mut nor, mut col) = (Vec::with_capacity(n * n), Vec::with_capacity(n * n), Vec::with_capacity(n * n));
+    let g = n + 2;
+    let (mut pos, mut nor, mut col) = (Vec::with_capacity(g * g), Vec::with_capacity(g * g), Vec::with_capacity(g * g));
     let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
     let (lr, lg, lb) = (lin(UNEXPLORED_COLOR[0]), lin(UNEXPLORED_COLOR[1]), lin(UNEXPLORED_COLOR[2]));
-    for y in 0..n {
-        for x in 0..n {
+    let apron = 340.0f32;
+    let coord = |k: usize, o: f32| match k {
+        0 => 0.5 * CELL_SIZE - o - apron,
+        k if k > n => (n as f32 - 0.5) * CELL_SIZE - o + apron,
+        k => (k as f32 - 0.5) * CELL_SIZE - o,
+    };
+    for gy in 0..g {
+        let y = gy.saturating_sub(1).min(n - 1);
+        for gx in 0..g {
+            let x = gx.saturating_sub(1).min(n - 1);
+            let outer = gx == 0 || gy == 0 || gx > n || gy > n;
             let (mut top, mut u) = (f32::MIN, 0.0f32);
             for dy in -3i32..=3 {
                 let cy = (y as i32 + dy).clamp(0, n as i32 - 1) as usize;
@@ -106,19 +126,19 @@ fn fog_mesh(s: &sim::SimState) -> Mesh {
                 top = top.max(top_h[i]);
                 u += uns_h[i];
             }
-            let t = (u / 49.0).clamp(0.0, 1.0);
-            let s = (t / 0.3).clamp(0.0, 1.0);
+            let s = if outer { 1.0 } else { ((u / 49.0).clamp(0.0, 1.0) / 0.55).clamp(0.0, 1.0) };
             let a = s * s * (3.0 - 2.0 * s) * DENSITY;
-            pos.push([(x as f32 + 0.5) * CELL_SIZE - ox, top + LIFT, (y as f32 + 0.5) * CELL_SIZE - oz]);
+            let m = if outer { 1.0 } else { 0.96 + 0.04 * ((x as f32 * 0.17).sin() * (y as f32 * 0.19).cos()) };
+            pos.push([coord(gx, ox), top + LIFT + 1.1 * s + if outer { 2.5 } else { 0.0 }, coord(gy, oz)]);
             nor.push([0.0, 1.0, 0.0]);
-            col.push([lr, lg, lb, a]);
+            col.push([lr * m, lg * m, lb * m, a]);
         }
     }
-    let mut idx = Vec::with_capacity((n - 1) * (n - 1) * 6);
-    for y in 0..n - 1 {
-        for x in 0..n - 1 {
-            let i = (y * n + x) as u32;
-            let (a, b, c, e) = (i, i + 1, i + n as u32, i + n as u32 + 1);
+    let mut idx = Vec::with_capacity((g - 1) * (g - 1) * 6);
+    for y in 0..g - 1 {
+        for x in 0..g - 1 {
+            let i = (y * g + x) as u32;
+            let (a, b, c, e) = (i, i + 1, i + g as u32, i + g as u32 + 1);
             idx.extend_from_slice(&[a, c, b, b, c, e]);
         }
     }
