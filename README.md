@@ -109,7 +109,7 @@ You are a beaver family that found its spot to start a colony. Water is your saf
 | **Field** | Freeform box, 4–80 cells | Planting labour | Seedbed | — | Open to Planters | Designates a plot for growing and tending a chosen tree or food-plant species with irrigation, mud-mixed soil, and tending bonuses. |
 | **Haul mound** | 2×2 on water | 10 Sticks, 3 Mud | Stick pile | — | 1 Hauler | Coordinates haulers to move and balance goods between stores within a pond. |
 | **Lookout** | 2×2 on water | 12 Sticks, 2 Mud | Lodge | — | 1 Sentry | Watch post where a Sentry spots wolves from far away and warns nearby beavers. |
-| **Raft landing** | 3×3 on water | 22 Sticks, 6 Mud | Haul mound | 120 of each good, 2 Rafts | 2 Rafters | Launches log rafts so Rafters can carry bulk loads across deep connected water and locks. |
+| **Raft landing** | 3×3 on water | 22 Sticks, 6 Mud | Haul mound | 120 of each good, 1 Raft | 1 Rafter | Launches a log raft so a Rafter can carry bulk loads across deep connected water and locks. |
 
 ### Waterworks Upgrades
 

@@ -1,7 +1,6 @@
 mod deposits;
 mod effects;
 mod fields;
-mod gallery;
 mod islands;
 mod meshgen;
 mod models;
@@ -17,7 +16,6 @@ mod wildlife;
 mod wolf;
 
 use crate::camera::MainCamera;
-use crate::cli::Cli;
 use crate::seasonal::smooth;
 use bevy::prelude::*;
 use meshgen::build_mesh;
@@ -25,13 +23,11 @@ use models::Season;
 use scene::*;
 use std::collections::HashMap;
 
-pub use scene::lodge_view;
 pub use wolf::{AlarmSlaps, WolfDrawn};
 
 const BEAVER_NEAR: f32 = 260.0;
 const TREE_LOD0: f32 = 220.0;
 const TREE_LOD1: f32 = 480.0;
-const SCREENSHOT_CLOCK: f32 = 31.0;
 const LOAD_LOOK: f32 = 1.5;
 const SNAP_JUMP: f32 = 3.0;
 const STRIDE: f32 = 0.42;
@@ -58,22 +54,21 @@ impl Plugin for EntitiesRenderPlugin {
             .init_resource::<effects::PuffMesh>()
             .init_resource::<CanopyView>()
             .init_resource::<BeaverDrawn>()
+            .init_resource::<raft_landing::ActiveLocks>()
             .add_plugins((wolf::WolfPlugin, wildlife::WildlifePlugin, portrait::PortraitPlugin))
             .add_systems(Startup, (init_models, raft_landing::init_raft_landing_meshes))
-            .add_systems(Update, gallery::show_welcome)
             .add_systems(
                 Update,
                 (
-                    update_clock, sim_sync::sync_sim_beavers, sim_sync::sync_bodies,
+                    update_clock, raft_landing::sync_locks, raft_landing::animate_locks,
+                    sim_sync::sync_sim_beavers, sim_sync::sync_bodies,
                     sim_sync::sync_sim_resources, sim_sync::sync_sim_buildings, sim_sync::sync_sim_dams,
                     sim_sync::sync_dam_ghosts, sim_sync::sync_ground_goods, fields::sync_sim_fields,
-                    gallery::spawn_gallery, gallery::shuffle_gallery, gallery::select_home, gallery::select_debug,
-                    attach_rigs, animate_beavers, canopy_key, update_tree_lod, update_structure_lod, sway_trees, topple_trees,
+                    attach_rigs, animate_beavers, raft_landing::sync_rafts, canopy_key, update_tree_lod, update_structure_lod, sway_trees, topple_trees,
                 ).chain().after(crate::terrain_render::update_season),
             )
             .add_systems(Update, (effects::grow, effects::puffs, effects::falls).chain().after(topple_trees))
-            .add_systems(Update, (update_plant_season, hide_flora_under_ecology).chain().after(update_tree_lod))
-            .add_systems(Update, (raft_landing::sync_locks, raft_landing::sync_rafts, raft_landing::animate_locks).chain().after(sim_sync::sync_sim_dams));
+            .add_systems(Update, (update_plant_season, hide_flora_under_ecology).chain().after(update_tree_lod));
     }
 }
 
@@ -90,9 +85,8 @@ impl BeaverDrawn {
 #[derive(Resource, Default)]
 pub(crate) struct TailSlapTimes(pub HashMap<u64, f32>);
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub(crate) struct CanopyView(pub bool);
-impl Default for CanopyView { fn default() -> Self { Self(std::env::var_os("BC_CUTAWAY").is_some()) } }
 
 fn canopy_key(keys: Res<ButtonInput<KeyCode>>, menu: Option<Res<crate::hud::MenuOpen>>, mut view: ResMut<CanopyView>) {
     if !menu.is_some_and(|m| m.0) && keys.just_pressed(KeyCode::F8) { view.0 = !view.0; }
@@ -126,7 +120,6 @@ struct Models {
     loads: Vec<Handle<Mesh>>,
     paw_loads: Vec<Handle<Mesh>>,
     heaps: Vec<Handle<Mesh>>,
-    supplies: Handle<Mesh>,
     felled: HashMap<(sim::trees::Tree, Season, u8, bool, bool), Handle<Mesh>>,
     plants: Vec<Handle<Mesh>>,
     pebble_heaps: Vec<Handle<Mesh>>,
@@ -295,7 +288,6 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
         loads: sim::buildings::Good::all().map(|g| meshes.add(models::load_mesh(g))).collect(),
         paw_loads: sim::buildings::Good::all().map(|g| meshes.add(models::paw_load_mesh(g))).collect(),
         heaps: sim::buildings::Good::all().map(|g| meshes.add(models::heap_mesh(g))).collect(),
-        supplies: meshes.add(models::supplies_mesh()),
         felled: HashMap::new(),
         plants: sim::plants::Plant::all().flat_map(|p| Season::all().map(move |s| (p, s))).map(|(p, s)| meshes.add(plants::plant_mesh(p, s))).collect(),
         pebble_heaps: (1..=4).map(|q| meshes.add(deposits::pebble_heap_mesh(q))).collect(),
@@ -311,13 +303,7 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     });
 }
 
-fn update_clock(time: Res<Time>, cli: Res<Cli>, sim_clock: Option<Res<crate::sim_driver::SimClock>>, mut clock: ResMut<RenderClock>) {
-    let frozen = cli.screenshot.is_some() && std::env::var_os("BC_BURST").is_none() && std::env::var_os("BC_GALLERY").is_none();
-    if frozen {
-        clock.0 = std::env::var("BC_CLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(SCREENSHOT_CLOCK);
-        clock.1 = 0.0;
-        return;
-    }
+fn update_clock(time: Res<Time>, sim_clock: Option<Res<crate::sim_driver::SimClock>>, mut clock: ResMut<RenderClock>) {
     let (paused, mul) = sim_clock.as_ref().map_or((false, 1.0), |c| (c.paused, c.speed.multiplier().sqrt().clamp(1.0, 2.5)));
     let dt = if paused { 0.0 } else { time.delta_secs().min(0.1) * mul };
     clock.1 = dt;
@@ -884,8 +870,7 @@ fn animate_beavers(
     mut parts: Query<&mut Transform, Without<BeaverRig>>, mut vis: Query<&mut Visibility, Without<BeaverRig>>,
     mut meshes: Query<&mut Mesh3d, Without<BeaverRig>>, mut mats: Query<&mut MeshMaterial3d<StandardMaterial>, Without<BeaverRig>>,
 ) {
-    let _p = ::sim::prof::scope("game/animate beavers");
-    let Some(models) = models else { return };
+    let Some(models) = models else { return; };
     let (cam_pos, anim_dt, t) = (cam.iter().next().map(|c| c.translation()), clock.1, clock.0);
     let smoothing = sim_clock.as_ref().map_or(1.0, |c| c.speed.smoothing());
     let (turn, ease) = (crate::sim_driver::ease_k(anim_dt, 8.0, smoothing), 1.0 - (-anim_dt * 6.0).exp());
@@ -1053,24 +1038,39 @@ fn season_at_pos(pos: Vec3, phase: f32) -> Season {
     Season::at(phase + offset / Season::COUNT as f32)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_tree_lod(
     season: Res<crate::terrain_render::Season>, canopy: Res<CanopyView>, models: Option<Res<Models>>,
     cam: Query<&GlobalTransform, With<MainCamera>>, sim: Res<crate::state::Sim>, hud: Option<Res<crate::hud::HudState>>,
     hover: Option<Res<crate::hud::Hover>>, selection: Option<Res<crate::flow::Selection>>,
-    mut trees: Query<(&Transform, &mut TreeLod, &mut Mesh3d)>,
+    mut last: Local<Option<(IVec3, u32, bool, Option<IVec3>, Option<IVec3>)>>,
+    mut trees: ParamSet<(Query<(), Added<TreeLod>>, Query<(&Transform, &mut TreeLod, &mut Mesh3d)>)>,
 ) {
-    let _p = ::sim::prof::scope("game/update tree lod");
-    let (Some(models), Some(cam)) = (models, cam.iter().next()) else { return };
+    let (Some(models), Some(cam)) = (models, cam.iter().next()) else { return; };
     let (c, l0, l1) = (cam.translation(), TREE_LOD0 * TREE_LOD0, TREE_LOD1 * TREE_LOD1);
     let mut clear = Vec::new();
+    let mut clear0 = None;
+    let mut clear1 = None;
     if let Some(crate::flow::Selection::Site(id)) = selection.as_deref().copied() {
-        if let Some(b) = sim.0.buildings.building(id) { clear.push(crate::flow::cell_world(&sim.0.height, (b.pos.0 as f32 + 0.5, b.pos.1 as f32 + 0.5))); }
+        if let Some(b) = sim.0.buildings.building(id) {
+            let p = crate::flow::cell_world(&sim.0.height, (b.pos.0 as f32 + 0.5, b.pos.1 as f32 + 0.5));
+            clear.push(p);
+            clear0 = Some((p * 2.0).as_ivec3());
+        }
     }
-    if !sim.0.is_running() || hud.as_ref().is_some_and(|h| h.tool != crate::hud::Tool::None) {
-        if let Some(cell) = hover.and_then(|h| h.cell()) { clear.push(crate::flow::cell_world(&sim.0.height, (cell.0 as f32 + 0.5, cell.1 as f32 + 0.5))); }
+    if hud.as_ref().is_some_and(|h| h.tool != crate::hud::Tool::None) {
+        if let Some(cell) = hover.and_then(|h| h.cell()) {
+            let p = crate::flow::cell_world(&sim.0.height, (cell.0 as f32 + 0.5, cell.1 as f32 + 0.5));
+            clear.push(p);
+            clear1 = Some((p * 2.0).as_ivec3());
+        }
     }
-    for (t, mut lod, mut mesh) in &mut trees {
+    let sig = ((c * 0.5).floor().as_ivec3(), (season.phase * 120.0) as u32, canopy.0, clear0, clear1);
+    if *last == Some(sig) && trees.p0().is_empty() {
+        return;
+    }
+    *last = Some(sig);
+    for (t, mut lod, mut mesh) in &mut trees.p1() {
         let d2 = t.translation.distance_squared(c);
         let want = if d2 < l0 { 0 } else if d2 < l1 { 1 } else { 2 };
         let tree_season = season_at_pos(t.translation, season.phase);
@@ -1088,15 +1088,25 @@ fn update_tree_lod(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn update_structure_lod(
     models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
     cam: Query<&GlobalTransform, With<MainCamera>>,
-    mut buildings: Query<(&Transform, &mut BuildingLod, &mut Mesh3d), Without<DamLod>>,
-    mut dams: Query<(&Transform, &mut DamLod, &mut Mesh3d), Without<BuildingLod>>,
+    mut last_cam: Local<Option<IVec3>>,
+    mut set: ParamSet<(
+        Query<(), Or<(Added<BuildingLod>, Added<DamLod>)>>,
+        Query<(&Transform, &mut BuildingLod, &mut Mesh3d), Without<DamLod>>,
+        Query<(&Transform, &mut DamLod, &mut Mesh3d), Without<BuildingLod>>,
+    )>,
 ) {
     let (Some(mut models), Some(cam)) = (models, cam.iter().next()) else { return };
     let (c, d2_lim) = (cam.translation(), BEAVER_NEAR * BEAVER_NEAR);
-    for (t, mut lod, mut mesh) in &mut buildings {
+    let cam_q = (c * 0.5).floor().as_ivec3();
+    if *last_cam == Some(cam_q) && set.p0().is_empty() {
+        return;
+    }
+    *last_cam = Some(cam_q);
+    for (t, mut lod, mut mesh) in &mut set.p1() {
         let want = t.translation.distance_squared(c) >= d2_lim;
         if want != lod.far {
             lod.far = want;
@@ -1105,7 +1115,7 @@ fn update_structure_lod(
                 .clone();
         }
     }
-    for (t, mut lod, mut mesh) in &mut dams {
+    for (t, mut lod, mut mesh) in &mut set.p2() {
         let want = t.translation.distance_squared(c) >= d2_lim;
         if want != lod.far {
             lod.far = want;
@@ -1119,11 +1129,17 @@ fn update_structure_lod(
 #[allow(clippy::type_complexity)]
 fn update_plant_season(
     season: Res<crate::terrain_render::Season>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
+    mut last_phase: Local<Option<u32>>,
     mut plants: Query<(&Transform, &mut PlantLook, &mut Mesh3d), (Without<FelledLook>, Without<SnagLook>)>,
     mut felled: Query<(&Transform, &mut FelledLook, &mut Mesh3d, Option<&mut FelledHidden>), Without<SnagLook>>,
     mut snags: Query<(&mut SnagLook, &mut Mesh3d), (Without<PlantLook>, Without<FelledLook>)>,
 ) {
+    let bucket = (season.phase * 120.0) as u32;
+    if *last_phase == Some(bucket) {
+        return;
+    }
     let Some(mut models) = models else { return };
+    *last_phase = Some(bucket);
     let winter = models::season_band(season.phase) == 2;
     for (t, mut look, mut mesh) in &mut plants {
         let s = season_at_pos(t.translation, season.phase);
@@ -1151,9 +1167,16 @@ fn update_plant_season(
 #[allow(clippy::type_complexity)]
 fn hide_flora_under_ecology(
     active: Option<Res<crate::hud::ActiveLens>>,
+    added: Query<(), Or<(Added<TreeLod>, Added<PlantLook>, Added<SnagLook>, Added<FelledLook>)>>,
+    mut last: Local<Option<bool>>,
     mut q: Query<&mut Visibility, Or<(With<TreeLod>, With<PlantLook>, With<SnagLook>, With<FelledLook>)>>,
 ) {
-    let want = if active.is_some_and(|l| l.0 == crate::hud::MapLens::Ecology) { Visibility::Hidden } else { Visibility::Inherited };
+    let hide = active.is_some_and(|l| l.0 == crate::hud::MapLens::Ecology);
+    if *last == Some(hide) && added.is_empty() {
+        return;
+    }
+    *last = Some(hide);
+    let want = if hide { Visibility::Hidden } else { Visibility::Inherited };
     for mut v in &mut q {
         v.set_if_neq(want);
     }
@@ -1192,28 +1215,33 @@ fn sway_trees(
     mut trees: Query<(&mut Transform, &TreeLod, &Sway), Without<PlantLook>>,
     mut plants: Query<(&mut Transform, &PlantLook), Without<TreeLod>>,
 ) {
-    let t = clock.0;
-    let wind = (0.45 + 1.15 * sim.0.water.sky.at(sim.0.time_days).wind.clamp(0.0, 2.2)).min(2.6);
-    let cam_pos = cam.iter().next().map(|c| c.translation());
-    for (mut tr, lod, base) in &mut trees {
-        let fade = if lod.lod == 0 && !lod.cutaway {
-            cam_pos.map_or(1.0, |c| 1.0 - smooth(TREE_LOD0 * 0.78, TREE_LOD0, tr.translation.distance(c)))
-        } else { 0.0 };
-        let want = if fade > 0.001 {
-            let p = tr.translation;
-            let ph = p.x * 0.21 + p.z * 0.13;
-            let gust = wind * fade * (1.0 + 0.65 * (t * 0.45 - p.x * 0.04 - p.z * 0.025).sin().max(-0.5));
-            Quat::from_rotation_z(0.022 * gust * ((t * 1.1 + ph).sin() + 0.35 * (t * 2.6 + ph * 1.7).sin()))
-                * Quat::from_rotation_x(0.011 * gust * (t * 0.9 + ph * 1.3).cos()) * base.0
-        } else { base.0 };
-        if tr.rotation != want { tr.rotation = want; }
+    if clock.1 == 0.0 {
+        return;
     }
-    let Some(c) = cam_pos else { return };
-    let lim2 = 85.0 * 85.0;
+    let t = clock.0;
+    let wind = (0.45 + 1.15 * sim.0.weather_now().wind.clamp(0.0, 2.2)).min(2.6);
+    let Some(c) = cam.iter().next().map(|c| c.translation()) else { return };
+    const SWAY_RADIUS: f32 = 95.0;
+    let sway_lim2 = SWAY_RADIUS * SWAY_RADIUS;
+    let sway_fade0 = (SWAY_RADIUS * 0.72) * (SWAY_RADIUS * 0.72);
+    for (mut tr, lod, base) in &mut trees {
+        let d2 = tr.translation.distance_squared(c);
+        if d2 >= sway_lim2 || lod.lod != 0 || lod.cutaway {
+            if tr.rotation != base.0 { tr.rotation = base.0; }
+            continue;
+        }
+        let fade = 1.0 - smooth(sway_fade0, sway_lim2, d2);
+        let p = tr.translation;
+        let ph = p.x * 0.21 + p.z * 0.13;
+        let gust = wind * fade * (1.0 + 0.65 * (t * 0.45 - p.x * 0.04 - p.z * 0.025).sin().max(-0.5));
+        tr.rotation = Quat::from_rotation_z(0.022 * gust * ((t * 1.1 + ph).sin() + 0.35 * (t * 2.6 + ph * 1.7).sin()))
+            * Quat::from_rotation_x(0.011 * gust * (t * 0.9 + ph * 1.3).cos()) * base.0;
+    }
+    let lim2 = 70.0 * 70.0;
     for (mut tr, pl) in &mut plants {
         let d2 = tr.translation.distance_squared(c);
         if d2 > lim2 { continue; }
-        let fade = 1.0 - smooth(65.0 * 65.0, lim2, d2);
+        let fade = 1.0 - smooth(50.0 * 50.0, lim2, d2);
         let p = tr.translation;
         let ph = p.x * 0.43 + p.z * 0.31;
         if pl.plant.aquatic() {

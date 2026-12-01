@@ -198,8 +198,11 @@ fn floor(s: &sim::SimState, p: Vec3) -> f32 {
 fn things_near(s: &sim::SimState, at: (usize, usize)) -> std::collections::HashMap<(usize, usize), f32> {
 
     let near = |c: (usize, usize)| c.0.abs_diff(at.0) <= 4 && c.1.abs_diff(at.1) <= 4;
+    let max_c = s.world.size.saturating_sub(1);
+    let lo = (at.0.saturating_sub(4), at.1.saturating_sub(4));
+    let hi = ((at.0 + 4).min(max_c), (at.1 + 4).min(max_c));
     let mut out = std::collections::HashMap::new();
-    for r in s.resources.items().iter().filter(|r| near(r.cell)) {
+    for r in s.resources.in_area(lo, hi) {
         let h = match r.kind {
             k if k.is_tree() && r.has_yield() => 4.0,
             k if k.is_felled() => 0.9,

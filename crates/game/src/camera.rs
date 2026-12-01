@@ -31,21 +31,6 @@ impl OrbitCamera {
     }
 }
 
-pub fn preset(name: &str) -> Option<OrbitCamera> {
-    let target = Vec3::new(0.0, 6.0, 0.0);
-    let (yaw, pitch, distance) = match name {
-        "iso" => (0.8, 0.7, 150.0),
-        "iso-close" => (0.8, 0.7, 55.0),
-        "iso-wide" => (0.8, 0.7, 150.0),
-        "top" => (0.0, 1.5, 170.0),
-        "low" => (0.5, 0.25, 110.0),
-        "lodge" => (0.0, 0.55, 32.0),
-        "pond" => (0.6, 1.2, 24.0),
-        _ => return None,
-    };
-    Some(OrbitCamera { target, yaw, pitch, distance })
-}
-
 #[derive(Component)]
 pub struct MainCamera;
 
@@ -53,22 +38,10 @@ pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
-        let name = app.world().resource::<crate::cli::Cli>().cam.clone();
-        let mut orbit = preset(&name).expect("preset validated by Cli::parse");
-        if name == "lodge" {
-            let (target, yaw) = crate::entities_render::lodge_view(&app.world().resource::<crate::state::Sim>().0);
-            orbit.target = target;
-            orbit.yaw = yaw;
-        }
-        if name == "pond" {
-            if let Some(target) = crate::water_render::pond_view(&app.world().resource::<crate::state::Sim>().0) {
-                orbit.target = target;
-            }
-        }
-        app.insert_resource(orbit)
+        app.insert_resource(OrbitCamera { target: Vec3::new(0.0, 6.0, 0.0), yaw: 0.8, pitch: 0.7, distance: 150.0 })
             .insert_resource(ClearColor(Color::srgb(0.55, 0.75, 0.92)))
             .add_systems(Startup, spawn_camera)
-            .add_systems(Update, (camera_at_cell, apply_orbit).chain());
+            .add_systems(Update, apply_orbit);
     }
 
     fn finish(&self, app: &mut App) {
@@ -79,22 +52,6 @@ impl Plugin for CameraPlugin {
 }
 
 const SUN_SHADOWS: bool = true;
-
-fn camera_at_cell(sim: Res<crate::state::Sim>, mut orbit: ResMut<OrbitCamera>, spec: Local<Option<Option<Vec<f32>>>>) {
-    let mut spec = spec;
-    let p = spec.get_or_insert_with(|| {
-        std::env::var("BC_CAM_AT").ok().map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect::<Vec<f32>>()).filter(|p| p.len() >= 2)
-    });
-    let Some(p) = p else { return };
-    let s = &sim.0;
-    let (x, y) = (p[0] as i32, p[1] as i32);
-    let (wx, wz) = crate::terrain_render::world_pos(s, x, y);
-    let h = s.height.get(x.max(0) as usize, y.max(0) as usize).copied().unwrap_or(0.0);
-    orbit.target = Vec3::new(wx, h, wz);
-    orbit.distance = p.get(2).copied().unwrap_or(orbit.distance);
-    orbit.yaw = p.get(3).copied().unwrap_or(orbit.yaw);
-    orbit.pitch = p.get(4).copied().unwrap_or(orbit.pitch);
-}
 
 fn spawn_camera(mut commands: Commands, orbit: Res<OrbitCamera>) {
     commands.spawn((
@@ -107,7 +64,7 @@ fn spawn_camera(mut commands: Commands, orbit: Res<OrbitCamera>) {
         MainCamera,
     ));
     commands.spawn((
-        DirectionalLight { illuminance: 5_200.0, shadow_maps_enabled: SUN_SHADOWS && std::env::var_os("BC_NO_SUN_SHADOWS").is_none(), ..default() },
+        DirectionalLight { illuminance: 5_200.0, shadow_maps_enabled: SUN_SHADOWS, ..default() },
         CascadeShadowConfigBuilder { num_cascades: 3, minimum_distance: 1.0, maximum_distance: 260.0, first_cascade_far_bound: 45.0, overlap_proportion: 0.3 }.build(),
         Transform::from_xyz(-70.0, 90.0, -45.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));

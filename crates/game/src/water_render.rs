@@ -115,22 +115,27 @@ fn update_water_style(
     season: Res<Season>,
     water: Res<WaterChunks>,
     mut materials: ResMut<Assets<WaterMaterial>>,
-    mut last: Local<Option<u32>>,
+    mut last: Local<Option<(u32, u32)>>,
     mut flow_t: Local<f32>,
 ) {
     let paused = clock.as_ref().is_some_and(|c| c.paused);
     if !paused {
         *flow_t = (*flow_t + time.delta_secs()).rem_euclid(10_000.0);
     }
-    let now = sim.0.water.sky.at(sim.0.time_days);
+    let now = sim.0.weather_now();
     let falling = ((now.rain + now.snow) * 1000.0 / 20.0).clamp(0.0, 1.0);
     let overcast = (now.cloud * 0.75 + falling * 0.25).clamp(0.0, 1.0);
     let bucket = (season.phase * 400.0) as u32;
+    let overcast_q = (overcast * 256.0) as u32;
+    if paused && *last == Some((bucket, overcast_q)) {
+        return;
+    }
     if let Some(mut m) = materials.get_mut(&water.material) {
-        if *last != Some(bucket) {
-            *last = Some(bucket);
+        if last.map(|(b, _)| b) != Some(bucket) {
+            *last = Some((bucket, overcast_q));
             m.extension = style_for(&Palette::at(season.phase), *flow_t, overcast);
         } else {
+            *last = Some((bucket, overcast_q));
             m.extension.shallow.w = overcast;
             if !paused {
                 m.extension.look.w = *flow_t;
@@ -139,8 +144,17 @@ fn update_water_style(
     }
 }
 
-fn hide_water_under_lens(active: Option<Res<crate::hud::ActiveLens>>, mut q: Query<&mut Visibility, With<WaterSurface>>) {
+fn hide_water_under_lens(
+    active: Option<Res<crate::hud::ActiveLens>>,
+    added: Query<(), Added<WaterSurface>>,
+    mut last: Local<Option<bool>>,
+    mut q: Query<&mut Visibility, With<WaterSurface>>,
+) {
     let hide = active.is_some_and(|l| matches!(l.0, crate::hud::MapLens::Water | crate::hud::MapLens::Rafts | crate::hud::MapLens::Ecology));
+    if *last == Some(hide) && added.is_empty() {
+        return;
+    }
+    *last = Some(hide);
     let want = if hide { Visibility::Hidden } else { Visibility::Inherited };
     for mut v in &mut q {
         v.set_if_neq(want);
@@ -476,53 +490,10 @@ pub fn build_water_mesh(s: &SimState, cx: usize, cy: usize, step: usize) -> Opti
     )
 }
 
-pub fn pond_view(s: &SimState) -> Option<Vec3> {
-    let g = &s.world.pond;
-    let (w, h) = (g.width(), g.height());
-    let is_pond = |x: usize, y: usize| g.get(x, y).copied().unwrap_or(false);
-    let mut seeds: Vec<(usize, usize)> = Vec::new();
-    for y in 0..h {
-        for x in 0..w {
-            if is_pond(x, y) && !seeds.iter().any(|&(sx, sy)| sx.abs_diff(x) + sy.abs_diff(y) < 12) {
-                seeds.push((x, y));
-            }
-        }
-    }
-    let (cxm, cym) = (w as f32 / 2.0, h as f32 / 2.0);
-    let (fx, fy) = seeds
-        .iter()
-        .map(|&(px, py)| {
-            let (mut sx, mut sy, mut c) = (0.0, 0.0, 0.0);
-            for y in py.saturating_sub(10)..(py + 11).min(h) {
-                for x in px.saturating_sub(10)..(px + 11).min(w) {
-                    if is_pond(x, y) {
-                        sx += x as f32;
-                        sy += y as f32;
-                        c += 1.0;
-                    }
-                }
-            }
-            let (fx, fy) = ((sx / c).round() as i32, (sy / c).round() as i32);
-            let mut veg = 0.0;
-            for dy in -8..=8 {
-                for dx in -8..=8 {
-                    veg += at(&s.forestry.vegetation, fx + dx, fy + dy).clamp(0.0, 1.0);
-                }
-            }
-            let centre = ((fx as f32 - cxm).powi(2) + (fy as f32 - cym).powi(2)).sqrt() / w as f32;
-            (veg + centre * 40.0, fx, fy)
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, x, y)| (x, y))?;
-    let (wx, wz) = world_pos(s, fx, fy);
-    Some(Vec3::new(wx, at(&s.height, fx, fy) + at(&s.water.depth, fx, fy), wz))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn update_water_chunks(
     mut commands: Commands,
     sim: Res<Sim>,
-    active: Option<Res<crate::hud::ActiveLens>>,
     mut water: ResMut<WaterChunks>,
     mut meshes: ResMut<Assets<Mesh>>,
     cam: Query<&Transform, With<MainCamera>>,
@@ -531,7 +502,6 @@ fn update_water_chunks(
     mut backlog: ResMut<MeshBacklog>,
     mut settled: Local<Option<[(u64, u64); 9]>>,
 ) {
-    let _p = ::sim::prof::scope("game/update water chunks");
     backlog.water = true;
     let Some(campos) = cam.iter().next().map(|t| t.translation) else { return };
     let (cols, rows) = chunk_dims(&sim.0);
@@ -549,9 +519,9 @@ fn update_water_chunks(
     let started = std::time::Instant::now();
     let n_chunks = cols * rows;
     let mut rebuilt = false;
-    let lens = active.map_or(0, |l| l.0.code());
-    let view = (lens, (s.fog.revision & 0xffff_ffff) as u32);
-    let stamps = crate::terrain_render::water_stamps(s);
+    let view = (0u8, (s.fog.revision & 0xffff_ffff) as u32);
+    let locks = crate::terrain_render::locks_hash(s);
+    let stamps = crate::terrain_render::water_stamps(s, locks);
     let still = *settled == Some(stamps);
     for k in 0..n_chunks {
         let idx = (*cursor + k) % n_chunks;
@@ -559,7 +529,7 @@ fn update_water_chunks(
         let slot = &mut water.slots[idx];
         let stamp = match slot.seen {
             Some((stamp, _)) if still => stamp,
-            _ => crate::terrain_render::water_stamp(s, cx, cy),
+            _ => crate::terrain_render::water_stamp(s, cx, cy, locks),
         };
         if slot.seen.map(|seen| seen.0) != Some(stamp) {
             slot.wet = crate::terrain_render::wet_ground(s, cx, cy);
@@ -569,21 +539,18 @@ fn update_water_chunks(
         if known && slot.step == step {
             continue;
         }
-        let hash = if known { slot.hash } else { region_hash(s, cx, cy, WATER_PAD, 0, false, lens).max(1) };
+        if budget == 0 || (k > 0 && started.elapsed().as_secs_f32() > WATER_REBUILD_BUDGET_S) {
+            *cursor = idx;
+            return;
+        }
+        let hash = if known { slot.hash } else { region_hash(s, cx, cy, WATER_PAD, 0, false).max(1) };
         if slot.hash == hash && slot.step == step {
             slot.seen = Some((stamp, view));
             continue;
         }
-        if budget == 0 || started.elapsed().as_secs_f32() > WATER_REBUILD_BUDGET_S {
-            *cursor = idx;
-            return;
-        }
         budget -= 1;
         rebuilt = true;
-        MESH_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let built = std::time::Instant::now();
         let mesh = build_water_mesh(s, cx, cy, step);
-        crate::perf::WATER_MESH_NS.fetch_add(built.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let material = water.material.clone();
         let slot = &mut water.slots[idx];
         (slot.hash, slot.step, slot.seen) = (hash, step, Some((stamp, view)));

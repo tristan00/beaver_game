@@ -334,8 +334,7 @@ fn eat(sim: &mut SimState, wl: &mut Wildlife, food: Food, amount: f32) -> f32 {
         Food::Plant(id) => sim.resources.take(id, amount).map_or(0.0, |(_, g)| g),
         Food::Pile(id) => sim.work.piles.take(id, amount),
         Food::Seedling(id) => {
-            if let Some(r) = sim.resources.get(id) {
-                crate::resources::note("GONE", r, format_args!("why=eaten by wildlife"));
+            if sim.resources.get(id).is_some() {
                 sim.resources.keep(|r| r.id != id);
                 wl.seedlings_eaten += 1;
             }

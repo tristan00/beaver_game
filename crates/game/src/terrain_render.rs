@@ -1,14 +1,12 @@
 use crate::camera::MainCamera;
 use crate::state::Sim;
-use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
+use bevy::image::{ImageSampler, ImageSamplerDescriptor};
 use bevy::mesh::Indices;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
-use bevy::render::render_resource::AsBindGroup;
+use bevy::render::render_resource::{AsBindGroup, Extent3d, PrimitiveTopology, TextureDimension, TextureFormat};
 use bevy::shader::ShaderRef;
-use bevy::render::render_resource::PrimitiveTopology;
-use bevy::window::PresentMode;
 use sim::SimState;
 
 pub const CELL_SIZE: f32 = 1.0;
@@ -21,6 +19,9 @@ pub struct TerrainRenderPlugin;
 
 #[derive(Component)]
 pub struct Terrain;
+
+#[derive(Component)]
+pub struct TerrainDetail;
 
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct Season {
@@ -41,10 +42,11 @@ impl Plugin for TerrainRenderPlugin {
         app.insert_resource(Season { phase: start })
             .init_resource::<TerrainChunks>()
             .init_resource::<EcologyField>()
+            .init_resource::<LensOverlay>()
             .init_resource::<MeshBacklog>()
             .add_systems(Startup, spawn_terrain)
             .add_systems(Update, (update_season, update_sky_and_light, update_terrain_chunks).chain().after(crate::sim_driver::step_sim))
-            .add_systems(Update, frame_log);
+            .add_systems(Update, update_lens_overlay.after(update_terrain_chunks).after(crate::hud::HudSet));
     }
 }
 
@@ -165,8 +167,8 @@ pub fn at(g: &sim::Grid<f32>, x: i32, y: i32) -> f32 {
     g.as_slice()[y * g.width() + x]
 }
 
-pub fn region_hash(s: &SimState, cx: usize, cy: usize, pad: i32, extra: u64, with_veg: bool, lens: u8) -> u64 {
-    let extra = extra ^ ((lens as u64) << 48) ^ locks_hash(s);
+pub fn region_hash(s: &SimState, cx: usize, cy: usize, pad: i32, extra: u64, with_veg: bool) -> u64 {
+    let extra = extra ^ locks_hash(s);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ extra.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let (x0, y0) = ((cx * CHUNK) as i32 - pad, (cy * CHUNK) as i32 - pad);
     let n = CHUNK as i32 + 2 * pad;
@@ -175,13 +177,6 @@ pub fn region_hash(s: &SimState, cx: usize, cy: usize, pad: i32, extra: u64, wit
             let d = at(&s.water.depth, x, y);
             let dq = if !with_veg {
                 (d * 500.0).round() as i32
-            } else if lens == WATER_LENS || lens == RAFT_LENS {
-                let extra_q = if lens == RAFT_LENS {
-                    let cx = x.clamp(0, s.height.width() as i32 - 1) as usize;
-                    let cy = y.clamp(0, s.height.height() as i32 - 1) as usize;
-                    sim::raft_landing::water_class(s, (cx, cy)) as i32
-                } else { 0 };
-                sim::water::shore_step(d) as i32 | (water_band(d) as i32) << 4 | (extra_q << 8)
             } else {
                 sim::water::shore_step(d) as i32
             };
@@ -250,22 +245,20 @@ pub(crate) fn locks_hash(s: &SimState) -> u64 {
     h
 }
 
-fn ground_stamp(s: &SimState, cx: usize, cy: usize, lens: u8) -> u64 {
-    let h = fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.shore, s.forestry.vegetation, s.water.riverbed, s.water.canal), locks_hash(s));
-    if lens == WATER_LENS || lens == RAFT_LENS { fold(h, stamp_near!(cx, cy, s.water.depth, s.water.ice)) } else { h }
+fn ground_stamp(s: &SimState, cx: usize, cy: usize, locks: u64) -> u64 {
+    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.shore, s.forestry.vegetation, s.water.riverbed, s.water.canal), locks)
 }
 
-fn ground_stamps(s: &SimState, lens: u8) -> [(u64, u64); 8] {
-    let depth = if lens == WATER_LENS || lens == RAFT_LENS { (s.water.depth.stamp().0 ^ s.water.ice.stamp().0, s.water.depth.stamp().1 ^ s.water.ice.stamp().1) } else { (0, 0) };
-    [s.height.stamp(), s.water.dam_height.stamp(), s.water.shore.stamp(), s.forestry.vegetation.stamp(), s.water.riverbed.stamp(), s.water.canal.stamp(), depth, (locks_hash(s), 0)]
+fn ground_stamps(s: &SimState, locks: u64) -> [(u64, u64); 7] {
+    [s.height.stamp(), s.water.dam_height.stamp(), s.water.shore.marked_stamp(), s.forestry.vegetation.marked_stamp(), s.water.riverbed.marked_stamp(), s.water.canal.stamp(), (locks, 0)]
 }
 
-pub(crate) fn water_stamp(s: &SimState, cx: usize, cy: usize) -> u64 {
-    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.depth, s.water.velocity, s.water.ice, s.water.shore, s.water.riverbed, s.water.canal), locks_hash(s))
+pub(crate) fn water_stamp(s: &SimState, cx: usize, cy: usize, locks: u64) -> u64 {
+    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.depth, s.water.velocity, s.water.ice, s.water.shore, s.water.riverbed, s.water.canal), locks)
 }
 
-pub(crate) fn water_stamps(s: &SimState) -> [(u64, u64); 9] {
-    [s.height.stamp(), s.water.dam_height.stamp(), s.water.depth.stamp(), s.water.velocity.stamp(), s.water.ice.stamp(), s.water.shore.stamp(), s.water.riverbed.stamp(), s.water.canal.stamp(), (locks_hash(s), 0)]
+pub(crate) fn water_stamps(s: &SimState, locks: u64) -> [(u64, u64); 9] {
+    [s.height.stamp(), s.water.dam_height.stamp(), s.water.depth.marked_stamp(), s.water.velocity.marked_stamp(), s.water.ice.marked_stamp(), s.water.shore.marked_stamp(), s.water.riverbed.marked_stamp(), s.water.canal.stamp(), (locks, 0)]
 }
 
 pub fn chunk_centre(s: &SimState, cx: usize, cy: usize) -> Vec3 {
@@ -505,11 +498,6 @@ pub const RAFT_FROZEN_COL: Rgb = [0.70, 0.84, 0.96];
 pub const SHORE_DEPTH: f32 = sim::buildings::WET_DEPTH;
 pub const BED_FILM: f32 = 0.003;
 
-fn lens_deposits(s: &SimState, lens: u8) -> impl Iterator<Item = &sim::resources::Resource> {
-    let on = lens == DEPOSIT_LENS;
-    shown_deposits(s).filter(move |_| on)
-}
-
 pub fn underwater_deposit(s: &SimState, r: &sim::resources::Resource) -> bool {
     (r.kind.aquatic() || r.kind.behaviour() == sim::resources::Behaviour::Deposit) && at(&s.water.depth, r.cell.0 as i32, r.cell.1 as i32) > BED_FILM
 }
@@ -520,27 +508,6 @@ pub fn deposit_color(k: sim::resources::ResourceKind) -> Rgb {
 
 pub fn shown_deposits(s: &SimState) -> impl Iterator<Item = &sim::resources::Resource> {
     s.resources.items().iter().filter(|r| r.has_yield())
-}
-
-fn deposit_hashes(s: &SimState, cols: usize, rows: usize, lens: u8) -> Vec<u64> {
-    if lens != DEPOSIT_LENS {
-        return Vec::new();
-    }
-    let mut out = vec![0u64; cols * rows];
-    for r in lens_deposits(s, lens) {
-        let v = (r.cell.0 as u64) | (r.cell.1 as u64) << 20 | (r.kind.index() as u64) << 40;
-        let v = v.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ v >> 7;
-        let span = |c: usize, n: usize| {
-            let k = (c / CHUNK).min(n - 1);
-            (if c % CHUNK == 0 && k > 0 { k - 1 } else { k })..=k
-        };
-        for cy in span(r.cell.1, rows) {
-            for cx in span(r.cell.0, cols) {
-                out[cy * cols + cx] = out[cy * cols + cx].wrapping_add(v);
-            }
-        }
-    }
-    out
 }
 
 fn noise(x: i32, y: i32) -> f32 {
@@ -559,10 +526,11 @@ const GRADE_SUN: f32 = 1.2;
 struct Slot {
     entity: Option<Entity>,
     mesh: Handle<Mesh>,
+    detail_entity: Option<Entity>,
+    detail_mesh: Handle<Mesh>,
     hash: u64,
     step: usize,
-    deposits: u64,
-    seen: Option<(u64, View)>,
+    seen: Option<(u64, u32)>,
     wet: bool,
 }
 
@@ -570,6 +538,29 @@ struct Slot {
 pub struct TerrainChunks {
     slots: Vec<Slot>,
     material: Handle<TerrainMaterial>,
+}
+
+#[derive(Resource, Default)]
+pub struct LensOverlay {
+    tex: Handle<Image>,
+    dims: (usize, usize),
+    instance: u64,
+    last_lens: u8,
+    last_only: Option<sim::fields::Species>,
+    last_stamp: u64,
+    next_paint: f32,
+}
+
+fn make_lens_image(w: usize, d: usize) -> Image {
+    let mut img = Image::new_fill(
+        Extent3d { width: w.max(1) as u32, height: d.max(1) as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &[0, 0, 0, 255],
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::linear());
+    img
 }
 
 pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, PlumShadow>;
@@ -586,13 +577,23 @@ pub struct PlumShadow {
     pub edge: Vec4,
     #[uniform(100)]
     pub env: Vec4,
+    #[uniform(100)]
+    pub lens_info: Vec4,
+    #[texture(101)]
+    #[sampler(102)]
+    pub lens_tex: Handle<Image>,
 }
 
 impl Default for PlumShadow {
     fn default() -> Self {
         let p = pal::PLUM;
-        let mask = if std::env::var_os("BC_SHADOW_MASK").is_some() { 1.0 } else { 0.0 };
-        PlumShadow { plum: Vec4::new(p[0], p[1], p[2], SHADOW_BLEND), edge: Vec4::new(SHADOW_EDGE[0], SHADOW_EDGE[1], mask, LIGHT_RELIEF), env: Vec4::ZERO }
+        PlumShadow {
+            plum: Vec4::new(p[0], p[1], p[2], SHADOW_BLEND),
+            edge: Vec4::new(SHADOW_EDGE[0], SHADOW_EDGE[1], 0.0, LIGHT_RELIEF),
+            env: Vec4::ZERO,
+            lens_info: Vec4::ZERO,
+            lens_tex: Handle::default(),
+        }
     }
 }
 
@@ -602,25 +603,34 @@ impl MaterialExtension for PlumShadow {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_terrain(
     mut commands: Commands,
     sim: Res<Sim>,
     mut chunks: ResMut<TerrainChunks>,
-    mut ecology: ResMut<EcologyField>,
+    mut overlay: ResMut<LensOverlay>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
     season: Res<Season>,
     active: Option<Res<crate::hud::ActiveLens>>,
-    hud: Option<Res<crate::hud::HudState>>,
     cam: Query<&Transform, With<MainCamera>>,
 ) {
+    let (mw, md) = (sim.0.height.width(), sim.0.height.height());
+    let tex = images.add(make_lens_image(mw, md));
+    overlay.tex = tex.clone();
+    overlay.dims = (mw, md);
+    overlay.instance = 0;
+    overlay.last_lens = 0;
     let mut ext = PlumShadow::default();
     ext.env.x = Palette::at(season.phase).winter;
+    ext.lens_info = Vec4::new(0.0, mw as f32 * CELL_SIZE, md as f32 * CELL_SIZE, 0.0);
+    ext.lens_tex = tex;
     chunks.material = materials.add(TerrainMaterial {
         base: StandardMaterial { perceptual_roughness: 1.0, reflectance: 0.05, ..default() },
         extension: ext,
     });
-    let (w, d) = (sim.0.height.width() as f32 * CELL_SIZE / 2.0, sim.0.height.height() as f32 * CELL_SIZE / 2.0);
+    let (w, d) = (mw as f32 * CELL_SIZE / 2.0, md as f32 * CELL_SIZE / 2.0);
     let slab = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-w, -2.5, -d], [w, -2.5, -d], [w, -2.5, d], [-w, -2.5, d]])
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, -1.0, 0.0]; 4])
@@ -632,22 +642,18 @@ pub fn spawn_terrain(
     let (cols, rows) = chunk_dims(&sim.0);
     chunks.slots = (0..cols * rows).map(|_| Slot::default()).collect();
     let campos = cam.iter().next().map(|t| t.translation).unwrap_or(Vec3::new(0.0, 100.0, 100.0));
-    let lens = active.map_or(0, |l| l.0.code());
-    if lens == ECOLOGY_LENS {
-        ecology.ensure(&sim.0, hud.as_ref().and_then(|h| h.ecology_only));
-    }
-    let range = terrain_range(&sim.0, lens);
-    let deposits = deposit_hashes(&sim.0, cols, rows, lens);
-    let view = (lens, season.bucket());
+    let show_detail = active.is_none_or(|l| l.0.code() == 0);
+    let maxh = max_height(&sim.0);
+    let bucket = season.bucket();
+    let locks = locks_hash(&sim.0);
     for idx in 0..cols * rows {
         let (cx, cy) = (idx % cols, idx / cols);
         let slot = &mut chunks.slots[idx];
         slot.wet = wet_ground(&sim.0, cx, cy);
         slot.step = if slot.wet { 1 } else { lod_step(campos, chunk_centre(&sim.0, cx, cy)) };
-        slot.hash = region_hash(&sim.0, cx, cy, 2, season.bucket() as u64, true, lens);
-        slot.deposits = if lens == ECOLOGY_LENS { ecology.revision } else { deposits.get(idx).copied().unwrap_or(0) };
-        slot.seen = Some((ground_stamp(&sim.0, cx, cy, lens), view));
-        build_chunk(&mut commands, &mut chunks, &mut meshes, &sim.0, &season, cx, cy, cols, range, lens, &ecology);
+        slot.hash = region_hash(&sim.0, cx, cy, 2, bucket as u64, true);
+        slot.seen = Some((ground_stamp(&sim.0, cx, cy, locks), bucket));
+        build_chunk(&mut commands, &mut chunks, &mut meshes, &sim.0, &season, cx, cy, cols, maxh, show_detail);
     }
 }
 
@@ -661,15 +667,11 @@ fn build_chunk(
     cx: usize,
     cy: usize,
     cols: usize,
-    range: (f32, f32),
-    lens: u8,
-    ecology: &EcologyField,
+    maxh: f32,
+    show_detail: bool,
 ) {
     let idx = cy * cols + cx;
-    MESH_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let built = std::time::Instant::now();
-    let mesh = build_chunk_mesh(s, &Palette::at(season.phase), cx, cy, chunks.slots[idx].step, range, lens, ecology);
-    crate::perf::TERRAIN_MESH_NS.fetch_add(built.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    let (mesh, detail) = build_chunk_mesh(s, &Palette::at(season.phase), cx, cy, chunks.slots[idx].step, maxh);
     let material = chunks.material.clone();
     let slot = &mut chunks.slots[idx];
     match slot.entity {
@@ -678,8 +680,23 @@ fn build_chunk(
         }
         None => {
             slot.mesh = meshes.add(mesh);
-            slot.entity = Some(commands.spawn((Mesh3d(slot.mesh.clone()), MeshMaterial3d(material), Transform::default())).id());
+            slot.entity = Some(commands.spawn((Mesh3d(slot.mesh.clone()), MeshMaterial3d(material.clone()), Transform::default())).id());
         }
+    }
+    let dvis = if show_detail { Visibility::Inherited } else { Visibility::Hidden };
+    match (detail, slot.detail_entity) {
+        (Some(dm), Some(_)) => {
+            let _ = meshes.insert(&slot.detail_mesh, dm);
+        }
+        (Some(dm), None) => {
+            slot.detail_mesh = meshes.add(dm);
+            slot.detail_entity = Some(commands.spawn((TerrainDetail, Mesh3d(slot.detail_mesh.clone()), MeshMaterial3d(material), Transform::default(), dvis)).id());
+        }
+        (None, Some(e)) => {
+            commands.entity(e).despawn();
+            slot.detail_entity = None;
+        }
+        (None, None) => {}
     }
 }
 
@@ -695,59 +712,58 @@ fn update_terrain_chunks(
     sim: Res<Sim>,
     season: Res<Season>,
     active: Option<Res<crate::hud::ActiveLens>>,
-    hud: Option<Res<crate::hud::HudState>>,
     mut chunks: ResMut<TerrainChunks>,
-    mut ecology: ResMut<EcologyField>,
     mut meshes: ResMut<Assets<Mesh>>,
     cam: Query<&Transform, With<MainCamera>>,
     mut backlog: ResMut<MeshBacklog>,
     mut cursor: Local<usize>,
-    mut settled: Local<Option<[(u64, u64); 8]>>,
+    mut settled: Local<Option<[(u64, u64); 7]>>,
 ) {
-    let _p = ::sim::prof::scope("game/update terrain chunks");
     backlog.terrain = true;
     let Some(campos) = cam.iter().next().map(|t| t.translation) else { return };
     let (cols, rows) = chunk_dims(&sim.0);
     if chunks.slots.len() != cols * rows {
         for slot in chunks.slots.drain(..) {
             if let Some(e) = slot.entity { commands.entity(e).despawn(); }
+            if let Some(e) = slot.detail_entity { commands.entity(e).despawn(); }
         }
         chunks.slots = (0..cols * rows).map(|_| Slot::default()).collect();
         *settled = None;
         *cursor = 0;
     }
     let s = &sim.0;
-    let lens = active.map_or(0, |l| l.0.code());
-    if lens == ECOLOGY_LENS {
-        ecology.ensure(s, hud.as_ref().and_then(|h| h.ecology_only));
-    }
-    let view = (lens, season.bucket());
-    let stamps = ground_stamps(s, lens);
+    let show_detail = active.is_none_or(|l| l.0.code() == 0);
+    let bucket = season.bucket();
+    let locks = locks_hash(s);
+    let stamps = ground_stamps(s, locks);
     let still = *settled == Some(stamps);
     let mut budget = REBUILD_BUDGET;
+    let started = std::time::Instant::now();
     let total = cols * rows;
-    let mut range = None;
-    let deposits = deposit_hashes(s, cols, rows, lens);
+    let mut maxh = None;
     for k in 0..total {
         let idx = (*cursor + k) % total;
         let (cx, cy) = (idx % cols, idx / cols);
         let slot = &mut chunks.slots[idx];
         let stamp = match slot.seen {
             Some((stamp, _)) if still => stamp,
-            _ => ground_stamp(s, cx, cy, lens),
+            _ => ground_stamp(s, cx, cy, locks),
         };
         if slot.seen.map(|seen| seen.0) != Some(stamp) {
             slot.wet = wet_ground(s, cx, cy);
         }
         let step = if slot.wet { 1 } else { lod_step(campos, chunk_centre(s, cx, cy)) };
-        let dep = if lens == ECOLOGY_LENS { ecology.revision } else { deposits.get(idx).copied().unwrap_or(0) };
-        let known = slot.seen == Some((stamp, view));
-        if known && slot.step == step && slot.deposits == dep {
+        let known = slot.seen == Some((stamp, bucket));
+        if known && slot.step == step {
             continue;
         }
-        let hash = if known { slot.hash } else { region_hash(s, cx, cy, 2, season.bucket() as u64, true, lens) };
-        if slot.entity.is_some() && slot.hash == hash && slot.step == step && slot.deposits == dep {
-            slot.seen = Some((stamp, view));
+        if budget < REBUILD_BUDGET && started.elapsed().as_secs_f32() > 0.0025 {
+            *cursor = idx;
+            return;
+        }
+        let hash = if known { slot.hash } else { region_hash(s, cx, cy, 2, bucket as u64, true) };
+        if slot.entity.is_some() && slot.hash == hash && slot.step == step {
+            slot.seen = Some((stamp, bucket));
             continue;
         }
         if budget == 0 {
@@ -755,12 +771,140 @@ fn update_terrain_chunks(
             return;
         }
         budget -= 1;
-        (slot.hash, slot.step, slot.deposits, slot.seen) = (hash, step, dep, Some((stamp, view)));
-        let range = *range.get_or_insert_with(|| terrain_range(s, lens));
-        build_chunk(&mut commands, &mut chunks, &mut meshes, s, &season, cx, cy, cols, range, lens, &ecology);
+        (slot.hash, slot.step, slot.seen) = (hash, step, Some((stamp, bucket)));
+        let maxh = *maxh.get_or_insert_with(|| max_height(s));
+        build_chunk(&mut commands, &mut chunks, &mut meshes, s, &season, cx, cy, cols, maxh, show_detail);
     }
     *settled = Some(stamps);
     backlog.terrain = budget < REBUILD_BUDGET;
+}
+
+fn lens_stamp(s: &SimState, lens: u8, ecology: &EcologyField) -> u64 {
+    let mut h = fold(s.instance, lens as u64);
+    let hs = s.height.stamp();
+    h = fold(h, hs.0 ^ hs.1);
+    match lens {
+        WATER_LENS => {
+            let ds = s.water.depth.marked_stamp();
+            fold(fold(h, ds.0 ^ ds.1), locks_hash(s))
+        }
+        RAFT_LENS => {
+            let ds = s.water.depth.marked_stamp();
+            let is = s.water.ice.marked_stamp();
+            fold(fold(fold(h, ds.0 ^ ds.1), is.0 ^ is.1), locks_hash(s))
+        }
+        ECOLOGY_LENS => {
+            let ds = s.water.depth.marked_stamp();
+            fold(fold(h, ds.0 ^ ds.1), ecology.revision)
+        }
+        DEPOSIT_LENS => fold(fold(h, s.resources.items().len() as u64), (s.time_days * 4.0) as u64),
+        _ => h,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_lens_overlay(
+    time: Res<Time>,
+    sim: Res<Sim>,
+    active: Option<Res<crate::hud::ActiveLens>>,
+    hud: Option<Res<crate::hud::HudState>>,
+    chunks: Res<TerrainChunks>,
+    mut ecology: ResMut<EcologyField>,
+    mut overlay: ResMut<LensOverlay>,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<TerrainMaterial>>,
+    added_detail: Query<(), Added<TerrainDetail>>,
+    mut detail_vis: Query<&mut Visibility, With<TerrainDetail>>,
+    mut last_detail: Local<Option<bool>>,
+) {
+    let s = &sim.0;
+    let lens = active.map_or(0, |l| l.0.code());
+    let show_detail = lens == 0;
+    if *last_detail != Some(show_detail) || !added_detail.is_empty() {
+        *last_detail = Some(show_detail);
+        let want = if show_detail { Visibility::Inherited } else { Visibility::Hidden };
+        for mut v in &mut detail_vis {
+            v.set_if_neq(want);
+        }
+    }
+    let (w, d) = (s.height.width(), s.height.height());
+    let want_info = Vec4::new(if lens != 0 { 1.0 } else { 0.0 }, w as f32 * CELL_SIZE, d as f32 * CELL_SIZE, 0.0);
+    if let Some(m) = materials.get(&chunks.material) {
+        if m.extension.lens_info != want_info {
+            if let Some(mut m) = materials.get_mut(&chunks.material) {
+                m.extension.lens_info = want_info;
+            }
+        }
+    }
+    if lens == 0 {
+        overlay.last_lens = 0;
+        return;
+    }
+    let only = hud.as_ref().and_then(|h| h.ecology_only);
+    if lens == ECOLOGY_LENS {
+        ecology.ensure(s, only);
+    }
+    let stamp = lens_stamp(s, lens, &ecology);
+    let now = time.elapsed_secs();
+    let switched = overlay.last_lens != lens || overlay.last_only != only || overlay.dims != (w, d) || overlay.instance != s.instance;
+    if !switched && (overlay.last_stamp == stamp || now < overlay.next_paint) {
+        return;
+    }
+    overlay.last_lens = lens;
+    overlay.last_only = only;
+    overlay.instance = s.instance;
+    overlay.last_stamp = stamp;
+    overlay.next_paint = now + 0.25;
+    let Some(mut img) = images.get_mut(&overlay.tex) else { return };
+    if overlay.dims != (w, d) {
+        *img = make_lens_image(w, d);
+        overlay.dims = (w, d);
+    }
+    let Some(data) = img.data.as_mut() else { return };
+    let need = w * d * 4;
+    if data.len() != need {
+        data.resize(need, 255);
+    }
+    let range = terrain_range(s, lens);
+    let mut lock_mask = Vec::new();
+    if lens == WATER_LENS {
+        lock_mask.resize(w * d, false);
+        for l in sim::locks::built(s) {
+            for (lx, ly) in sim::locks::lock_cells(s, &l) {
+                if lx < w && ly < d {
+                    lock_mask[ly * w + lx] = true;
+                }
+            }
+        }
+    }
+    let put = |buf: &mut [u8], idx: usize, c: Rgb| {
+        let p = idx * 4;
+        buf[p] = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        buf[p + 1] = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        buf[p + 2] = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        buf[p + 3] = 255;
+    };
+    for y in 0..d {
+        let row = y * w;
+        for x in 0..w {
+            let (ix, iy) = (x as i32, y as i32);
+            let c = match lens {
+                ECOLOGY_LENS => ecology_lens_color(s, range.1, ix, iy, &ecology),
+                ELEVATION_LENS => elevation_color(s, range.0, range.1, ix, iy),
+                WATER_LENS => water_lens_color(s, range.1, ix, iy, lock_mask[row + x]),
+                RAFT_LENS => raft_lens_color(s, range.1, ix, iy),
+                _ => lens_color(s, range.1, ix, iy),
+            };
+            put(data, row + x, c);
+        }
+    }
+    if lens == DEPOSIT_LENS {
+        for r in shown_deposits(s) {
+            if r.cell.0 < w && r.cell.1 < d {
+                put(data, r.cell.1 * w + r.cell.0, deposit_color(r.kind));
+            }
+        }
+    }
 }
 
 const STONE_SHADE_ALBEDO: Rgb = rgb(0x8C8290);
@@ -795,17 +939,6 @@ pub fn rock_weight(slope: f32) -> f32 {
         return 0.0;
     }
     smooth(pal::ROCK_SLOPE_MIN, pal::ROCK_SLOPE_MIN + pal::ROCK_SLOPE_BLEND, slope)
-}
-
-fn vertex_color(s: &SimState, p: &Palette, (minh, maxh): (f32, f32), x: i32, y: i32, lens: u8, ecology: &EcologyField) -> Rgb {
-    match lens {
-        0 => world_color(s, p, x, y),
-        ECOLOGY_LENS => ecology_lens_color(s, maxh, x, y, ecology),
-        ELEVATION_LENS => elevation_color(s, minh, maxh, x, y),
-        WATER_LENS => water_lens_color(s, maxh, x, y),
-        RAFT_LENS => raft_lens_color(s, maxh, x, y),
-        _ => lens_color(s, maxh, x, y),
-    }
 }
 
 fn ecology_lens_color(s: &SimState, maxh: f32, x: i32, y: i32, ecology: &EcologyField) -> Rgb {
@@ -884,13 +1017,12 @@ pub fn band_color(band: u8) -> Rgb {
     }
 }
 
-fn water_lens_color(s: &SimState, maxh: f32, x: i32, y: i32) -> Rgb {
+fn water_lens_color(s: &SimState, maxh: f32, x: i32, y: i32, lock: bool) -> Rgb {
     let ground = at(&s.height, x, y);
     let depth = at(&s.water.depth, x, y);
     let (gx, gz) = smooth_gradient(s, x, y, 1);
     let sunny = ((gx + gz) * -0.5).clamp(-0.5, 0.5);
     let shade = |c: Rgb, k: f32| [(c[0] * k).min(1.0), (c[1] * k).min(1.0), (c[2] * k).min(1.0)];
-    let lock = sim::locks::is_lock(s, (x.max(0) as usize, y.max(0) as usize));
     if depth > WET_EPS || lock {
         let band = water_band(depth).max(lock as u8);
         return shade(band_color(band), 0.9 + 0.3 * sunny);
@@ -1228,8 +1360,7 @@ fn canal_blend(s: &SimState, x: f32, y: f32, base: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: usize, range: (f32, f32), lens: u8, ecology: &EcologyField) -> Mesh {
-    let maxh = range.1;
+pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: usize, maxh: f32) -> (Mesh, Option<Mesh>) {
     let (w, d) = (s.height.width() as i32, s.height.height() as i32);
     let subdivisions = canal_subdivisions(s, cx, cy);
     let n = CHUNK / step * subdivisions;
@@ -1239,25 +1370,11 @@ pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: u
     let base_side = CHUNK / step + 1;
     let mut colours = Vec::with_capacity(base_side * base_side);
     for j in 0..base_side { for i in 0..base_side {
-        colours.push(vertex_color(s, p, range, x0 + (i * step) as i32, y0 + (j * step) as i32, lens, ecology));
+        colours.push(world_color(s, p, x0 + (i * step) as i32, y0 + (j * step) as i32));
     } }
-    if lens == DEPOSIT_LENS {
-        let span = (CHUNK + step) as i32;
-        for r in lens_deposits(s, lens) {
-            let (dx, dy) = (r.cell.0 as i32 - x0, r.cell.1 as i32 - y0);
-            if dx < 0 || dy < 0 || dx >= span || dy >= span {
-                continue;
-            }
-            let (i, j) = (((dx + st / 2) / st) as usize, ((dy + st / 2) / st) as usize);
-            if i < base_side && j < base_side {
-                let c = &mut colours[j * base_side + i];
-                *c = deposit_color(r.kind);
-            }
-        }
-    }
     let (mut pos, mut nor, mut col, mut uv, mut uv1) = (vec![], vec![], vec![], vec![], vec![]);
     let field = GroundField::new(s, cx, cy, subdivisions == 4);
-    let shore = if lens == 0 { ShoreField::new(s, cx, cy) } else { None };
+    let shore = ShoreField::new(s, cx, cy);
     let mut vert = |x: f32, y: f32, drop: f32, shade: f32| {
         let (wx, wz) = ((x + GRID_OFFSET - w as f32 / 2.0) * CELL_SIZE, (y + GRID_OFFSET - d as f32 / 2.0) * CELL_SIZE);
         let h = if subdivisions > 1 { field.fine(s, x, y) } else { field.at(x as i32, y as i32) };
@@ -1334,17 +1451,30 @@ pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: u
             }
         }
     }
-    if step == 1 && lens == 0 {
-        let mut d = Detail { pos: &mut pos, nor: &mut nor, col: &mut col, uv: &mut uv, uv1: &mut uv1, idx: &mut idx };
+    let detail = if step == 1 {
+        let (mut dp, mut dn, mut dc, mut du0, mut du1, mut di) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let mut d = Detail { pos: &mut dp, nor: &mut dn, col: &mut dc, uv: &mut du0, uv1: &mut du1, idx: &mut di };
         scatter_detail(s, p, maxh, x0, y0, &field, &mut d);
-    }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        (!dp.is_empty()).then(|| {
+            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, dp)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, dn)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, du0)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, du1)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, dc)
+                .with_inserted_indices(Indices::U32(di))
+        })
+    } else {
+        None
+    };
+    let terrain = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv1)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
-        .with_inserted_indices(Indices::U32(idx))
+        .with_inserted_indices(Indices::U32(idx));
+    (terrain, detail)
 }
 
 struct Detail<'a> {
@@ -1475,57 +1605,6 @@ fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field:
                 let top = mix(warm, p.snow, p.winter * 0.55);
                 blob(d, c + Vec3::Y * 0.025, Vec3::new(0.15, 0.075, 0.11), yaw, 0.0, pal::STONE_SHADE, top);
             }
-        }
-    }
-}
-
-const WARMUP_FRAMES: usize = 60;
-
-pub static MESH_REBUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const SAMPLE_FRAMES: usize = 300;
-
-fn frame_log(
-    time: Res<Time<Real>>,
-    cli: Res<crate::cli::Cli>,
-    mut windows: Query<&mut Window>,
-    mut samples: Local<Vec<f32>>,
-    mut frame: Local<usize>,
-    mut rebuilds_at_start: Local<usize>,
-    mut exit: MessageWriter<AppExit>,
-) {
-    let Ok(path) = std::env::var("BEAVER_FRAMELOG") else { return };
-    *frame += 1;
-    if *frame == 1 {
-        for mut w in &mut windows {
-            w.present_mode = PresentMode::AutoNoVsync;
-        }
-    }
-    if *frame <= WARMUP_FRAMES || samples.len() >= SAMPLE_FRAMES {
-        return;
-    }
-    if samples.is_empty() {
-        *rebuilds_at_start = MESH_REBUILDS.load(std::sync::atomic::Ordering::Relaxed);
-    }
-    samples.push(time.delta_secs() * 1000.0);
-    if samples.len() == SAMPLE_FRAMES {
-        let mut sorted = samples.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let avg = sorted.iter().sum::<f32>() / sorted.len() as f32;
-        let p99 = sorted[(sorted.len() as f32 * 0.99) as usize - 1];
-        let max = *sorted.last().unwrap();
-        let line = format!(
-            "frame_time cam={} seed={} frames={} avg_ms={avg:.2} p99_ms={p99:.2} max_ms={max:.2} chunk_rebuilds={}",
-            cli.cam,
-            cli.seed,
-            sorted.len(),
-            MESH_REBUILDS.load(std::sync::atomic::Ordering::Relaxed) - *rebuilds_at_start
-        );
-        info!("{line}");
-        if let Err(e) = std::fs::write(&path, format!("{line}\n")) {
-            error!("cannot write frame log {path}: {e}");
-        }
-        if cli.screenshot.is_none() {
-            exit.write(AppExit::Success);
         }
     }
 }

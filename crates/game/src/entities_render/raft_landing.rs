@@ -110,6 +110,30 @@ fn trip_look(f: f32, from: f32, entry: f32, exit: f32) -> ([f32; 2], f32) {
     ([near, far], level)
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct LiveLock {
+    pub lock: sim::locks::Lock,
+    pub chamber: Chamber,
+    pub cells: Vec<(usize, usize)>,
+    pub level: f32,
+    pub occupant: Option<u64>,
+}
+
+#[derive(Resource, Default)]
+pub(super) struct ActiveLocks {
+    pub locks: Vec<LiveLock>,
+}
+
+impl ActiveLocks {
+    pub(super) fn chamber_level_at(&self, cell: (usize, usize)) -> Option<f32> {
+        self.locks.iter().find(|l| l.cells.contains(&cell)).map(|l| l.level)
+    }
+
+    pub(super) fn lock_at(&self, cell: (usize, usize)) -> Option<&LiveLock> {
+        self.locks.iter().find(|l| l.cells.contains(&cell))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Chamber {
     pub centre: Vec2,
@@ -126,17 +150,35 @@ pub(super) fn chamber(s: &sim::SimState, l: &sim::locks::Lock) -> Option<Chamber
     let f = sim::locks::frame(s, l)?;
     let (flow, centre, half) = (Vec2::new(f.axis.0, f.axis.1), cell_xz(s, f.centre), f.half * crate::terrain_render::CELL_SIZE);
     let (w, h) = (s.height.width() as f32 / 2.0, s.height.height() as f32 / 2.0);
-    let beyond = |axis: Vec2, d: f32| {
-        let p = centre + axis * d * (half + 0.8);
-        ((p.x / crate::terrain_render::CELL_SIZE + w).max(0.0) as usize, (p.y / crate::terrain_render::CELL_SIZE + h).max(0.0) as usize)
+    let (mw, mh) = (s.height.width().saturating_sub(1), s.height.height().saturating_sub(1));
+    let at_offset = |axis: Vec2, dist: f32| {
+        let p = centre + axis * dist;
+        let x = ((p.x / crate::terrain_render::CELL_SIZE + w).floor() as isize).clamp(0, mw as isize) as usize;
+        let y = ((p.y / crate::terrain_render::CELL_SIZE + h).floor() as isize).clamp(0, mh as isize) as usize;
+        (x, y)
     };
-    let level = |c: (usize, usize)| {
-        let at = |g: &sim::Grid<f32>| g.get(c.0, c.1).copied().unwrap_or(0.0);
-        at(&s.height) + at(&s.water.depth).max(at(&s.water.dam_height))
+    let sample_side = |dir: f32| {
+        let mut fallback = None;
+        for extra in [0.6, 1.2, 1.8, 2.5] {
+            let c = at_offset(flow, dir * (half + extra));
+            let bed = s.height.get(c.0, c.1).copied().unwrap_or(0.0);
+            let depth = s.water.depth.get(c.0, c.1).copied().unwrap_or(0.0).max(0.0);
+            let dam = s.water.dam_height.get(c.0, c.1).copied().unwrap_or(0.0);
+            if fallback.is_none() && dam <= 0.0 {
+                fallback = Some(bed + depth);
+            }
+            if depth > sim::buildings::WET_DEPTH && dam <= 0.0 {
+                return bed + depth;
+            }
+        }
+        fallback.unwrap_or_else(|| {
+            let c = at_offset(flow, dir * (half + 0.8));
+            s.height.get(c.0, c.1).copied().unwrap_or(0.0) + s.water.depth.get(c.0, c.1).copied().unwrap_or(0.0).max(0.0)
+        })
     };
-    let (a, b) = (level(beyond(flow, 1.0)), level(beyond(flow, -1.0)));
+    let (a, b) = (sample_side(1.0), sample_side(-1.0));
     let (axis, low, high) = if a >= b { (flow, b, a) } else { (-flow, a, b) };
-    let iced = [1.0, 0.8, -0.8, -1.0, 1.2, -1.2].iter().map(|&d| beyond(axis, d)).any(|c| s.water.ice_cover(c.0, c.1) >= 0.5);
+    let iced = [1.0, 0.8, -0.8, -1.0, 1.2, -1.2].iter().map(|&d| at_offset(axis, d * (half + 0.8))).any(|c| s.water.ice_cover(c.0, c.1) >= 0.5);
     Some(Chamber { centre, axis, half, low, high, floor, iced })
 }
 
@@ -167,6 +209,22 @@ impl Stage {
 
 fn lock_at(s: &sim::SimState, c: (usize, usize)) -> Option<sim::locks::Lock> {
     (s.nav.surface_at(c) == Some(sim::nav::Surface::Lock)).then(|| sim::locks::built(s).find(|l| sim::locks::lock_cells(s, l).contains(&c)))?
+}
+
+fn trip_in<'a>(s: &sim::SimState, active: &'a ActiveLocks, ag: &sim::agents::Agent, pending_days: f32) -> Option<(&'a LiveLock, Stage)> {
+    let steps = ag.path.as_ref().map_or(&[][..], |p| p.steps.as_slice());
+    let next = steps.first().map(|x| x.0);
+    let dir = |a: (usize, usize), b: (usize, usize)| Vec2::new(b.0 as f32 - a.0 as f32, b.1 as f32 - a.1 as f32);
+    if s.nav.surface_at(ag.cell) == Some(sim::nav::Surface::Lock) {
+        if let Some(ll) = active.lock_at(ag.cell) {
+            let ahead = steps.iter().map(|st| st.0).find(|c| s.nav.surface_at(*c) != Some(sim::nav::Surface::Lock) || !ll.cells.contains(c)).or(next);
+            return Some((ll, Stage::Leaving { up: ahead.is_none_or(|n| dir(ag.cell, n).dot(ll.chamber.axis) >= 0.0) }));
+        }
+    }
+    let n = next?;
+    if s.nav.surface_at(n) != Some(sim::nav::Surface::Lock) { return None; }
+    let ll = active.lock_at(n)?;
+    Some((ll, Stage::Entering { f: super::sim_view::step_progress(s, ag, n, pending_days), up: dir(ag.cell, n).dot(ll.chamber.axis) >= 0.0 }))
 }
 
 pub(super) fn trip(s: &sim::SimState, ag: &sim::agents::Agent, pending_days: f32) -> Option<(sim::locks::Lock, Chamber, Stage)> {
@@ -228,6 +286,46 @@ pub(super) fn lock_pose(s: &sim::SimState, ag: &sim::agents::Agent, pending_days
     })
 }
 
+pub(super) fn lock_pose_live(s: &sim::SimState, active: &ActiveLocks, ag: &sim::agents::Agent, pending_days: f32, base: Vec3) -> Option<(Vec3, Option<f32>)> {
+    if active.locks.is_empty() { return None; }
+    let raft = super::sim_view::is_pushing_raft(ag);
+    if let Some((ll, stage)) = trip_in(s, active, ag, pending_days) {
+        let ch = ll.chamber;
+        let up = stage.up();
+        let ((entry, exit), u) = (if up { (ch.low, ch.high) } else { (ch.high, ch.low) }, if up { ch.axis } else { -ch.axis });
+        let is_occupant = ll.occupant == Some(ag.id.0);
+        let (xz, y) = match stage {
+            Stage::Entering { f, .. } => {
+                let wait = on_lane(&ch, cell_mid(s, ag.cell), raft).unwrap_or(ch.centre - u * (ch.half + 0.5));
+                let first = ag.path.as_ref().and_then(|p| p.steps.first()).map_or(ll.lock.cell, |st| st.0);
+                let inside = on_lane(&ch, cell_mid(s, first), false).unwrap_or(ch.centre - u * (ch.half - 0.5));
+                let here = on_lane(&ch, base.xz(), raft).unwrap_or(base.xz());
+                let come = if (here - ch.centre).dot(u) > (wait - ch.centre).dot(u) { wait } else { here };
+                if !is_occupant {
+                    (come, entry)
+                } else {
+                    let xz = if f < SWIM_IN.0 { come } else { come.lerp(inside, smooth(SWIM_IN.0, SWIM_IN.1, f)) };
+                    let y = if f < SWIM_IN.0 { entry } else { ll.level };
+                    (xz, y)
+                }
+            }
+            Stage::Leaving { .. } => {
+                let here = on_lane(&ch, base.xz(), false).unwrap_or(base.xz());
+                let a = (here - ch.centre).dot(u).max(-(ch.half - 0.5));
+                let y = if is_occupant { ll.level } else { exit };
+                (ch.centre + u * a + ch.axis.perp() * (here - ch.centre).dot(ch.axis.perp()), y)
+            }
+        };
+        return Some((Vec3::new(xz.x, y, xz.y), Some(u.x.atan2(u.y))));
+    }
+    if ag.gait != sim::nav::Gait::Swim && !raft { return None; }
+    let steps = ag.path.as_ref().map_or(&[][..], |p| p.steps.as_slice());
+    active.locks.iter().find_map(|ll| {
+        let coming = raft && steps.iter().take(8).any(|st| ll.cells.contains(&st.0));
+        on_lane(&ll.chamber, base.xz(), coming).map(|xz| (Vec3::new(xz.x, base.y, xz.y), None))
+    })
+}
+
 #[derive(Component, Default)]
 pub(super) struct LockGlide { shown: Option<Vec3>, last: Option<Vec3>, vel: Vec3, yaw: Option<f32>, near: bool }
 
@@ -244,7 +342,7 @@ pub(super) fn turn(g: &mut LockGlide, want: f32, dt: f32, smoothing: f32) -> f32
     yaw
 }
 
-pub(super) fn glide(g: &mut LockGlide, chs: &[Chamber], target: Vec3, dt: f32, smoothing: f32) -> Vec3 {
+pub(super) fn glide(g: &mut LockGlide, active: &ActiveLocks, target: Vec3, dt: f32, smoothing: f32) -> Vec3 {
     let (Some(shown), Some(last)) = (g.shown, g.last) else {
         *g = LockGlide { shown: Some(target), last: Some(target), yaw: g.yaw, ..default() };
         return target;
@@ -254,7 +352,8 @@ pub(super) fn glide(g: &mut LockGlide, chs: &[Chamber], target: Vec3, dt: f32, s
         return target;
     }
     g.last = Some(target);
-    g.near = chs.iter().any(|ch| {
+    g.near = active.locks.iter().any(|ll| {
+        let ch = &ll.chamber;
         let d = target.xz() - ch.centre;
         d.dot(ch.axis).abs() < ch.half * sim::locks::WALL_REACH + 4.0 && d.dot(ch.axis.perp()).abs() < 5.0
     });
@@ -265,9 +364,10 @@ pub(super) fn glide(g: &mut LockGlide, chs: &[Chamber], target: Vec3, dt: f32, s
         return target;
     }
     let jump = (step - g.vel).xz().length() > JUMP;
-    let from = if jump { shown + g.vel } else { shown + step };
-    g.vel = if jump { g.vel * 0.5 } else { step };
-    let next = from + (target - from) * crate::sim_driver::ease_k(dt, 1.0 / GLIDE_S, smoothing);
+    let from = if jump { Vec3::new(shown.x + g.vel.x, target.y, shown.z + g.vel.z) } else { shown + step };
+    g.vel = if jump { Vec3::new(g.vel.x * 0.5, step.y, g.vel.z * 0.5) } else { step };
+    let mut next = from + (target - from) * crate::sim_driver::ease_k(dt, 1.0 / GLIDE_S, smoothing);
+    if g.near { next.y = target.y; }
     g.shown = Some(next);
     next
 }
@@ -314,7 +414,8 @@ pub(super) struct LockSync { drawn: SyncedMap<(usize, usize), Entity> }
 pub(super) fn sync_locks(
     mut commands: Commands, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, clock: Option<Res<crate::sim_driver::SimClock>>,
     render: Res<RenderClock>, models: Option<Res<Models>>, hm: Option<Res<RaftLandingMeshes>>, mut st: Local<LockSync>,
-    mut q: Query<&mut LockVis>, mut parts: Query<&mut Transform, Without<LockVis>>,
+    mut active: ResMut<ActiveLocks>,
+    mut q: Query<(&mut LockVis, &mut Transform)>, mut parts: Query<&mut Transform, Without<LockVis>>,
     mut part_meshes: Query<&mut Mesh3d, Without<LockVis>>,
     mut meshes: ResMut<Assets<Mesh>>, water: Option<Res<crate::water_render::SharedWater>>,
 ) {
@@ -323,25 +424,72 @@ pub(super) fn sync_locks(
     let winter = super::models::season_band(season.phase) == 2;
     st.drawn.reset_if(s.instance, &mut commands, |c, e| c.entity(e).despawn());
     let built: Vec<_> = sim::locks::built(s).collect();
+    if built.is_empty() && st.drawn.map.is_empty() {
+        if !active.locks.is_empty() { active.locks.clear(); }
+        return;
+    }
     st.drawn.retain_keys(|cell| built.iter().any(|l| l.cell == *cell), &mut commands, |c, e| c.entity(e).despawn());
-    let pending = clock.as_ref().map_or(0.0, |c| (c.render_days(s.time_days) - s.time_days) as f32);
+    active.locks.clear();
+    let pending = clock.as_ref().map_or(0.0, |c| c.pending_days());
+    let mut prepared: Vec<(sim::locks::Lock, Chamber, Vec<(usize, usize)>)> = Vec::with_capacity(built.len());
+    for l in built {
+        if let Some(ch) = chamber(s, &l) {
+            let cells = sim::locks::lock_cells(s, &l);
+            prepared.push((l, ch, cells));
+        }
+    }
     let mut inside: HashMap<(usize, usize), (u64, Stage)> = HashMap::new();
-    for ag in s.agents.by_id.values() {
-        if let Some((l, _, stage)) = trip(s, ag, pending) {
-            let e = inside.entry(l.cell).or_insert((ag.id.0, stage));
-            if matches!(stage, Stage::Leaving { .. }) && matches!(e.1, Stage::Entering { .. }) { *e = (ag.id.0, stage); }
+    if !prepared.is_empty() {
+        let dir = |a: (usize, usize), b: (usize, usize)| Vec2::new(b.0 as f32 - a.0 as f32, b.1 as f32 - a.1 as f32);
+        for ag in s.agents.by_id.values() {
+            let steps = ag.path.as_ref().map_or(&[][..], |p| p.steps.as_slice());
+            let next = steps.first().map(|x| x.0);
+            let hit = if s.nav.surface_at(ag.cell) == Some(sim::nav::Surface::Lock) {
+                prepared.iter().find(|(_, _, cells)| cells.contains(&ag.cell)).map(|(l, ch, cells)| {
+                    let ahead = steps.iter().map(|st| st.0).find(|c| s.nav.surface_at(*c) != Some(sim::nav::Surface::Lock) || !cells.contains(c)).or(next);
+                    (*l, Stage::Leaving { up: ahead.is_none_or(|n| dir(ag.cell, n).dot(ch.axis) >= 0.0) })
+                })
+            } else if let Some(n) = next.filter(|&n| s.nav.surface_at(n) == Some(sim::nav::Surface::Lock)) {
+                prepared.iter().find(|(_, _, cells)| cells.contains(&n)).map(|(l, ch, _)| {
+                    (*l, Stage::Entering { f: super::sim_view::step_progress(s, ag, n, pending), up: dir(ag.cell, n).dot(ch.axis) >= 0.0 })
+                })
+            } else {
+                None
+            };
+            if let Some((l, stage)) = hit {
+                let e = inside.entry(l.cell).or_insert((ag.id.0, stage));
+                if matches!(stage, Stage::Leaving { .. }) && matches!(e.1, Stage::Entering { .. }) { *e = (ag.id.0, stage); }
+            }
         }
     }
     let dt = render.1;
-    for l in built {
-        let Some(ch) = chamber(s, &l) else { continue };
+    for (l, ch, cells) in prepared {
         let Some(&e) = st.drawn.map.get(&l.cell) else {
             let e = spawn_lock(&mut commands, &hm, &m, Vec3::new(ch.centre.x, 0.0, ch.centre.y), ch.axis.x.atan2(ch.axis.y), ch.half, ch.floor, ch.low, ch.high, false, winter);
             st.drawn.map.insert(l.cell, e);
+            active.locks.push(LiveLock { lock: l, chamber: ch, cells, level: ch.low, occupant: None });
             continue;
         };
-        let Ok(mut v) = q.get_mut(e) else { continue };
+        let Ok((mut v, mut root_tr)) = q.get_mut(e) else { continue };
+        let want_pos = Vec3::new(ch.centre.x, ch.floor, ch.centre.y);
+        let want_rot = Quat::from_rotation_y(ch.axis.x.atan2(ch.axis.y));
+        if root_tr.translation != want_pos { root_tr.translation = want_pos; }
+        if root_tr.rotation != want_rot { root_tr.rotation = want_rot; }
         (v.low, v.high) = (ch.low, ch.high);
+        let h = (ch.high + 0.3 - ch.floor).max(0.4);
+        if (v.h - h).abs() > 0.02 || (v.half - ch.half).abs() > 0.02 || (v.floor - ch.floor).abs() > 0.02 {
+            v.h = h;
+            v.half = ch.half;
+            v.floor = ch.floor;
+            if let Ok(mut wt) = parts.get_mut(v.walls) { wt.scale = Vec3::new(1.0, h, ch.half / 1.05); }
+            for (i, &g) in v.gates.iter().enumerate() {
+                if let Ok(mut gt) = parts.get_mut(g) {
+                    gt.translation.z = if i == 0 { -ch.half } else { ch.half };
+                    gt.scale = Vec3::new(1.0, h * 0.98, 1.0);
+                }
+            }
+            v.sheet = false;
+        }
         if v.winter != winter {
             v.winter = winter;
             let wi = usize::from(winter);
@@ -354,12 +502,17 @@ pub(super) fn sync_locks(
             v.iced = ch.iced;
             v.sheet = true;
             if let Some(w) = &water {
-                commands.entity(v.water).insert((Mesh3d(meshes.add(chamber_water(ch.half, ch.high - ch.floor, ch.iced))), MeshMaterial3d(w.0.clone())));
+                let mesh = chamber_water(ch.half, ch.high - ch.floor, ch.iced);
+                if let Ok(pm) = part_meshes.get(v.water) {
+                    let _ = meshes.insert(&pm.0, mesh);
+                } else {
+                    commands.entity(v.water).insert((Mesh3d(meshes.add(mesh)), MeshMaterial3d(w.0.clone())));
+                }
             }
         }
         match inside.get(&l.cell).copied() {
             Some((who, stage)) => {
-                if v.occupant != Some(who) { v.occupant = Some(who); v.start_level = v.level; }
+                if v.occupant != Some(who) { v.occupant = Some(who); v.start_level = v.level.clamp(ch.low, ch.high); }
                 let up = stage.up();
                 let (entry, exit) = if up { (ch.low, ch.high) } else { (ch.high, ch.low) };
                 let (gates, level) = match stage {
@@ -371,10 +524,12 @@ pub(super) fn sync_locks(
             }
             None => {
                 v.occupant = None;
+                v.level = v.level.clamp(ch.low, ch.high);
                 for o in &mut v.open { *o = (*o - dt / SHUT_S).max(0.0); }
             }
         }
         show(&v, &mut parts);
+        active.locks.push(LiveLock { lock: l, chamber: ch, cells, level: v.level, occupant: v.occupant });
     }
 }
 
@@ -384,7 +539,7 @@ pub(super) struct RaftSync { drawn: SyncedMap<u32, (Entity, Entity, Entity, Opti
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_rafts(
     mut commands: Commands, sim: Res<Sim>, models: Option<Res<Models>>,
-    hm: Option<Res<RaftLandingMeshes>>, clock: Res<RenderClock>,
+    hm: Option<Res<RaftLandingMeshes>>, clock: Res<RenderClock>, active_locks: Res<ActiveLocks>,
     mut st: Local<RaftSync>, beavers: Query<(&super::BeaverSprite, &Transform), Without<RaftMark>>,
     mut tr: Query<(&mut Transform, &mut Visibility), With<RaftMark>>,
 ) {
@@ -412,7 +567,7 @@ pub(super) fn sync_rafts(
             }
             None => {
                 let xz = cell_mid(s, b.cell);
-                let surface = super::sim_view::stand_y(s, b.cell);
+                let surface = active_locks.chamber_level_at(b.cell).unwrap_or_else(|| super::sim_view::stand_y(s, b.cell));
                 (Vec3::new(xz.x, surface + 0.02, xz.y), entry.4)
             }
         };
@@ -443,15 +598,3 @@ pub(super) fn sync_rafts(
 
 #[derive(Component)]
 pub(super) struct RaftMark;
-
-pub(super) fn spawn_gallery(commands: &mut Commands, hm: &RaftLandingMeshes, m: &Models, centre: Vec3, ground: impl Fn(f32, f32) -> f32) {
-    let goods: Vec<_> = sim::buildings::Good::all().collect();
-    for (i, &g) in goods.iter().enumerate() {
-        let (x, z) = (centre.x + (i as f32 - (goods.len() as f32 - 1.0) / 2.0) * 1.8, centre.z + 2.0);
-        let raft = commands.spawn((Mesh3d(hm.raft.clone()), MeshMaterial3d(m.white.clone()), Transform::from_xyz(x, ground(x, z) + 0.12, z).with_scale(Vec3::splat(0.55)))).id();
-        commands.spawn((Mesh3d(m.heaps[g.index()].clone()), MeshMaterial3d(m.white.clone()), Transform::from_xyz(0.0, 0.18, -0.1).with_scale(Vec3::splat(1.3)), ChildOf(raft)));
-    }
-    let (x, z) = (centre.x, centre.z - 2.5);
-    let g = ground(x, z);
-    spawn_lock(commands, hm, m, Vec3::new(x, g, z), std::f32::consts::FRAC_PI_2, 2.2, g - 0.2, g + 0.25, g + 1.05, true, false);
-}

@@ -17,17 +17,6 @@ pub fn cost_for(sim: &crate::SimState, cells: &[Cell], heights: &[f32]) -> (Vec<
     (cost, BuildingKind::dam().spec().work * loads)
 }
 
-pub fn heights_to(sim: &crate::SimState, cells: &[Cell], crest: f32) -> (Vec<Cell>, Vec<f32>) {
-    cells
-        .iter()
-        .filter_map(|&c| {
-            let ground = *sim.height.get(c.0, c.1)?;
-            let h = crest - ground;
-            (h > 0.05).then_some((c, h))
-        })
-        .unzip()
-}
-
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DamPreview {
     pub level: f32,

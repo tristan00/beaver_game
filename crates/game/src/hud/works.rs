@@ -182,7 +182,7 @@ pub fn remove_button(c: &Ctx, r: &mut Ui, id: BuildingId) {
     let s = c.s;
     let Some(b) = s.buildings.building(id) else { return };
     let dam = b.dam.is_some();
-    let what = if dam { "dam" } else { "canal" };
+    let what = b.kind.name().to_lowercase();
     let armed = c.hud.remove_armed.is_some_and(|(x, t)| x == id && c.now - t <= REMOVE_ARM_SECS);
     let finished = s.finished(b);
     let tip = if armed {
@@ -204,7 +204,7 @@ pub fn cap(s: &str) -> String {
 }
 
 pub fn supplied(s: &sim::SimState, id: BuildingId, cell: Cell) -> Option<(f32, f32)> {
-    let spot = sim::supply::Spot { building: id, cell };
+    let spot = sim::supply::Spot::cell(id, cell);
     let needs = sim::supply::needs(s, spot);
     let need: f32 = needs.iter().map(|a| a.1).sum();
     let got: f32 = needs.iter().map(|&(g, a)| sim::supply::delivered(s, spot, g).min(a)).sum();
@@ -324,4 +324,49 @@ pub fn chips(c: &Ctx, u: &mut Ui, id: BuildingId, gates: &[sim::gates::Gate], ro
 pub fn crew_button(r: &mut Ui, n: usize, icon: Icon, what: &str, hint: bool) {
     let word = format!("{n}");
     r.small_button(Some(icon), Some(&word), Some(HudAction::Overlay(Some(super::Overlay::Colony(super::ColonyTab::Work)))), Tip::name(what).line("Open work", ""), if hint { Small::Hint } else { Small::Idle });
+}
+
+pub fn face_button(s: &sim::SimState, r: &mut Ui, b: &sim::buildings::Building) {
+    if !sim::maintenance::can_pebble(b.kind) { return; }
+    let id = b.id;
+    let dam = b.kind.is_dam();
+    let (done_lbl, done_tip, done_sub, ing_tip, btn_lbl, btn_tip) = if dam {
+        ("Faced", "Pebble faced", "Wears", "Facing with pebbles", "Face", "Face with pebbles")
+    } else {
+        ("Lined", "Pebble-lined banks", "Silts", "Lining with pebbles", "Line", "Line banks with pebbles")
+    };
+    if b.pebbled {
+        let slower = format!("{}× slower", num(sim::maintenance::lasts(b.kind, sim::maintenance::Refit::Facing)));
+        r.stat(Icon::Pebbles, GOOD, done_lbl, None, GOOD, Tip::name(done_tip).line(done_sub, slower));
+    } else if s.maintenance.jobs.get(&id) == Some(&sim::maintenance::Refit::Facing) {
+        r.small_button(Some(Icon::Pebbles), Some("Stop"), Some(HudAction::Cmd(sim::Command::Refit { building: id, refit: None })), Tip::name(ing_tip).line("Stop", "").line("Delivered pebbles come back", ""), Small::On);
+    } else {
+        let tip = super::inspect::refit_tip(b, sim::maintenance::Refit::Facing, btn_tip, true);
+        if b.is_complete() || !dam {
+            r.small_button(Some(Icon::Pebbles), Some(btn_lbl), Some(HudAction::Cmd(sim::Command::Refit { building: id, refit: Some(sim::maintenance::Refit::Facing) })), tip, Small::Idle);
+        } else {
+            r.small_button(Some(Icon::Pebbles), Some(btn_lbl), None, tip.line("Finish the dam first", ""), Small::Idle);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn works_footer(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Building, upkeep: bool, has_pond: bool, assign_hint: bool, upkeep_hint: bool) {
+    let s = c.s;
+    let dam = b.kind.is_dam();
+    let crew = sim::agents::builders_on(s, id);
+    let crew_icon = if dam { super::words::job_icon(sim::jobs::Job::with_duty(sim::content::Duty::Build)) } else { Icon::Beaver };
+    u.row(6.0, |r| {
+        crew_button(r, crew, crew_icon, if dam { "Builders here" } else { "Diggers here" }, assign_hint);
+        upkeep_button(r, upkeep, HudAction::Cmd(sim::Command::SetUpkeep { building: id, on: !upkeep }), if dam { "Menders repair worn cells" } else { "Menders clear silt" }, upkeep_hint);
+        face_button(s, r, b);
+        pause_button(r, s, id);
+        r.spacer();
+        if dam || b.kind.is_pond_excavation() {
+            let ptip = if has_pond { Tip::name("Pond jobs & leader") } else { Tip::name("Pond jobs & leader").line("No pond yet", "") };
+            r.pebble_opt(Icon::Drop, 12.0, has_pond.then_some(HudAction::ManagePond(sim::ponds::PondId::of_dam(id))), if has_pond { Peb::Idle } else { Peb::Faded }).tip(ptip);
+        }
+        super::costs::page_button(c, r, id);
+        remove_button(c, r, id);
+    });
 }

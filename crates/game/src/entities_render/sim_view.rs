@@ -46,6 +46,15 @@ pub fn stand_y(sim: &SimState, cell: (usize, usize)) -> f32 {
     height_at_world(&sim.height, p.x, p.y) + lift_in(sim, cell)
 }
 
+pub(super) fn stand_y_in(sim: &SimState, locks: &super::raft_landing::ActiveLocks, cell: (usize, usize)) -> f32 {
+    if sim.nav.surface_at(cell) == Some(Surface::Lock) {
+        if let Some(level) = locks.chamber_level_at(cell) {
+            return level;
+        }
+    }
+    stand_y(sim, cell)
+}
+
 pub fn gait_cost(g: Gait) -> f32 {
     match g {
         Gait::Walk => WALK_COST,
@@ -59,11 +68,16 @@ pub fn is_moving(ag: &Agent) -> bool {
 }
 
 pub fn agent_world_pos(sim: &SimState, ag: &Agent, pending_days: f32) -> Vec3 {
-    let base = agent_cells_pos(sim, ag, pending_days);
+    let base = agent_cells_pos(sim, None, ag, pending_days);
     super::raft_landing::lock_pose(sim, ag, pending_days, base).map_or(base, |p| p.0)
 }
 
-fn agent_cells_pos(sim: &SimState, ag: &Agent, pending_days: f32) -> Vec3 {
+pub(super) fn agent_world_pos_in(sim: &SimState, locks: &super::raft_landing::ActiveLocks, ag: &Agent, pending_days: f32) -> Vec3 {
+    let base = agent_cells_pos(sim, Some(locks), ag, pending_days);
+    super::raft_landing::lock_pose_live(sim, locks, ag, pending_days, base).map_or(base, |p| p.0)
+}
+
+fn agent_cells_pos(sim: &SimState, locks: Option<&super::raft_landing::ActiveLocks>, ag: &Agent, pending_days: f32) -> Vec3 {
     let here = (ag.cell.0 as f32 + 0.5, ag.cell.1 as f32 + 0.5);
     let (mut frac, mut next) = (0.0, ag.cell);
     if let Some(&(n, _)) = ag.path.as_ref().and_then(|p| p.steps.first()) {
@@ -73,7 +87,10 @@ fn agent_cells_pos(sim: &SimState, ag: &Agent, pending_days: f32) -> Vec3 {
     let to = (next.0 as f32 + 0.5, next.1 as f32 + 0.5);
     let xz = cell_xz(sim, (here.0 + (to.0 - here.0) * frac, here.1 + (to.1 - here.1) * frac));
     let y = if on_water(sim, ag.cell) || on_water(sim, next) {
-        let (y0, y1) = (stand_y(sim, ag.cell), stand_y(sim, next));
+        let (y0, y1) = match locks {
+            Some(l) => (stand_y_in(sim, l, ag.cell), stand_y_in(sim, l, next)),
+            None => (stand_y(sim, ag.cell), stand_y(sim, next)),
+        };
         y0 + (y1 - y0) * frac
     } else {
         let (l0, l1) = (lift_in(sim, ag.cell), lift_in(sim, next));
@@ -114,8 +131,7 @@ pub fn pose_of(sim: &SimState, ag: &Agent, moving: bool) -> Pose {
         Task::Work { kind: WorkKind::Dig, .. } => Pose::Dig,
         Task::Watch { .. } => Pose::Watch,
         Task::Farm { job, .. } => match job {
-            sim::agents::FarmJob::FetchMud { .. }
-            | sim::agents::FarmJob::Deposit { .. }
+            sim::agents::FarmJob::Deposit { .. }
             | sim::agents::FarmJob::Plant { from: Some(_), .. } => Pose::Handle,
             sim::agents::FarmJob::Plant { from: None, .. } => Pose::Dig,
             sim::agents::FarmJob::Gather { .. } | sim::agents::FarmJob::Tend { .. } => Pose::Forage,
@@ -132,7 +148,7 @@ pub(super) fn step_progress(sim: &SimState, ag: &Agent, next: (usize, usize), pe
     let pace = sim::agents::travel_pace(&sim.nav, ag);
     let gait = ag.path.as_ref().and_then(|p| p.steps.first()).filter(|s| s.0 == next).map_or(ag.gait, |s| s.1);
     let cost = sim.nav.move_cost(ag.cell, next, pace).unwrap_or_else(|| gait_cost(gait) * sim::nav::step_length(ag.cell, next)).max(1e-3);
-    ((ag.step_frac + pending_days * MOVE_COST_PER_DAY * pace) / cost).clamp(0.0, 1.0)
+    ((ag.step_frac + pending_days.max(0.0) * MOVE_COST_PER_DAY * pace) / cost).clamp(0.0, 1.0)
 }
 
 pub fn is_wet(sim: &SimState, ag: &Agent) -> bool {
@@ -186,7 +202,6 @@ pub fn facing_of(sim: &SimState, ag: &Agent) -> Option<f32> {
             sim::agents::FarmJob::Gather { target, .. } => sim.resources.get(*target).and_then(|r| toward((r.cell.0 as f32 + 0.5, r.cell.1 as f32 + 0.5))),
             sim::agents::FarmJob::Deposit { .. } => building(*seedbed),
             sim::agents::FarmJob::Plant { from: Some(sb), .. } => building(*sb),
-            sim::agents::FarmJob::FetchMud { .. } => None,
         },
         _ => None,
     }

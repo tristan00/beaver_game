@@ -2,204 +2,62 @@ use crate::camera::OrbitCamera;
 use crate::cli::Cli;
 use crate::flow::{cell_world, family_centre, Flow, Selection};
 use crate::sim_driver::SimClock;
-use crate::state::{Sim, StartCamp};
+use crate::state::Sim;
 use bevy::prelude::*;
-use sim::{Command, SimState};
+use sim::SimState;
 
 const ARRIVAL_DISTANCE: f32 = 18.0;
 const ARRIVAL_PITCH: f32 = 1.2;
+const PREVIEW_DISTANCE: f32 = 60.0;
+const PREVIEW_PITCH: f32 = 1.0;
 
-pub fn begin(sim: &SimState, flow: &mut Flow, clock: &mut SimClock, orbit: &mut OrbitCamera, sel: &mut Selection) {
-    flow.arrive_left = 3.0;
-    let focus = family_centre(sim).unwrap_or((0.0, 0.0));
-
+fn frame(sim: &SimState, flow: &mut Flow, clock: &mut SimClock, orbit: &mut OrbitCamera, sel: &mut Selection, distance: f32, pitch: f32) {
+    let focus = family_centre(sim).unwrap_or((sim.world.size as f32 / 2.0, sim.world.size as f32 / 2.0));
     flow.focus = None;
     orbit.target = cell_world(&sim.height, focus);
-    orbit.distance = ARRIVAL_DISTANCE;
-    orbit.pitch = ARRIVAL_PITCH;
+    orbit.distance = distance;
+    orbit.pitch = pitch;
     *clock = SimClock::default();
     clock.paused = true;
     *sel = Selection::None;
 }
 
-pub fn begin_play(sim: &mut SimState, flow: &mut Flow, clock: &mut SimClock, orbit: &mut OrbitCamera, sel: &mut Selection, camp: Option<(usize, usize)>) -> Result<(), String> {
-    if sim.sandbox {
-        begin_sandbox(sim, flow, clock, orbit, sel);
-    } else {
-        if !sim.colony.is_founded() {
-            let cell = camp.filter(|&c| sim::site::can_settle(sim, c).is_ok())
-                .or_else(|| sim::site::best_site(sim))
-                .ok_or_else(|| "No suitable starting spot was found in this valley.".to_string())?;
-            crate::flow::settle(sim, flow, cell)?;
-        }
-        begin(sim, flow, clock, orbit, sel);
-    }
-    Ok(())
+pub fn begin_play(sim: &SimState, flow: &mut Flow, clock: &mut SimClock, orbit: &mut OrbitCamera, sel: &mut Selection) {
+    frame(sim, flow, clock, orbit, sel, ARRIVAL_DISTANCE, ARRIVAL_PITCH);
+    flow.welcome = sim.time_days == 0.0;
 }
 
-pub fn begin_scouting(sim: &SimState, flow: &mut Flow, clock: &mut SimClock, orbit: &mut OrbitCamera, sel: &mut Selection, around: Option<(usize, usize)>) {
-    flow.arrive_left = 0.0;
-    let focus = around.map(|c| (c.0 as f32 + 0.5, c.1 as f32 + 0.5)).unwrap_or((sim.world.size as f32 / 2.0, sim.world.size as f32 / 2.0));
-    flow.focus = None;
-    orbit.target = cell_world(&sim.height, focus);
-    orbit.distance = SCOUT_DISTANCE;
-    orbit.pitch = SCOUT_PITCH;
-    *clock = SimClock::default();
-    clock.paused = true;
-    *sel = Selection::None;
-}
-
-pub fn begin_sandbox(sim: &SimState, flow: &mut Flow, clock: &mut SimClock, orbit: &mut OrbitCamera, sel: &mut Selection) {
-    flow.arrive_left = 3.0;
-    flow.focus = None;
-    let half = sim.world.size as f32 / 2.0;
-    let n = sim.world.size;
-    let stream = (0..n * n)
-        .filter(|&i| sim.water.depth.as_slice()[i] > 0.015 && sim.water.discharge.as_slice()[i] > 0.002)
-        .min_by_key(|&i| (i % n).abs_diff(n / 2).pow(2) + (i / n).abs_diff(n / 2).pow(2))
-        .map(|i| ((i % n) as f32, (i / n) as f32))
-        .unwrap_or((half, half));
-    orbit.target = cell_world(&sim.height, stream);
-    orbit.distance = SANDBOX_DISTANCE;
-    orbit.pitch = SCOUT_PITCH;
-    *clock = SimClock::default();
-    *sel = Selection::None;
-}
-
-const SANDBOX_DISTANCE: f32 = 100.0;
-const SCOUT_DISTANCE: f32 = 60.0;
-const SCOUT_PITCH: f32 = 1.0;
-
-fn install_valley(
-    mut s: SimState,
-    camp: Option<sim::water::Cell>,
-    sim: &mut Sim,
-    start: &mut StartCamp,
-    flow: &mut Flow,
-    setup: impl FnOnce(&mut SimState, &mut Flow) -> Result<(), String>,
-) -> Result<(), String> {
-    start_recording(&mut s);
+pub fn install_valley(s: SimState, preview: bool, sim: &mut Sim, flow: &mut Flow, clock: &mut SimClock, orbit: &mut OrbitCamera, sel: &mut Selection) {
     let mut next_flow = Flow::default();
-    setup(&mut s, &mut next_flow)?;
+    if preview {
+        frame(&s, &mut next_flow, clock, orbit, sel, PREVIEW_DISTANCE, PREVIEW_PITCH);
+    } else {
+        begin_play(&s, &mut next_flow, clock, orbit, sel);
+    }
     sim.0 = s;
-    start.0 = camp;
     *flow = next_flow;
-    Ok(())
-}
-
-pub fn install_game(
-    s: SimState,
-    camp: Option<sim::water::Cell>,
-    sim: &mut Sim,
-    start: &mut StartCamp,
-    flow: &mut Flow,
-    clock: &mut SimClock,
-    orbit: &mut OrbitCamera,
-    sel: &mut Selection,
-) -> Result<(), String> {
-    install_valley(s, camp, sim, start, flow, |s, f| begin_play(s, f, clock, orbit, sel, camp))
-}
-
-pub fn install_preview(
-    s: SimState,
-    camp: Option<sim::water::Cell>,
-    sim: &mut Sim,
-    start: &mut StartCamp,
-    flow: &mut Flow,
-    clock: &mut SimClock,
-    orbit: &mut OrbitCamera,
-    sel: &mut Selection,
-) {
-    let _ = install_valley(s, camp, sim, start, flow, |s, f| {
-        if s.sandbox {
-            begin_sandbox(s, f, clock, orbit, sel);
-        } else {
-            begin_scouting(s, f, clock, orbit, sel, camp);
-        }
-        clock.paused = true;
-        Ok(())
-    });
 }
 
 pub struct StartPlugin;
 
 impl Plugin for StartPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, begin_new_game).add_systems(Update, save_recording);
+        app.add_systems(Startup, begin_new_game);
     }
-}
-
-pub fn start_recording(s: &mut SimState) {
-    if std::env::var_os("BC_RECORD").is_some() {
-        s.recorder = Some(Vec::new());
-    }
-}
-
-pub fn save_recording(time: Res<Time>, mut last: Local<(usize, f32)>, sim: Res<Sim>) {
-    let (Ok(path), Some(log)) = (std::env::var("BC_RECORD"), sim.0.recorder.as_ref()) else { return };
-    let now = time.elapsed_secs();
-    if log.len() == last.0 || now - last.1 < 2.0 {
-        return;
-    }
-    *last = (log.len(), now);
-    let header = format!("# map seed {}\n", sim.0.seed);
-    let _ = std::fs::write(&path, header + &sim::script::write_log(log));
 }
 
 fn begin_new_game(
     cli: Res<Cli>,
-    start: Res<StartCamp>,
-    mut sim: ResMut<Sim>,
+    sim: Res<Sim>,
     mut flow: ResMut<Flow>,
     mut clock: ResMut<SimClock>,
     mut orbit: ResMut<OrbitCamera>,
     mut sel: ResMut<Selection>,
 ) {
-    start_recording(&mut sim.0);
-    if sim.0.sandbox {
-        begin_sandbox(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel);
-        clock.paused = cli.screenshot.is_some();
+    if cli.load.is_none() {
+        frame(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel, PREVIEW_DISTANCE, PREVIEW_PITCH);
         return;
     }
-    if sim.0.colony.is_founded() {
-        let framed = *orbit;
-        begin(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel);
-        if cli.cam_set || cli.screenshot.is_some() {
-            *orbit = framed;
-        }
-        clock.paused = cli.screenshot.is_some();
-        return;
-    }
-    let settle = std::env::var_os("BC_SETTLE").is_some();
-    let benchmark = settle && std::env::var_os("BC_PERF").is_some();
-    let scripted = cli.colony_script.is_some() || benchmark || cli.screenshot.is_some() && settle;
-    if !scripted {
-        begin_scouting(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel, start.0);
-        return;
-    }
-    if let Some(camp) = start.0.filter(|_| !sim.0.colony.is_founded()) {
-        if let Err(e) = sim.0.apply(Command::Settle { cell: camp }) {
-            eprintln!("error: cannot settle at {camp:?}: {e}");
-            std::process::exit(1);
-        }
-    }
-    let framed = orbit.clone();
-    begin(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel);
-    if cli.colony_script.is_some() {
-        if let Some(camp) = start.0 {
-            orbit.target = cell_world(&sim.0.height, (camp.0 as f32, camp.1 as f32));
-            orbit.distance = 42.0;
-            orbit.pitch = 0.95;
-        }
-    }
-    if cli.cam_set || matches!(cli.cam.as_str(), "lodge" | "pond" | "iso-close" | "iso-wide") {
-        *orbit = framed;
-    }
-    if std::env::var_os("BC_CLOSE").is_some() {
-        if let Some(c) = family_centre(&sim.0) {
-            orbit.target = cell_world(&sim.0.height, c);
-            orbit.distance = 16.0;
-            orbit.pitch = 0.75;
-        }
-    }
+    frame(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel, ARRIVAL_DISTANCE, ARRIVAL_PITCH);
+    clock.paused = false;
 }

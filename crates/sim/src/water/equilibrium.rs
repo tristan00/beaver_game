@@ -54,6 +54,7 @@ pub(super) struct Equilibrium {
     pools: Vec<Pool>,
     pool_of: Vec<u32>,
     carry: Vec<(u32, f64)>,
+    #[serde(skip)]
     heap: BinaryHeap<(u64, u32)>,
     #[serde(skip)]
     seeds: Vec<(u64, u32)>,
@@ -69,17 +70,31 @@ pub(super) struct Equilibrium {
     row_bits: Vec<u64>,
     #[serde(skip)]
     dirty_rows: Vec<u64>,
+    #[serde(skip)]
+    tops_buf: Vec<usize>,
+    #[serde(skip)]
     pend: Vec<f64>,
+    #[serde(skip)]
     inq: Vec<bool>,
+    #[serde(skip)]
     vstamp: Vec<u64>,
+    #[serde(skip)]
     s0: Vec<f64>,
+    #[serde(skip)]
     iacc: Vec<f64>,
+    #[serde(skip)]
     oacc: Vec<f64>,
+    #[serde(skip)]
     touched: Vec<u32>,
+    #[serde(skip)]
     dstamp: Vec<u64>,
+    #[serde(skip)]
     dfwd: Vec<f64>,
+    #[serde(skip)]
     dcnt: Vec<u32>,
+    #[serde(skip)]
     crests: Vec<(u32, u32, f64)>,
+    #[serde(skip)]
     dinq: Vec<bool>,
     lake_roots: Vec<u32>,
     stamp: u64,
@@ -87,12 +102,19 @@ pub(super) struct Equilibrium {
     last_dt: f64,
     fresh: bool,
     written: Vec<u32>,
+    #[serde(skip)]
     wmark: Vec<bool>,
+    #[serde(skip)]
     fx: Vec<f32>,
+    #[serde(skip)]
     fy: Vec<f32>,
+    #[serde(skip)]
     cx: Vec<u16>,
+    #[serde(skip)]
     cy: Vec<u16>,
+    #[serde(skip)]
     faces_x: Vec<u32>,
+    #[serde(skip)]
     faces_y: Vec<u32>,
     prev_x: Vec<u32>,
     prev_y: Vec<u32>,
@@ -122,7 +144,7 @@ fn next_build() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-clone_split!(Equilibrium, built, built { zbed, recv, key, slope, own_of, pit_leaf, outlet, lake_cells, deps, dcells, dbeds, dprefix }, moving { version, n, own, slow, full, lvl, dirty, wet_deps, wet_flag, store, wet, pools, pool_of, carry, heap, seeds, seeds_asked, seeds_prev, seeding, pend, inq, vstamp, s0, iacc, oacc, touched, dstamp, dfwd, dcnt, crests, dinq, lake_roots, stamp, dt, last_dt, fresh, written, wmark, fx, fy, cx, cy, faces_x, faces_y, prev_x, prev_y }, scratch { lake_orders, row_bits, dirty_rows });
+clone_split!(Equilibrium, built, built { zbed, recv, key, slope, own_of, pit_leaf, outlet, lake_cells, deps, dcells, dbeds, dprefix, lake_roots }, moving { version, n, own, slow, full, lvl, dirty, wet_deps, wet_flag, store, wet, pools, pool_of, carry, stamp, dt, last_dt, fresh, written, prev_x, prev_y }, scratch { heap, seeds, seeds_asked, seeds_prev, seeding, lake_orders, row_bits, dirty_rows, tops_buf, pend, inq, vstamp, s0, iacc, oacc, touched, dstamp, dfwd, dcnt, crests, dinq, wmark, fx, fy, cx, cy, faces_x, faces_y });
 
 #[derive(Clone, Debug, Default)]
 struct LakeOrder {
@@ -246,11 +268,44 @@ impl Equilibrium {
         }
     }
 
-    fn tops(&self) -> Vec<usize> {
-        let mut t: Vec<usize> = self.wet_deps.iter().filter(|&&d| self.own[d as usize] > 0.0).map(|&d| self.top(d as usize)).collect();
-        t.sort_unstable();
-        t.dedup();
-        t
+    fn fill_tops(&mut self) {
+        self.tops_buf.clear();
+        for &d in &self.wet_deps {
+            if self.own[d as usize] > 0.0 {
+                let t = self.top(d as usize);
+                self.tops_buf.push(t);
+            }
+        }
+        self.tops_buf.sort_unstable();
+        self.tops_buf.dedup();
+    }
+
+    fn ensure_scratch(&mut self) {
+        let nn = self.n * self.n;
+        let nd = self.deps.len();
+        let nf = self.n * (self.n + 1);
+        if self.pend.len() != nn {
+            self.pend = vec![0.0; nn];
+            self.inq = vec![false; nn];
+            self.vstamp = vec![0; nn];
+            self.s0 = vec![0.0; nn];
+            self.iacc = vec![0.0; nn];
+            self.oacc = vec![0.0; nn];
+            self.wmark = vec![false; nn];
+            self.fresh = true;
+        }
+        if self.dstamp.len() != nd {
+            self.dstamp = vec![0; nd];
+            self.dfwd = vec![0.0; nd];
+            self.dcnt = vec![0; nd];
+            self.dinq = vec![false; nd];
+        }
+        if self.fx.len() != nf {
+            self.fx = vec![0.0; nf];
+            self.fy = vec![0.0; nf];
+            self.cx = vec![0; nf];
+            self.cy = vec![0; nf];
+        }
     }
 
     fn set_own(&mut self, d: usize, v: f64) {
@@ -476,11 +531,9 @@ impl Equilibrium {
             (h, c)
         };
         if self.version != Some(version) {
-            let _p = crate::prof::scope("step/water/engine prepare/rebuild drainage");
             self.rebuild(w);
             self.version = Some(version);
         }
-        let _p = crate::prof::scope("step/water/engine prepare/refill");
         self.init(w, h, correction, !first);
     }
 
@@ -492,9 +545,10 @@ impl Equilibrium {
         for &(c, v) in &self.carry {
             h[c as usize] += v;
         }
-        let tops = self.tops();
+        self.fill_tops();
+        let tops = std::mem::take(&mut self.tops_buf);
         let mut cells = Vec::new();
-        for t in tops {
+        for &t in &tops {
             let l = self.level(t);
             cells.clear();
             self.covered(t, l, &mut cells);
@@ -502,6 +556,7 @@ impl Equilibrium {
                 h[c as usize] += (l - self.zbed[c as usize] as f64).max(0.0) * area;
             }
         }
+        self.tops_buf = tops;
         for p in self.pools.iter().filter(|p| p.alive) {
             let l = Self::pool_level(p, p.vol);
             for &c in &p.cells {
@@ -954,12 +1009,7 @@ impl Equilibrium {
         }
         if correction != 0.0 {
             let m = (0..nn).max_by(|&a, &b| h[a].total_cmp(&h[b]).then(b.cmp(&a))).unwrap();
-            let v = h[m] + correction;
-            if v < 0.0 {
-                w.books.sources -= v;
-                w.added_volume -= v;
-            }
-            h[m] = v.max(0.0);
+            h[m] = (h[m] + correction).max(0.0);
         }
         self.own = vec![0.0; nd];
         self.slow = vec![false; nd];
@@ -1136,15 +1186,13 @@ impl Equilibrium {
     }
 
     pub(super) fn advance(&mut self, w: &mut Water, seconds: f64) {
+        self.ensure_scratch();
         let mut left = seconds;
         while left > 1.0e-6 {
             let dt = if left <= MAX_STEP_S + 1.0e-3 { left } else { MAX_STEP_S };
             self.step(w, dt);
             left -= dt;
             w.physics_seconds += dt;
-            w.steps_taken += 1;
-            w.timings.physics_s += dt;
-            w.timings.substeps += 1;
         }
     }
 
@@ -1163,8 +1211,6 @@ impl Equilibrium {
             let i = w.source_cells[k];
             let q = w.src[i] as f64 * area;
             if q > 0.0 {
-                w.books.sources += q * dt;
-                w.added_volume += q * dt;
                 self.add(i as u32, q);
             }
         }
@@ -1202,9 +1248,7 @@ impl Equilibrium {
             self.seeds.sort_unstable_by(|a, b| b.cmp(a));
             std::mem::swap(&mut self.seeds_prev, &mut self.seeds_asked);
         }
-        let mut pops = 0u64;
         let mut next = 0;
-        let _route = crate::prof::scope("step/water/engine advance/route");
         loop {
             let id = match (self.seeds.get(next).copied(), self.heap.peek().copied()) {
                 (None, None) => break,
@@ -1214,27 +1258,21 @@ impl Equilibrium {
                 }
                 _ => self.heap.pop().expect("peeked").1,
             };
-            pops += 1;
             if id < nn {
                 self.visit(w, id as usize, dt, manning);
             } else if id < nn + nd {
                 self.dinq[(id - nn) as usize] = false;
-                self.solve_root(w, (id - nn) as usize, dt);
+                self.solve_root((id - nn) as usize, dt);
             } else {
                 self.solve_pool((id - nn - nd) as usize, dt);
             }
         }
-        drop(_route);
-        crate::prof::count("step/water/engine advance/route/cells", pops);
-        w.timings.cell_updates += pops;
         self.wet.clear();
         for k in 0..self.touched.len() {
             let c = self.touched[k] as usize;
             if self.store[c] > DRY_M3 {
                 self.wet.push(c as u32);
             } else if self.store[c] > 0.0 {
-                w.books.seepage += self.store[c];
-                w.lost_volume += self.store[c];
                 self.store[c] = 0.0;
             }
         }
@@ -1262,9 +1300,7 @@ impl Equilibrium {
         }
         self.iacc[c] += rate;
         if self.outlet[c] == 2 {
-            let v = rate * dt + std::mem::take(&mut self.store[c]);
-            w.books.edges += v;
-            w.lost_volume += v;
+            self.store[c] = 0.0;
             return;
         }
         let z = w.z[c] as f64;
@@ -1311,13 +1347,8 @@ impl Equilibrium {
         self.store[c] = s0 + inflow - out;
         let delta = out - self.oacc[c];
         self.oacc[c] = out;
-        if delta > 1.0e-12 {
-            if self.outlet[c] == 1 {
-                w.books.edges += delta;
-                w.lost_volume += delta;
-            } else {
-                self.add(self.recv[c], delta / dt);
-            }
+        if delta > 1.0e-12 && self.outlet[c] != 1 {
+            self.add(self.recv[c], delta / dt);
         }
     }
 
@@ -1329,7 +1360,7 @@ impl Equilibrium {
         v
     }
 
-    fn solve_root(&mut self, w: &mut Water, d: usize, dt: f64) {
+    fn solve_root(&mut self, d: usize, dt: f64) {
         if !self.deps[d].spill.is_finite() {
             return;
         }
@@ -1350,8 +1381,6 @@ impl Equilibrium {
                 let q = super::WEIR as f64 * b * dh * dh.sqrt();
                 let v = (q * dt).min(-x);
                 if v > 0.0 {
-                    w.books.sources += v;
-                    w.added_volume += v;
                     self.set_own(d, self.own[d] + v);
                 }
             }
@@ -1443,8 +1472,9 @@ impl Equilibrium {
     }
 
     pub(super) fn environment(&mut self, w: &mut Water, days: f64) {
-        { let _p = crate::prof::scope("step/water/engine weather/riverbed"); w.update_riverbed(days as f32); }
-        let forcing = w.forcing();
+        self.ensure_scratch();
+        w.update_riverbed(days as f32);
+        let forcing = w.forcing_cached();
         let area = (w.cell_m * w.cell_m) as f64;
         let r = forcing.rain as f64 * days;
         let e = w.config.evaporation as f64 * forcing.evaporation as f64 * days;
@@ -1456,10 +1486,9 @@ impl Equilibrium {
             let inf = if bed[i] < 0.5 && !canal[i] { 4.0 * s } else { s };
             (ev, inf.min((depth + r - ev).max(0.0)))
         };
-        let (mut rain, mut evap, mut seep) = (0.0, 0.0, 0.0);
-        let _lakes = crate::prof::scope("step/water/engine weather/lakes");
-        let tops = self.tops();
-        for t in tops {
+        self.fill_tops();
+        let tops = std::mem::take(&mut self.tops_buf);
+        for &t in &tops {
             let l = self.level(t);
             let at = self.lake_order(t, l);
             let (mut rn, mut ev, mut sp) = (0.0, 0.0, 0.0);
@@ -1470,46 +1499,30 @@ impl Equilibrium {
                 ev += a;
                 sp += b;
             }
-            let (rn, ev, sp) = (rn * area, ev * area, sp * area);
-            let net = rn - ev - sp;
-            rain += rn;
+            let net = (rn - ev - sp) * area;
             if net >= 0.0 {
-                evap += ev;
-                seep += sp;
                 self.deposit(t, net);
             } else {
-                let got = self.drain(t, -net);
-                let f = if ev + sp > 0.0 { (rn + got) / (ev + sp) } else { 0.0 };
-                evap += ev * f;
-                seep += sp * f;
+                self.drain(t, -net);
             }
         }
-        drop(_lakes);
-        let _p = crate::prof::scope("step/water/engine weather/pools and reaches");
+        self.tops_buf = tops;
         for k in 0..self.pools.len() {
             if !self.pools[k].alive {
                 continue;
             }
             let l = Self::pool_level(&self.pools[k], self.pools[k].vol);
-            let (mut rn, mut ls) = (0.0, (0.0, 0.0));
+            let (mut rn, mut ls) = (0.0, 0.0);
             for &c in &self.pools[k].cells {
                 let depth = l - w.z[c as usize] as f64;
                 if depth > 0.0 {
                     let (a, b) = loss(c as usize, depth);
                     rn += r * area;
-                    ls.0 += a * area;
-                    ls.1 += b * area;
+                    ls += (a + b) * area;
                 }
             }
             let pool = &mut self.pools[k];
-            let net = rn - ls.0 - ls.1;
-            let after = (pool.vol + net).max(0.0);
-            let lost = pool.vol + rn - after;
-            let f = if ls.0 + ls.1 > 0.0 { lost / (ls.0 + ls.1) } else { 0.0 };
-            pool.vol = after;
-            rain += rn;
-            evap += ls.0 * f;
-            seep += ls.1 * f;
+            pool.vol = (pool.vol + rn - ls).max(0.0);
         }
         for &c in &self.wet {
             let c = c as usize;
@@ -1519,19 +1532,8 @@ impl Equilibrium {
             }
             let depth = v / area;
             let (a, b) = loss(c, depth);
-            let after = (v + (r - a - b) * area).max(0.0);
-            let lost = v + r * area - after;
-            let f = if a + b > 0.0 { lost / ((a + b) * area) } else { 0.0 };
-            self.store[c] = after;
-            rain += r * area;
-            evap += a * area * f;
-            seep += b * area * f;
+            self.store[c] = (v + (r - a - b) * area).max(0.0);
         }
-        w.books.rain += rain;
-        w.books.evaporation += evap;
-        w.books.seepage += seep;
-        w.added_volume += rain;
-        w.lost_volume += evap + seep;
     }
 
     fn write(&mut self, w: &mut Water, c: usize, h: f64) {
@@ -1578,6 +1580,7 @@ impl Equilibrium {
     }
 
     pub(super) fn publish(&mut self, w: &mut Water) {
+        self.ensure_scratch();
         let n = self.n;
         let area = (w.cell_m * w.cell_m) as f64;
         if std::mem::take(&mut self.fresh) {
@@ -1599,15 +1602,14 @@ impl Equilibrium {
         for row in &mut w.rows {
             row.clear();
         }
-        let _lakes = crate::prof::scope("step/water/engine publish/lakes");
-        crate::prof::count("step/water/engine publish/lakes/edge cells", self.lake_cells.len() as u64);
         for k in 0..self.lake_cells.len() {
             let c = self.lake_cells[k] as usize;
             let h = w.lake_level.as_slice()[c] as f64 - w.z[c] as f64;
             self.write(w, c, h);
         }
-        let tops = self.tops();
-        for t in tops {
+        self.fill_tops();
+        let tops = std::mem::take(&mut self.tops_buf);
+        for &t in &tops {
             let l = self.level(t);
             let at = self.lake_order(t, l);
             let lake = std::mem::take(&mut self.lake_orders[at].cells);
@@ -1650,8 +1652,7 @@ impl Equilibrium {
                 }
             }
         }
-        drop(_lakes);
-        let _reaches = crate::prof::scope("step/water/engine publish/pools and reaches");
+        self.tops_buf = tops;
         for k in 0..self.pools.len() {
             if !self.pools[k].alive {
                 continue;
@@ -1737,9 +1738,6 @@ impl Equilibrium {
             }
         }
         self.crests = crests;
-        drop(_reaches);
-        let _p = crate::prof::scope("step/water/engine publish/faces and rows");
-        crate::prof::count("step/water/engine publish/faces and rows/wet cells", self.written.len() as u64);
         let _ = area;
         for k in 0..self.faces_x.len() {
             let f = self.faces_x[k] as usize;
@@ -1757,7 +1755,6 @@ impl Equilibrium {
         std::mem::swap(&mut self.prev_y, &mut self.faces_y);
         self.faces_x.clear();
         self.faces_y.clear();
-        let _rows = crate::prof::scope("step/water/engine publish/faces and rows/row runs");
         let wpr = n.div_ceil(64);
         let dwords = n.div_ceil(64);
         if self.row_bits.len() != n * wpr {
@@ -1825,12 +1822,4 @@ impl Equilibrium {
     fn dt_last(&self) -> f64 {
         self.last_dt.max(1.0e-9)
     }
-}
-
-impl super::WaterEngine for Equilibrium {
-    fn prepare(&mut self, w: &mut Water, sync: bool) { Equilibrium::prepare(self, w, sync) }
-    fn advance(&mut self, w: &mut Water, seconds: f64) { Equilibrium::advance(self, w, seconds) }
-    fn environment(&mut self, w: &mut Water, days: f64) { Equilibrium::environment(self, w, days) }
-    fn publish(&mut self, w: &mut Water) { Equilibrium::publish(self, w) }
-    fn total_volume(&self) -> Option<f64> { self.version.map(|_| self.total()) }
 }

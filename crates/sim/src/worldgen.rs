@@ -468,17 +468,3 @@ pub fn from_heights(seed: u64, size: usize, raw: Vec<f32>, map: &RealMap) -> Res
         forest: grid_from(n, forest),
     })
 }
-
-pub fn fixture(seed: u64) -> World {
-    let n = 128;
-    let raw: Vec<f32> = (0..n * n)
-        .map(|i| {
-            let (x, y) = ((i % n) as f32, (i / n) as f32);
-            let wobble = 6.0 * ((x + seed as f32) * 0.07).sin();
-            8.0 - 0.01 * x + 0.08 * (y - 64.0 - wobble).abs()
-        })
-        .collect();
-    let cover: Vec<u8> = (0..n * n).map(|i| if (i / n + i % n + seed as usize) % 7 == 0 { 30 } else { 10 }).collect();
-    let real = RealMap { cell_m: 1.0, inflows: &[(0, 64, 0.5)], cover: Some(&cover), flora: "default" };
-    from_heights(seed, n, raw, &real).expect("the fixture valley is a valid world")
-}

@@ -126,6 +126,8 @@ pub struct Grid<T> {
     identity: u64,
     revision: u64,
     #[serde(skip)]
+    marked: u64,
+    #[serde(skip)]
     copied: (u64, u64),
     #[serde(skip)]
     swept: u64,
@@ -136,34 +138,50 @@ pub struct Grid<T> {
 pub(crate) struct Marks<'a> {
     tiles: &'a mut [u64],
     swept: &'a mut u64,
+    revision: &'a mut u64,
+    marked: &'a mut u64,
     cols: usize,
     stamp: u64,
+    bumped: bool,
 }
 
 impl Marks<'_> {
     #[inline]
+    fn ensure_bumped(&mut self) {
+        if !self.bumped {
+            self.bumped = true;
+            *self.revision = self.revision.wrapping_add(1);
+            *self.marked = *self.revision;
+            self.stamp = *self.revision;
+        }
+    }
+
+    #[inline]
     pub(crate) fn at(&mut self, x: usize, y: usize) {
+        self.ensure_bumped();
         stamp_cell(self.tiles, self.cols, x, y, self.stamp);
     }
 
     pub(crate) fn all(&mut self) {
+        self.ensure_bumped();
         *self.swept = self.stamp;
     }
 
     pub(crate) fn tile(&mut self, tx: usize, ty: usize) {
+        self.ensure_bumped();
         self.tiles[ty * self.cols + tx] = self.stamp;
     }
 }
 
 impl<T> Default for Grid<T> {
     fn default() -> Self {
-        Self { width: 0, height: 0, data: Vec::new(), identity: 0, revision: 0, copied: (0, 0), swept: 0, tiles: Vec::new() }
+        Self { width: 0, height: 0, data: Vec::new(), identity: 0, revision: 0, marked: 0, copied: (0, 0), swept: 0, tiles: Vec::new() }
     }
 }
 
 impl<T:Clone> Clone for Grid<T> {
     fn clone(&self)->Self {
-        Self{width:self.width,height:self.height,data:self.data.clone(),identity:next_identity(),revision:self.revision,copied:self.version(),swept:self.swept,tiles:self.tiles.clone()}
+        Self{width:self.width,height:self.height,data:self.data.clone(),identity:next_identity(),revision:self.revision,marked:self.marked,copied:self.version(),swept:self.swept,tiles:self.tiles.clone()}
     }
     fn clone_from(&mut self,src:&Self) {
         if self.copied==src.version() && self.revision==src.revision && self.data.len()==src.data.len() {
@@ -174,6 +192,7 @@ impl<T:Clone> Clone for Grid<T> {
         self.data.clone_from(&src.data);
         self.identity=next_identity();
         self.revision=src.revision;
+        self.marked=src.marked;
         self.copied=src.version();
         self.swept=src.swept;
         self.tiles.clone_from(&src.tiles);
@@ -203,7 +222,7 @@ impl<T:PartialEq> PartialEq for Grid<T> {
 impl<T: Clone> Grid<T> {
     pub fn new(width: usize, height: usize, fill: T) -> Self {
         assert!(width > 0 && height > 0, "Grid dimensions must be non-zero");
-        Self { width, height, data: vec![fill; width * height], identity:next_identity(), revision:0, copied:(0,0), swept:0, tiles:Vec::new() }
+        Self { width, height, data: vec![fill; width * height], identity:next_identity(), revision:0, marked:0, copied:(0,0), swept:0, tiles:Vec::new() }
     }
 }
 
@@ -219,6 +238,7 @@ impl<T> Grid<T> {
     pub fn get_mut(&mut self, x: usize, y: usize) -> Option<&mut T> {
         if !self.in_bounds(x,y) {return None;}
         self.revision=self.revision.wrapping_add(1);
+        self.marked=self.revision;
         let (stamp, cols) = (self.revision, self.tile_cols());
         stamp_cell(self.tile_stamps(), cols, x, y, stamp);
         Some(&mut self.data[y*self.width+x])
@@ -227,7 +247,14 @@ impl<T> Grid<T> {
     pub fn as_slice(&self) -> &[T] { &self.data }
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         self.revision=self.revision.wrapping_add(1);
+        self.marked=self.revision;
         self.swept=self.revision;
+        &mut self.data
+    }
+    pub(crate) fn cells_raw(&mut self) -> &mut [T] { &mut self.data }
+    pub(crate) fn bump_data(&mut self) { self.revision = self.revision.wrapping_add(1); }
+    pub(crate) fn cells_unmarked(&mut self) -> &mut [T] {
+        self.revision = self.revision.wrapping_add(1);
         &mut self.data
     }
     pub(crate) fn version(&self)->(u64,u64) {(self.identity,self.revision)}
@@ -242,10 +269,10 @@ impl<T> Grid<T> {
     }
 
     pub(crate) fn cells_and_marks(&mut self) -> (&mut [T], Marks<'_>) {
-        self.revision = self.revision.wrapping_add(1);
-        let (stamp, cols) = (self.revision, self.tile_cols());
+        let cols = self.tile_cols();
+        let stamp = self.revision;
         self.tile_stamps();
-        (&mut self.data, Marks { tiles: &mut self.tiles, swept: &mut self.swept, cols, stamp })
+        (&mut self.data, Marks { tiles: &mut self.tiles, swept: &mut self.swept, revision: &mut self.revision, marked: &mut self.marked, cols, stamp, bumped: false })
     }
 
     pub fn origin(&self) -> u64 {
@@ -253,6 +280,8 @@ impl<T> Grid<T> {
     }
 
     pub fn stamp(&self) -> (u64, u64) { (self.origin(), self.revision) }
+
+    pub fn marked_stamp(&self) -> (u64, u64) { (self.origin(), self.marked) }
 
     pub fn tile_stamp(&self, tx: usize, ty: usize) -> u64 {
         self.swept.max(self.tiles.get(ty * self.tile_cols() + tx).copied().unwrap_or(0))

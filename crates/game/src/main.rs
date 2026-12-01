@@ -11,16 +11,10 @@ mod fog_render;
 mod hud;
 mod icons;
 mod input;
-mod input_trace;
 mod menu;
 mod palette;
 mod picking;
-mod recording;
-mod perf;
-mod report_capture;
-mod sandbox;
 mod savegame;
-mod screenshot;
 mod seasonal;
 mod sim_driver;
 mod skins;
@@ -32,38 +26,16 @@ mod weather_render;
 
 use bevy::prelude::*;
 
-fn primary_window(automated: bool) -> Window {
-    let size = std::env::var("BEAVER_WINDOW").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))));
-    if automated {
-        return Window {
-            title: "Beaver Colony".into(),
-            resolution: size.unwrap_or((1600, 900)).into(),
-            mode: bevy::window::WindowMode::Windowed,
-            visible: false,
-            focused: false,
-            skip_taskbar: true,
-            ..default()
-        };
+fn primary_window() -> Window {
+    Window {
+        title: "Beaver Colony".into(),
+        resolution: (1280, 720).into(),
+        mode: bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary),
+        ..default()
     }
-    let mode = if size.is_some() { bevy::window::WindowMode::Windowed } else { bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary) };
-    Window { title: "Beaver Colony".into(), resolution: size.unwrap_or((1280, 720)).into(), mode, ..default() }
-}
-
-fn install_panic_hook() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let msg = format!("PANIC {info}\n{}", std::backtrace::Backtrace::force_capture());
-        let dir = input_trace::captures();
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(format!("crash-{}.log", input_trace::stamp())), &msg);
-        sim::trace::event(&msg);
-        sim::trace::flush();
-        prev(info);
-    }));
 }
 
 fn main() -> AppExit {
-    install_panic_hook();
     let cli = match cli::Cli::parse(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(msg) => {
@@ -72,17 +44,12 @@ fn main() -> AppExit {
         }
     };
     os_timer::high_resolution();
-    let automated = cli.is_automated();
     let mut app = App::new();
-    let mut tp = TaskPoolOptions::default();
-    if let Some(n) = std::env::var("BEAVER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
-        tp.compute = bevy::app::TaskPoolThreadAssignmentPolicy { min_threads: n, max_threads: n, percent: 1.0, on_thread_spawn: None, on_thread_destroy: None };
-    }
-    app.add_plugins(DefaultPlugins.set(TaskPoolPlugin { task_pool_options: tp }).set(AssetPlugin {
+    app.add_plugins(DefaultPlugins.set(AssetPlugin {
         file_path: "assets".to_string(),
         ..default()
     }).set(WindowPlugin {
-        primary_window: Some(primary_window(automated)),
+        primary_window: Some(primary_window()),
         ..default()
     }).set(bevy::render::RenderPlugin {
         render_creation: bevy::render::settings::WgpuSettings {
@@ -97,22 +64,17 @@ fn main() -> AppExit {
         ..default()
     }))
     .insert_resource(cli)
-    .add_systems(Last, log_slow_frames)
     .add_plugins((
         state::StatePlugin,
         sim_driver::SimDriverPlugin,
         flow::FlowPlugin,
         camera::CameraPlugin,
         input::InputPlugin,
-        input_trace::InputTracePlugin,
         startflow::StartPlugin,
         app_icon::AppIconPlugin,
         icons::IconsPlugin,
         hud::HudPlugin,
         menu::MenuPlugin,
-        sandbox::SandboxPlugin,
-        perf::PerfPlugin,
-        report_capture::ReportCapturePlugin,
     ))
     .add_plugins((
         terrain_render::TerrainRenderPlugin,
@@ -121,13 +83,9 @@ fn main() -> AppExit {
         weather_render::WeatherRenderPlugin,
         entities_render::EntitiesRenderPlugin,
         audio::AudioPlugin,
-        screenshot::ScreenshotPlugin,
-        recording::RecordingPlugin,
         savegame::SaveGamePlugin,
     ));
-    let exit = app.run();
-    sim::trace::flush();
-    exit
+    app.run()
 }
 
 mod os_timer {
@@ -173,15 +131,4 @@ mod os_timer {
 
     #[cfg(not(windows))]
     pub fn high_resolution() {}
-}
-
-fn log_slow_frames(time: Res<Time<Real>>, mut n: Local<u64>) {
-    *n += 1;
-    if std::env::var_os("BC_FRAME_LOG").is_none() {
-        return;
-    }
-    let dt = time.delta_secs();
-    if dt > 0.05 || *n % 300 == 0 {
-        info!("frame {} at {:.2}s took {:.0} ms", *n, time.elapsed_secs(), dt * 1000.0);
-    }
 }

@@ -1,15 +1,14 @@
 use super::*;
 
 pub(super) fn commit_line(sim: &mut sim::SimState, hud: &mut HudState) -> Option<BuildingId> {
-    if hud.line.is_empty() || !matches!(hud.tool, Tool::Dam | Tool::Canal) {
+    if hud.line.is_empty() || !hud.tool.is_line() {
         return None;
     }
     let extending = hud.extending;
     let res: Result<(), String> = match (hud.tool, extending) {
-        (Tool::Canal, Some(canal)) => sim.apply(sim::Command::GrowCanal { canal, growth: sim::CanalGrowth::Extend, cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
-        (Tool::Canal, None) => sim.apply(sim::Command::PlaceCanal { cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
-        (Tool::Dam, Some(dam)) => sim.apply(sim::Command::GrowDam { dam, growth: sim::DamGrowth::Extend, cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
-        (Tool::Dam, None) => sim.apply(sim::Command::PlaceDam { cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
+        (Tool::Place(kind), Some(id)) if kind.is_dam() => sim.apply(sim::Command::GrowDam { dam: id, growth: sim::DamGrowth::Extend, cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
+        (Tool::Place(_), Some(canal)) => sim.apply(sim::Command::GrowCanal { canal, growth: sim::CanalGrowth::Extend, cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
+        (Tool::Place(kind), None) => sim.apply(sim::Command::PlaceLine { kind, cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
         _ => return None,
     };
     match res {
@@ -66,6 +65,8 @@ fn clean_removed_site(s: &sim::SimState, hud: &mut HudState, sel: &mut Selection
 #[allow(clippy::too_many_arguments)]
 pub(super) fn button_actions(
     q: Query<(&Interaction, &HudAction), Changed<Interaction>>,
+    rq: Query<(&Interaction, &ui::RightAction)>,
+    mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     mut sim: ResMut<Sim>,
@@ -78,9 +79,11 @@ pub(super) fn button_actions(
 ) {
     let now = time.elapsed_secs();
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let actions: Vec<HudAction> = q.iter().filter(|(i, _)| **i == Interaction::Pressed).map(|(_, a)| a.clone()).collect();
+    let mut actions: Vec<HudAction> = q.iter().filter(|(i, _)| **i == Interaction::Pressed).map(|(_, a)| a.clone()).collect();
+    if mouse.just_pressed(MouseButton::Right) {
+        actions.extend(rq.iter().filter(|(i, _)| **i != Interaction::None).map(|(_, a)| a.0.clone()));
+    }
     for a in actions {
-        sim::trace::event(format!("HUD_ACTION {a:?}"));
         let s = &mut sim.0;
         match a {
             HudAction::Cmd(c) => {
@@ -168,7 +171,8 @@ pub(super) fn button_actions(
             HudAction::GrowCanal(canal, growth) => {
                 if growth == sim::CanalGrowth::Extend {
                     if let Some(end) = sim::canals::canal(s, canal).map(|k| k.end()) {
-                        hud.set_tool(Tool::Canal);
+                        let kind = s.buildings.building(canal).map_or_else(BuildingKind::canal, |b| b.kind);
+                        hud.set_tool(Tool::Place(kind));
                         hud.extending = Some(canal);
                         hud.corners = vec![end];
                         hud.swallow_click();
@@ -279,7 +283,7 @@ pub(super) fn button_actions(
             }
             HudAction::OpenWorks(id) => {
                 hud.works_tab = match s.buildings.building(id) {
-                    Some(b) if b.kind.is_dam() || b.kind.is_basin() => WorksTab::Dams,
+                    Some(b) if b.kind.is_dam() => WorksTab::Dams,
                     Some(b) if b.kind.is_canal() => WorksTab::Canals,
                     Some(b) if b.kind.docks_rafts() => WorksTab::Rafts,
                     _ => WorksTab::Buildings,
@@ -304,6 +308,14 @@ pub(super) fn button_actions(
             }
             HudAction::Follow(id) => hud.follow = if hud.follow == Some(id) { None } else { Some(id) },
             HudAction::Badge(key) => hud.open_badge = if hud.open_badge.as_ref() == Some(&key) { None } else { Some(key) },
+            HudAction::SnoozeAlert(kind) => {
+                hud.snooze_instance = s.instance;
+                hud.snoozed.insert(kind, s.time_days + sim::calendar::SEASON_DAYS);
+                if hud.open_badge.as_deref() == Some(format!("alert:{kind:?}").as_str()) {
+                    hud.open_badge = None;
+                }
+            }
+            HudAction::RestoreSnoozed => hud.snoozed.clear(),
             HudAction::ClearPicks => hud.dam_cells.clear(),
             HudAction::ClosePanel(p, selected) => {
                 hud.pinned.retain(|x| *x != p);

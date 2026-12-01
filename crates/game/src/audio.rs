@@ -11,7 +11,7 @@ use mix::{AudioWorld, Cell, VolumeSettings};
 use player::{Bank, Mix, Player, Sound};
 pub use player::SAMPLE_RATE;
 use std::num::NonZero;
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 static BROOK: &[u8] = include_bytes!("../audio/brook.ogg");
@@ -146,33 +146,16 @@ fn load_bank() -> Option<Bank> {
 #[derive(Resource, Clone)]
 struct SharedMix(Arc<Mutex<Mix>>);
 
-#[derive(Resource, Clone, Default)]
-pub struct AudioTap(Arc<Mutex<Option<mpsc::SyncSender<Vec<i16>>>>>);
-
-impl AudioTap {
-    pub fn set(&self, tx: Option<mpsc::SyncSender<Vec<i16>>>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = tx;
-    }
-    pub(crate) fn push(&self, samples: &[f32]) {
-        if let Some(tx) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let pcm = samples.iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
-            let _ = tx.try_send(pcm);
-        }
-    }
-}
-
 #[derive(Asset, TypePath)]
 struct Soundscape {
     shared: Arc<Mutex<Mix>>,
     bank: Arc<OnceLock<Arc<Bank>>>,
-    tap: AudioTap,
 }
 
 struct SoundscapeStream {
     player: Player,
     shared: Arc<Mutex<Mix>>,
     bank: Arc<OnceLock<Arc<Bank>>>,
-    tap: AudioTap,
     buf: Vec<f32>,
     pos: usize,
 }
@@ -188,7 +171,6 @@ impl Iterator for SoundscapeStream {
             }
             let mix = *self.shared.lock().unwrap_or_else(|e| e.into_inner());
             self.player.render(&mix, &mut self.buf);
-            self.tap.push(&self.buf);
             self.pos = 0;
         }
         self.pos += 1;
@@ -214,7 +196,7 @@ impl Source for SoundscapeStream {
 impl Decodable for Soundscape {
     type Decoder = SoundscapeStream;
     fn decoder(&self) -> Self::Decoder {
-        SoundscapeStream { player: Player::new(), shared: self.shared.clone(), bank: self.bank.clone(), tap: self.tap.clone(), buf: vec![0.0; 2048], pos: 2048 }
+        SoundscapeStream { player: Player::new(), shared: self.shared.clone(), bank: self.bank.clone(), buf: vec![0.0; 2048], pos: 2048 }
     }
 }
 
@@ -224,21 +206,18 @@ impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
         let kept = std::fs::read_to_string(sound_path()).map(|t| AudioVolumes::from_text(&t)).unwrap_or(AudioVolumes(VolumeSettings::default()));
         app.insert_resource(kept).add_systems(Update, keep_volumes);
-        if app.world().resource::<crate::cli::Cli>().screenshot.is_some()
-            || app.world().get_resource::<Assets<AudioSource>>().is_none()
-        {
+        if app.world().get_resource::<Assets<AudioSource>>().is_none() {
             return;
         }
         let shared = SharedMix(Arc::new(Mutex::new(Mix::default())));
         app.add_audio_source::<Soundscape>()
             .insert_resource(shared)
-            .init_resource::<AudioTap>()
             .add_systems(Startup, start_soundscape)
             .add_systems(Update, (volume_keys, update_mix).chain());
     }
 }
 
-fn start_soundscape(mut commands: Commands, mut assets: ResMut<Assets<Soundscape>>, shared: Res<SharedMix>, tap: Res<AudioTap>) {
+fn start_soundscape(mut commands: Commands, mut assets: ResMut<Assets<Soundscape>>, shared: Res<SharedMix>) {
     let bank = Arc::new(OnceLock::new());
     let slot = bank.clone();
     std::thread::spawn(move || {
@@ -246,7 +225,7 @@ fn start_soundscape(mut commands: Commands, mut assets: ResMut<Assets<Soundscape
             let _ = slot.set(Arc::new(b));
         }
     });
-    let handle = assets.add(Soundscape { shared: shared.0.clone(), bank, tap: tap.clone() });
+    let handle = assets.add(Soundscape { shared: shared.0.clone(), bank });
     commands.spawn((AudioPlayer(handle), PlaybackSettings::ONCE));
 }
 
@@ -308,7 +287,6 @@ fn update_mix(
     wolves: Option<Res<crate::hud::WolfCues>>,
     mut wolf_sound: Local<WolfSound>,
 ) {
-    let _p = ::sim::prof::scope("game/update mix");
     *since += time.delta_secs();
     let cue = slaps.as_ref().is_some_and(|s| s.is_changed()) || floods.as_ref().is_some_and(|f| f.is_changed()) || wolves.as_ref().is_some_and(|w| w.is_changed());
     if *since < 0.1 && !vols.is_changed() && !cue {

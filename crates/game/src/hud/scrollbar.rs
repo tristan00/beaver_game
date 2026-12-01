@@ -192,9 +192,16 @@ pub fn sync_scrollbars(
         let view = thumb.axis.pick(vp_comp.size()) * inv;
         let content = thumb.axis.pick(vp_comp.content_size()) * inv;
         if let Some((len, start, _)) = bar_geometry(view, content, thumb.axis.get(&pos), track_len) {
+            let (wl, ws) = (Val::Px(len), Val::Px(start));
             match thumb.axis {
-                Axis::Y => { node.height = Val::Px(len); node.top = Val::Px(start); }
-                Axis::X => { node.width = Val::Px(len); node.left = Val::Px(start); }
+                Axis::Y => {
+                    if node.height != wl { node.height = wl; }
+                    if node.top != ws { node.top = ws; }
+                }
+                Axis::X => {
+                    if node.width != wl { node.width = wl; }
+                    if node.left != ws { node.left = ws; }
+                }
             }
         }
         let active = drag.0.is_some_and(|d| d.target == thumb.target && d.axis == thumb.axis) || *inter != Interaction::None;

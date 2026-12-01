@@ -68,11 +68,10 @@ fn explored_view(s: &sim::SimState) -> Option<(f32, f32, f32)> {
     Some((left, top, span))
 }
 
-pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, orbit: Res<crate::camera::OrbitCamera>, img: Option<ResMut<MinimapImage>>, mut images: ResMut<Assets<Image>>) {
-    let _p = ::sim::prof::scope("game/update minimap");
-    let Some(mut img) = img else { return };
+pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, mut turn_next: Local<f32>, mut cached_maxh: Local<(u64, f32)>, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, orbit: Res<crate::camera::OrbitCamera>, img: Option<ResMut<MinimapImage>>, mut images: ResMut<Assets<Image>>) {
+    let Some(mut img) = img else { return; };
     let now = time.elapsed_secs();
-    let turned = (orbit.yaw - img.yaw).abs() > 0.01;
+    let turned = (orbit.yaw - img.yaw).abs() > 0.01 && now >= *turn_next;
     if now < *next && !turned {
         return;
     }
@@ -82,10 +81,16 @@ pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, sim: Res<Sim
         let Some(view) = explored_view(s) else { return };
         img.view = view;
     }
+    if turned {
+        *turn_next = now + 0.05;
+    }
     img.yaw = orbit.yaw;
     let view = img.view;
     let n = s.world.size;
-    let maxh = s.height.as_slice().iter().copied().fold(1.0f32, f32::max);
+    if cached_maxh.0 != s.instance {
+        *cached_maxh = (s.instance, s.height.as_slice().iter().copied().fold(1.0f32, f32::max));
+    }
+    let maxh = cached_maxh.1;
     let pal = crate::terrain_render::Palette::at(season.phase);
     let px = view.2 / RES as f32;
     let cell_at = |x: f32, y: f32| -> Option<(usize, usize)> {
@@ -152,7 +157,7 @@ pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, sim: Res<Sim
 pub(super) fn minimap_click(q: Query<(&Interaction, &RelativeCursorPosition, &TagComp)>, map: Option<Res<MinimapImage>>, sim: Res<Sim>, mut orbit: ResMut<crate::camera::OrbitCamera>) {
     let Some(map) = map else { return };
     for (i, rel, tag) in &q {
-        if tag.0 != Tag::Minimap || *i != Interaction::Pressed {
+        if tag.0 != super::ui::Tag::Minimap || *i != Interaction::Pressed {
             continue;
         }
         let Some(n) = rel.normalized else { continue };

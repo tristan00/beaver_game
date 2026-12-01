@@ -3,19 +3,8 @@ pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-pub fn parse_phase(value: &str) -> Option<f32> {
-    match value {
-        "spring" => Some(0.125),
-        "summer" => Some(0.375),
-        "autumn" => Some(0.625),
-        "winter" => Some(0.875),
-        n => n.parse::<f32>().ok().filter(|p| p.is_finite()).map(|p| p.rem_euclid(1.0)),
-    }
-}
-
 pub fn phase(time_days: f64) -> f32 {
-    std::env::var("BEAVER_SEASON").ok().and_then(|v| parse_phase(&v))
-        .unwrap_or_else(|| sim::calendar::year_phase(time_days))
+    sim::calendar::year_phase(time_days)
 }
 
 const YEAR: f32 = sim::calendar::YEAR_DAYS as f32;

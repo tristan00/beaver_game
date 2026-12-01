@@ -1,11 +1,11 @@
 use super::meshgen::{build_mesh, hex, mix, v, Mb};
 use super::sim_view::cell_xz;
-use super::wolf::{ax, coat as base_coat, ease_toward, env_floats, gait_mix, gallery_env, ground_pt, lerp_t, quadruped_feet, quadruped_legs, terrain_slope, GaitTable, WolfTrack};
+use super::wolf::{ax, coat as base_coat, ease_toward, gait_mix, ground_pt, lerp_t, quadruped_feet, quadruped_legs, terrain_slope, GaitTable, WolfTrack};
 use super::Models;
 use crate::seasonal::smooth as smooth01;
 use crate::state::Sim;
 use bevy::prelude::*;
-use sim::wildlife::{Doing, Food, Kind};
+use sim::wildlife::{Doing, Kind};
 use std::f32::consts::{PI, TAU};
 
 const DEER_SIZE: f32 = 1.0;
@@ -37,7 +37,7 @@ pub struct WildlifePlugin;
 
 impl Plugin for WildlifePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, init_meshes).add_systems(Update, (drive, follow).chain());
+        app.add_systems(Startup, init_meshes).add_systems(Update, drive);
     }
 }
 
@@ -91,8 +91,6 @@ struct Wild(u32);
 #[derive(Component)]
 struct Carcass(u64);
 
-#[derive(Component)]
-pub(super) struct GalleryBeast { speed: f32, doing: Doing, alt: f32, dead: bool }
 
 fn hash(n: u32) -> f32 {
     let mut x = n.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
@@ -389,58 +387,34 @@ fn spawn(commands: &mut Commands, wm: &WildMeshes, m: &Models, kind: Kind, id: u
     root
 }
 
-pub(super) fn spawn_gallery(commands: &mut Commands, wm: &WildMeshes, m: &Models, centre: Vec3, ground: impl Fn(f32, f32) -> f32) {
-    let (yaw, only) = gallery_env();
-    let (feed, rest) = (Doing::Feed { food: Food::Pile(0), until: 0.0 }, Doing::Rest { until: 0.0 });
-    let rows: [(Kind, f32, &[(f32, Doing, f32, bool, u32)]); 3] = [
-        (Kind::Deer, -3.0, &[(0.0, Doing::Wander, 0.0, false, 1), (1.5, Doing::Wander, 0.0, false, 1), (3.4, Doing::Wander, 0.0, false, 1), (10.0, Doing::Flee, 0.0, false, 1), (0.0, feed, 0.0, false, 1), (0.0, rest, 0.0, false, 1), (0.0, Doing::Caught, 0.0, false, 1), (0.0, Doing::Caught, 0.0, true, 1), (1.5, Doing::Wander, 0.0, false, 3)]),
-        (Kind::Rabbit, 0.0, &[(0.0, Doing::Wander, 0.0, false, 1), (2.0, Doing::Wander, 0.0, false, 1), (9.0, Doing::Flee, 0.0, false, 1), (0.0, feed, 0.0, false, 1), (0.0, rest, 0.0, false, 1), (0.0, rest, 0.0, false, 2), (0.0, Doing::Caught, 0.0, false, 1)]),
-        (Kind::Bird, 1.8, &[(0.0, Doing::Wander, 0.0, false, 1), (1.0, Doing::Wander, 0.0, false, 2), (0.0, feed, 0.0, false, 1), (0.0, rest, 0.0, false, 2), (8.0, Doing::Flee, 1.2, false, 1), (8.0, Doing::Flee, 1.2, false, 2), (0.0, Doing::Wander, 0.6, false, 1)]),
-    ];
-    let mut n = 0;
-    for (kind, dz, entries) in rows {
-        let spacing = if kind == Kind::Deer { 2.0 } else { 0.8 };
-        for (i, &(speed, doing, alt, dead, id)) in entries.iter().enumerate() {
-            n += 1;
-            if only.is_some_and(|o| o != n - 1) { continue; }
-            let (x, z) = if only.is_some() { (centre.x, centre.z) } else { (centre.x + (i as f32 - entries.len() as f32 / 2.0) * spacing, centre.z + dz) };
-            let e = spawn(commands, wm, m, kind, id, Transform::from_xyz(x, ground(x, z), z).with_rotation(Quat::from_rotation_y(yaw)));
-            commands.entity(e).insert(GalleryBeast { speed, doing, alt, dead });
-        }
-    }
-}
-
 fn carcass_key(c: &sim::wildlife::Carcass) -> u64 {
     c.died.to_bits() ^ ((c.pos.0.to_bits() as u64) << 32) ^ c.pos.1.to_bits() as u64
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn drive(
-    mut commands: Commands, sim: Res<Sim>, time: Res<Time>, render: Res<super::RenderClock>, clock: Option<Res<crate::sim_driver::SimClock>>,
+    mut commands: Commands, sim: Res<Sim>, render: Res<super::RenderClock>, clock: Option<Res<crate::sim_driver::SimClock>>,
     meshes: Option<Res<WildMeshes>>, models: Option<Res<Models>>, mut epoch: Local<Option<u64>>,
-    mut beasts: Query<(Entity, &mut Beast, &mut Transform, &mut Visibility, Option<&mut WolfTrack>, Option<&Wild>, Option<&Carcass>, Option<&GalleryBeast>)>,
+    mut beasts: Query<(Entity, &mut Beast, &mut Transform, &mut Visibility, Option<&mut WolfTrack>, Option<&Wild>, Option<&Carcass>)>,
     mut parts: Query<&mut Transform, Without<Beast>>,
 ) {
-    let _p = ::sim::prof::scope("game/wildlife");
-    let (Some(wm), Some(m)) = (meshes, models) else { return };
-    let (s, wl, raw_dt) = (&sim.0, &sim.0.wildlife, time.delta_secs().clamp(1e-4, 0.1));
+    let (Some(wm), Some(m)) = (meshes, models) else { return; };
+    let (s, wl) = (&sim.0, &sim.0.wildlife);
     let fresh = *epoch != Some(s.instance);
     *epoch = Some(s.instance);
     let smoothing = clock.as_ref().map_or(1.0, |c| c.speed.smoothing());
     let now = clock.as_ref().map_or(s.time_days, |c| c.render_days(s.time_days));
     let (mut seen, mut seen_dead) = (Vec::with_capacity(wl.animals.len()), Vec::with_capacity(wl.carcasses.len()));
-    for (e, mut b, mut tr, mut vis, track, wild, carcass, gallery) in &mut beasts {
-        let (t, dt) = if gallery.is_some() { (time.elapsed_secs(), raw_dt) } else { (render.0, render.1) };
-        let (speed, doing, dead, alt) = if let Some(g) = gallery {
-            (g.speed, g.doing, g.dead, Some(g.alt))
-        } else if fresh {
+    let (t, dt) = (render.0, render.1);
+    for (e, mut b, mut tr, mut vis, track, wild, carcass) in &mut beasts {
+        let (speed, doing, dead) = if fresh {
             commands.entity(e).despawn(); continue;
         } else if let Some(&Carcass(key)) = carcass {
             let Some(c) = wl.carcasses.iter().find(|c| carcass_key(c) == key) else { commands.entity(e).despawn(); continue; };
             seen_dead.push(key);
             let age = ((s.time_days - c.died) / sim::wildlife::CARCASS_DAYS) as f32;
             tr.translation = ground_pt(s, cell_xz(s, c.pos)) - Vec3::Y * 0.3 * b.size * smooth01(0.8, 1.0, age);
-            (0.0, Doing::Caught, true, None)
+            (0.0, Doing::Caught, true)
         } else if let (Some(&Wild(id)), Some(mut track)) = (wild, track) {
             let Some(a) = wl.get(id) else { commands.entity(e).despawn(); continue; };
             seen.push(id);
@@ -459,15 +433,13 @@ fn drive(
                 let tilt = if b.kind != Kind::Bird { terrain_slope(&s.height, xz, yaw) } else { Quat::from_rotation_z(b.bank) };
                 tr.rotation = tr.rotation.slerp(Quat::from_rotation_y(yaw) * tilt, crate::sim_driver::ease_k(dt, 8.0, smoothing));
             }
-            (b.speed, a.doing, false, None)
+            (b.speed, a.doing, false)
         } else { continue; };
-        if gallery.is_none() {
-            let cell = crate::flow::world_cell(&s.height, tr.translation);
-            let hide = crate::fog_render::unexplored(s, (cell.0.max(0.0) as usize, cell.1.max(0.0) as usize));
-            vis.set_if_neq(if hide { Visibility::Hidden } else { Visibility::Inherited });
-            if hide { continue; }
-        }
-        animate(&mut b, speed, doing, dead, alt, t, dt, &mut parts);
+        let cell = crate::flow::world_cell(&s.height, tr.translation);
+        let hide = crate::fog_render::unexplored(s, (cell.0.max(0.0) as usize, cell.1.max(0.0) as usize));
+        vis.set_if_neq(if hide { Visibility::Hidden } else { Visibility::Inherited });
+        if hide { continue; }
+        animate(&mut b, speed, doing, dead, None, t, dt, &mut parts);
     }
     for a in wl.animals.iter().filter(|a| !seen.contains(&a.id)) {
         let at = ground_pt(s, cell_xz(s, a.pos));
@@ -483,17 +455,6 @@ fn drive(
         let root = spawn(&mut commands, &wm, &m, c.kind, (key as u32) ^ (key >> 32) as u32, Transform::from_translation(at).with_rotation(Quat::from_rotation_y(c.heading)));
         commands.entity(root).insert(Carcass(key));
     }
-}
-
-fn follow(mut orbit: ResMut<crate::camera::OrbitCamera>, beasts: Query<(&Transform, &Beast, &Wild)>, mut spec: Local<Option<Vec<f32>>>) {
-    let p = spec.get_or_insert_with(|| env_floats("BC_WILD_CAM"));
-    if p.len() < 2 { return; }
-    let kind = Kind::ALL[(p[0] as usize).min(2)];
-    let Some((tr, b, _)) = beasts.iter().filter(|(_, b, _)| b.kind == kind).min_by_key(|(_, _, w)| w.0) else { return };
-    orbit.target = tr.translation + Vec3::Y * b.alt;
-    orbit.distance = p[1];
-    if let Some(&y) = p.get(2) { orbit.yaw = y; }
-    if let Some(&pt) = p.get(3) { orbit.pitch = pt; }
 }
 
 #[allow(clippy::too_many_arguments)]

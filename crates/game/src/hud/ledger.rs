@@ -198,11 +198,18 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
             };
             let row = rows.row(8.0, |r| {
                 let name = r.node(Node { width: Val::Px(160.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(6.0) }, |x| {
-                    x.icon(Icon::Pond, 14.0, WATER);
-                    x.bold(p.name.clone(), 12.0, INK);
+                    x.icon(Icon::Pond, 14.0, if p.settled { WATER } else { MUTED });
+                    x.bold(p.name.clone(), 12.0, if p.settled { INK } else { MUTED });
                 });
+                let tip = if let Some(f) = &p.founder {
+                    Tip::name(p.name.clone()).line("Founded by", format!("{} clan", f.name))
+                } else if !p.settled {
+                    Tip::name(p.name.clone()).line("Status", "Unsettled")
+                } else {
+                    Tip::name("Open dam details")
+                };
                 if let Some(dam) = pid.dam() {
-                    name.action(HudAction::OpenWorks(dam)).tip(Tip::name("Open dam details"));
+                    name.action(HudAction::OpenWorks(dam)).tip(tip);
                 }
                 r.text(format!("{}", p.water_cells), 12.0, MUTED).style(|n| n.width = Val::Px(64.0));
                 r.bold(crowd_lbl, 12.0, ccol).style(|n| n.width = Val::Px(104.0));
@@ -677,7 +684,7 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                 if b.is_complete() {
                     if let Some(pl) = s.work.place(b.id).filter(|p| !p.slots.is_empty() && p.site.is_none()) {
                         k.row(6.0, |r| {
-                            r.text("Rafters", 11.0, MUTED);
+                            r.text("Rafter", 11.0, MUTED);
                             for sl in &pl.slots {
                                 match sl.beaver.and_then(|w| s.colony.beaver(w)) {
                                     Some(bv) => { r.token(Icon::Beaver, 18.0, Some(GOOD)).action(HudAction::GoTo(NoticeAt::Beaver(bv.id))).tip(Tip::titled(Some((stage_icon(bv.stage), INK)), bv.name.clone()).line(sl.role.name(), "")); }
@@ -818,9 +825,14 @@ fn canals_view(c: &Ctx, u: &mut Ui) {
             let pid = sim::ponds::pond_of_building(s, b.id);
             cards.col(6.0, |card| {
                 card.row(10.0, |r| {
-                    r.icon(building_icon(BuildingKind::canal()), 18.0, MUD);
-                    r.bold(format!("Canal {}", i + 1), 14.0, INK).action(HudAction::OpenWorks(b.id)).tip(Tip::name("Open canal details"));
-                    if pid.dam().is_some() { r.text(sim::ponds::pond_name(s, pid), 11.0, WATER); }
+                    r.icon(building_icon(b.kind), 18.0, MUD);
+                    let title = if b.kind.is_pond_excavation() {
+                        sim::names::pond_name(s, b.id).map_or_else(|| format!("{} {}", b.kind.name(), i + 1), str::to_string)
+                    } else {
+                        format!("{} {}", b.kind.name(), i + 1)
+                    };
+                    r.bold(title, 14.0, INK).action(HudAction::OpenWorks(b.id)).tip(Tip::name("Open details"));
+                    if pid.dam().is_some() && pid != sim::ponds::PondId::of_dam(b.id) { r.text(sim::ponds::pond_name(s, pid), 11.0, WATER); }
                     r.pips(health, level_color(health)).tip(Tip::name("Condition").with_value(format!("{:.0}%", health * 100.0)).line("Silted cells", format!("{}", st.map_or(0, |x| x.silted))));
                     r.spacer();
                     r.pebble(Icon::Hammer, 11.0, HudAction::Cmd(sim::Command::SetUpkeep { building: b.id, on: !k.upkeep }), if k.upkeep { Peb::Good } else { Peb::Idle }).tip(Tip::name(if k.upkeep { "Kept in repair" } else { "Not kept in repair" }).line(if k.upkeep { "Stop" } else { "Keep in repair" }, ""));
@@ -829,11 +841,18 @@ fn canals_view(c: &Ctx, u: &mut Ui) {
                 });
                 super::costs::upkeep_over(c, card, b.id, c.hud.span);
                 if let Some(st) = st {
+                    let rect = b.kind.excavation().is_some_and(|e| e.shape == sim::content::DigShape::Rect);
                     card.row(8.0, |r| {
-                        stat(r, Icon::Raft, WATER, format!("{}/{}", st.floatable, st.cells), INK, Tip::name("Cells that float a raft"));
-                        stat(r, Icon::Down, if st.silted > 0 { WARN } else { MUTED }, format!("{}", st.silted), INK, Tip::name("Silted cells"));
-                        stat(r, Icon::Upstream, WATER, format!("{}/d", num(st.inflow)), INK, Tip::name("Water in (m³ a day)"));
-                        stat(r, Icon::Push, WARN, format!("{}/d", num(st.outflow)), INK, Tip::name("Water out (m³ a day)"));
+                        if rect {
+                            stat(r, Icon::Drop, WATER, format!("{}/{}", st.wet, st.cells), INK, Tip::name("Wet cells"));
+                            stat(r, Icon::Gauge, WATER, format!("{:.1} m", st.mean_depth), INK, Tip::name("Mean depth"));
+                            stat(r, Icon::Down, if st.silted > 0 { WARN } else { MUTED }, format!("{}", st.silted), INK, Tip::name("Silted cells"));
+                        } else {
+                            stat(r, Icon::Raft, WATER, format!("{}/{}", st.floatable, st.cells), INK, Tip::name("Cells that float a raft"));
+                            stat(r, Icon::Down, if st.silted > 0 { WARN } else { MUTED }, format!("{}", st.silted), INK, Tip::name("Silted cells"));
+                            stat(r, Icon::Upstream, WATER, format!("{}/d", num(st.inflow)), INK, Tip::name("Water in (m³ a day)"));
+                            stat(r, Icon::Push, WARN, format!("{}/d", num(st.outflow)), INK, Tip::name("Water out (m³ a day)"));
+                        }
                     });
                 }
             }).style(|n| n.padding = UiRect::all(Val::Px(10.0))).bg(Color::srgba(0.0, 0.0, 0.0, 0.16));

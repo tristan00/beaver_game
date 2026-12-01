@@ -149,7 +149,7 @@ pub fn place_error(e: &sim::buildings::BuildError) -> String {
     use sim::buildings::BuildError;
     match e {
         BuildError::OutOfBounds => "Off map".into(),
-        BuildError::Blocked | BuildError::SupplyPile => "Occupied".into(),
+        BuildError::Blocked => "Occupied".into(),
         BuildError::NeedsWater => "No water".into(),
         BuildError::TooClose => "Too close".into(),
         BuildError::BlocksDoor => "Blocks door".into(),

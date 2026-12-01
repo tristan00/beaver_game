@@ -48,7 +48,6 @@ pub struct Wolf {
 }
 
 impl Wolf {
-    pub fn route_left(&self) -> usize { self.path.len() }
     pub fn rest_until(&self) -> f64 { self.rest_until }
     pub fn cell(&self) -> Cell { (self.pos.0.max(0.0) as usize, self.pos.1.max(0.0) as usize) }
     fn face(&mut self, to: (f32, f32)) {
@@ -169,13 +168,6 @@ pub(crate) fn edge_gap(nav: &NavGrid, c: Cell) -> usize {
     c.0.min(c.1).min(nav.surface.width() - 1 - c.0).min(nav.surface.height() - 1 - c.1)
 }
 
-fn note(sim: &SimState, wolf: Option<&Wolf>, what: &str, detail: String) {
-    if !crate::trace::enabled() { return; }
-    let at = wolf.map_or(String::new(), |w| format!(" pos=({:.1},{:.1}) state={:?}", w.pos.0, w.pos.1, w.state));
-    let home = crate::agents::colony_home(sim).map_or(String::new(), |h| format!(" home_dist={:.1}", wolf.map_or(0.0, |w| dist(w.pos, centre(h)))));
-    crate::trace::event(format!("WOLF_{what} day={:.4} step={}{at}{home} {detail}", sim.time_days, sim.steps));
-}
-
 pub fn summon(sim: &mut SimState) -> bool {
     let (w, h) = (sim.nav.surface.width(), sim.nav.surface.height());
     if sim.predators.wolves.len() >= MAX_WOLVES || w < 3 || h < 3 { return false; }
@@ -195,7 +187,6 @@ pub fn summon(sim: &mut SimState) -> bool {
     p.next_id += 1;
     p.wolves.push(Wolf { id, pos: centre(at), heading: 0.0, pace: 0.0, state: WolfState::Roam, arrived: now, leave_by: now + WOLF_VISIT_DAYS, path: Vec::new(), rest_until: 0.0, seen: false, last_seen: None, track: Default::default() });
     p.visits += 1;
-    note(sim, sim.predators.wolves.last(), "ARRIVED", format!("visit={} wolves={} leave_by={:.2}", sim.predators.visits, sim.predators.wolves.len(), now + WOLF_VISIT_DAYS));
     true
 }
 
@@ -209,7 +200,6 @@ pub fn step(sim: &mut SimState, dt_days: f32, new_day: bool) {
     let mut wolves = std::mem::take(&mut sim.predators.wolves);
     wolves.retain_mut(|w| {
         let gone = act(sim, w, dt_days);
-        if gone { note(sim, Some(w), "GONE", format!("kills_total={} arrived={:.2}", sim.predators.kills, w.arrived)); }
         !gone
     });
     sim.predators.wolves = wolves;
@@ -294,9 +284,13 @@ pub fn refresh_safety(sim: &mut SimState) {
     let (w, h) = (sim.nav.surface.width(), sim.nav.surface.height());
     let len = w * h;
     let nav_key = sim.nav.refresh_key();
+    let static_changed = match (sim.predators.safety.nav_key, nav_key) {
+        (Some(a), Some(b)) => (a.1, a.2) != (b.1, b.2),
+        (a, b) => a != b,
+    };
     let need_refuge = sim.predators.safety.refuge.len() != len
-        || sim.predators.safety.nav_key != nav_key
-        || sim.steps.saturating_sub(sim.predators.safety.refuge_step) >= 24;
+        || static_changed
+        || (sim.predators.safety.nav_key != nav_key && sim.steps.saturating_sub(sim.predators.safety.refuge_step) >= 96);
     if need_refuge {
         let surf = sim.nav.surface.as_slice();
         let depth = sim.water.depth.as_slice();
@@ -519,11 +513,8 @@ pub fn building_in_view(sim: &SimState, id: BuildingId) -> bool {
     if !sim.predators.wolves.iter().any(|w| w.seen) {
         return false;
     }
-    if id == crate::agents::SUPPLIES {
-        return sim.work.supplies.is_some_and(|c| in_view(sim, c));
-    }
     let Some(b) = sim.buildings.building(id) else { return false };
-    if b.kind.is_dam() || b.kind.is_canal() || b.kind.is_basin() {
+    if b.kind.is_waterworks() {
         return false;
     }
     if !b.cells().any(|c| wolf_near_seen(sim, c, THREAT_MARGIN)) {
@@ -596,7 +587,10 @@ fn prey_pos(sim: &SimState, prey: Prey) -> Option<(f32, f32)> {
 fn pursue(sim: &SimState, wolf: &mut Wolf, dt: f32, since: f64, target_pos: Option<(f32, f32)>) -> Option<bool> {
     let p = target_pos.filter(|_| sim.time_days - since <= WOLF_CHARGE_DAYS)?;
     let cell = (p.0.max(0.0) as usize, p.1.max(0.0) as usize);
-    wolf.path = path_within_reach(sim, wolf.cell(), cell, 6000)?;
+    let reuse = wolf.path.last().is_some_and(|&end| end.0.abs_diff(cell.0).max(end.1.abs_diff(cell.1)) <= 1);
+    if !reuse {
+        wolf.path = path_within_reach(sim, wolf.cell(), cell, 6000)?;
+    }
     walk(sim, wolf, WOLF_CHARGE_PER_DAY, dt);
     if dist(wolf.pos, p) <= WOLF_CATCH {
         wolf.path.clear();
@@ -614,11 +608,9 @@ fn act(sim: &mut SimState, wolf: &mut Wolf, dt: f32) -> bool {
             if now >= wolf.leave_by {
                 wolf.state = WolfState::Leave;
                 wolf.path = land_path(sim, wolf.cell(), |c| edge_gap(&sim.nav, c) == 0, |c| edge_gap(&sim.nav, c) as f32, 40_000).unwrap_or_default();
-                note(sim, Some(wolf), "LEAVING", format!("route_cells={}", wolf.path.len()));
                 return wolf.path.is_empty();
             }
             if let Some(prey) = find_prey(sim, wolf) {
-                note(sim, Some(wolf), "PURSUE", format!("prey={prey:?}"));
                 (wolf.state, wolf.path) = (WolfState::Pursue { prey, since: now }, Vec::new());
                 if let Prey::Beaver(id) = prey && let Some(a) = sim.agents.by_id.get_mut(&id) { (a.path, a.task) = (None, Task::Idle); }
                 return false;
@@ -627,7 +619,6 @@ fn act(sim: &mut SimState, wolf: &mut Wolf, dt: f32) -> bool {
                 wolf.path = roam_goal(sim, wolf);
                 if wolf.path.is_empty() {
                     wolf.rest_until = now + WOLF_STUCK_WAIT_DAYS;
-                    note(sim, Some(wolf), "STUCK", format!("waits until {:.2}", wolf.rest_until));
                 }
             }
             walk(sim, wolf, WOLF_ROAM_PER_DAY, dt);
@@ -636,13 +627,11 @@ fn act(sim: &mut SimState, wolf: &mut Wolf, dt: f32) -> bool {
         WolfState::Pursue { prey, since } => {
             match pursue(sim, wolf, dt, since, prey_pos(sim, prey)) {
                 Some(true) => {
-                    note(sim, Some(wolf), "CAUGHT", format!("prey={prey:?}"));
                     if let Prey::Animal(id) = prey { crate::wildlife::catch(sim, id); }
                     wolf.state = WolfState::Attack { prey, until: now + WOLF_KILL_DAYS };
                 }
                 Some(false) => {}
                 None => {
-                    note(sim, Some(wolf), "GAVE_UP", format!("prey={prey:?}"));
                     sim.predators.given_up.retain(|&(p, u)| p != prey && now < u);
                     sim.predators.given_up.push((prey, now + WOLF_STUCK_WAIT_DAYS));
                     (wolf.state, wolf.path) = (WolfState::Roam, Vec::new());
@@ -656,11 +645,9 @@ fn act(sim: &mut SimState, wolf: &mut Wolf, dt: f32) -> bool {
                 Prey::Beaver(id) => {
                     let killed = sim.colony.kill(id, DeathCause::Predator);
                     if killed { sim.predators.kills += 1; }
-                    note(sim, Some(wolf), "KILLED", format!("target={} killed={killed}", id.0));
                 }
                 Prey::Animal(id) => {
                     crate::wildlife::kill(sim, id);
-                    note(sim, Some(wolf), "KILLED", format!("animal={id}"));
                 }
             }
             (wolf.state, wolf.path) = (WolfState::Roam, Vec::new());

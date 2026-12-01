@@ -72,11 +72,6 @@ impl Use {
     }
 }
 
-fn deserialize_pond_flows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<(crate::ponds::PondId, Good), f32>, D::Error> {
-    use serde::Deserialize;
-    if crate::save::reading_format() < 20 { Ok(Default::default()) } else { std::collections::BTreeMap::deserialize(d) }
-}
-
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stores {
     pub(crate) inventory: crate::inventory::Inventory,
@@ -85,9 +80,7 @@ pub struct Stores {
     pub consumed_total: PerId<Good, f32>,
     pub produced_by: std::collections::BTreeMap<(Producer, Good), f32>,
     pub consumed_by: [PerId<Good, f32>; Use::COUNT],
-    #[serde(deserialize_with = "deserialize_pond_flows")]
     pub pond_in: std::collections::BTreeMap<(crate::ponds::PondId, Good), f32>,
-    #[serde(deserialize_with = "deserialize_pond_flows")]
     pub pond_out: std::collections::BTreeMap<(crate::ponds::PondId, Good), f32>,
 }
 
@@ -142,20 +135,11 @@ impl Stores {
         self.capacity[g]
     }
 
-    fn note(&self, op: &str, g: Good, asked: f32, moved: f32, detail: std::fmt::Arguments) {
-        if (asked > 0.0 || moved > 0.0) && crate::trace::enabled() {
-            crate::trace::event(format!("STORE {op} {} good={g:?} asked={asked:.3} moved={moved:.3} stock={:.2}/{:.0} {detail}", crate::trace::sim_stamp(), self.amount(g), self.capacity(g)));
-        }
-    }
-
     pub fn take_from(&mut self, owner: BuildingId, good: Good, amount: f32) -> f32 {
-        let got = self.inventory.take(owner, good, amount);
-        self.note("TAKE", good, amount, got, format_args!("from={}", owner.0));
-        got
+        self.inventory.take(owner, good, amount)
     }
     pub fn withdraw_from_for(&mut self, owner: BuildingId, pond: crate::ponds::PondId, good: Good, amount: f32, use_: Use) -> f32 {
         let got = self.inventory.take(owner, good, amount);
-        self.note("WITHDRAW", good, amount, got, format_args!("from={} pond={} use={use_:?}", owner.0, pond.0));
         if got > 0.0 {
             self.book_used(pond, good, got, use_);
         }
@@ -164,12 +148,10 @@ impl Stores {
     pub fn put_at(&mut self, owner: BuildingId, good: Good, amount: f32) -> Result<f32, StoresError> {
         check_amount(amount)?;
         self.inventory.put(owner, good, amount);
-        self.note("PUT", good, amount, amount, format_args!("into={}", owner.0));
         Ok(amount)
     }
     pub fn produce_at(&mut self, owner: BuildingId, pond: crate::ponds::PondId, good: Good, amount: f32, who: Producer) -> Result<f32, StoresError> {
         let taken = self.put_at(owner, good, amount)?;
-        self.note("PRODUCED", good, amount, taken, format_args!("into={} pond={} by={who:?}", owner.0, pond.0));
         self.produced_total[good] += taken;
         *self.produced_by.entry((who, good)).or_default() += taken;
         self.book_pond_in(pond, good, taken);
@@ -185,7 +167,7 @@ impl BuildingKind {
     }
 
     pub fn is_waterworks(self) -> bool {
-        self.is_dam() || self.is_canal() || self.is_basin()
+        self.is_dam() || self.is_canal()
     }
 
     pub fn work_area_at(self, c: (usize, usize)) -> Option<crate::work::Area> {
@@ -217,8 +199,6 @@ pub struct Building {
     pub water_bound: bool,
     pub dam: Option<Box<crate::dams::Dam>>,
     pub canal: Option<Box<crate::canals::Canal>>,
-    #[serde(default)]
-    pub basin: Option<Box<crate::basins::Basin>>,
 }
 
 impl Building {
@@ -234,7 +214,6 @@ impl Building {
             water_bound: false,
             dam: None,
             canal: None,
-            basin: None,
         }
     }
     pub fn is_home_ready(&self) -> bool { self.kind.is_home() && self.is_complete() }
@@ -274,9 +253,10 @@ impl Building {
         self.status == Status::Complete
     }
     pub fn blocks_cell(&self, cell: (usize, usize)) -> bool {
-        match self.basin.as_deref() {
-            Some(k) => k.cells.iter().any(|c| !c.done && c.cell == cell),
-            None => self.cells().any(|c| c == cell),
+        if self.kind.allows_buildings_inside() {
+            self.canal.as_deref().is_some_and(|k| k.cells.iter().any(|c| !c.done && c.cell == cell))
+        } else {
+            self.cells().any(|c| c == cell)
         }
     }
     pub fn cells(&self) -> BuildingCells<'_> {
@@ -284,8 +264,6 @@ impl Building {
             BuildingCells::Dam(d.cells.iter())
         } else if let Some(k) = self.canal.as_deref() {
             BuildingCells::Canal(k.cells.iter())
-        } else if let Some(b) = self.basin.as_deref() {
-            BuildingCells::Basin(b.cells.iter())
         } else {
             let (w, h) = self.kind.spec().footprint;
             BuildingCells::Rect { x0: self.pos.0, y0: self.pos.1, w, total: w * h, i: 0 }
@@ -297,7 +275,6 @@ pub enum BuildingCells<'a> {
     Rect { x0: usize, y0: usize, w: usize, total: usize, i: usize },
     Dam(std::slice::Iter<'a, crate::dams::DamCell>),
     Canal(std::slice::Iter<'a, crate::canals::CanalCell>),
-    Basin(std::slice::Iter<'a, crate::basins::BasinCell>),
 }
 
 impl Iterator for BuildingCells<'_> {
@@ -312,14 +289,12 @@ impl Iterator for BuildingCells<'_> {
             }
             BuildingCells::Dam(it) => it.next().map(|c| c.cell),
             BuildingCells::Canal(it) => it.next().map(|c| c.cell),
-            BuildingCells::Basin(it) => it.next().map(|c| c.cell),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BuildError {
-    SupplyPile,
     Unexplored,
     OutOfBounds,
     Blocked,
@@ -336,7 +311,6 @@ pub enum BuildError {
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SupplyPile => write!(f, "Blocked: the supply pile is there"),
             Self::Unexplored => write!(f, "Unexplored: the colony has not seen that ground"),
             Self::OutOfBounds => write!(f, "Outside the map"),
             Self::Blocked => write!(f, "Something is already built here"),
@@ -425,7 +399,7 @@ impl Buildings {
         if cells.iter().any(|&(x, y)| !terrain.depth.in_bounds(x, y)) {
             return Err(BuildError::OutOfBounds);
         }
-        if self.buildings.iter().any(|b| if kind.is_basin() { b.cells().any(|c| cells.contains(&c)) } else { cells.iter().any(|&c| b.blocks_cell(c)) }) {
+        if self.buildings.iter().any(|b| if kind.allows_buildings_inside() { b.cells().any(|c| cells.contains(&c)) } else { cells.iter().any(|&c| b.blocks_cell(c)) }) {
             return Err(BuildError::Blocked);
         }
         let solid = |k: BuildingKind| !k.is_waterworks();

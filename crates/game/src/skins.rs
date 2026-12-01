@@ -15,12 +15,13 @@ pub enum Skin {
     PebbleGood,
     TokenBad,
     TokenWarn,
+    TokenGood,
     Portrait,
     SeasonRing,
 }
 
 impl Skin {
-    pub const ALL: [Skin; 11] = [
+    pub const ALL: [Skin; 12] = [
         Skin::Plate,
         Skin::PlateBad,
         Skin::PlateAccent,
@@ -30,6 +31,7 @@ impl Skin {
         Skin::PebbleGood,
         Skin::TokenBad,
         Skin::TokenWarn,
+        Skin::TokenGood,
         Skin::Portrait,
         Skin::SeasonRing,
     ];
@@ -38,7 +40,7 @@ impl Skin {
         match self {
             Skin::Plate | Skin::PlateBad | Skin::PlateAccent => 12.0,
             Skin::Pebble | Skin::PebbleOn | Skin::PebblePrimary | Skin::PebbleGood => 11.0,
-            Skin::TokenBad | Skin::TokenWarn => 12.0,
+            Skin::TokenBad | Skin::TokenWarn | Skin::TokenGood => 12.0,
             Skin::Portrait => 9.0,
             Skin::SeasonRing => 0.0,
         }
@@ -141,6 +143,7 @@ fn texture(skin: Skin) -> (u32, Vec<Rgba>) {
         Skin::PebbleGood => (32, carved(32, 9.0, PEB, GOOD, 2.0, false)),
         Skin::TokenBad => (36, carved(36, 10.0, PANEL, BAD, 2.5, false)),
         Skin::TokenWarn => (36, carved(36, 10.0, PANEL, WARN, 2.5, false)),
+        Skin::TokenGood => (36, carved(36, 10.0, PANEL, GOOD, 2.5, false)),
         Skin::Portrait => (28, carved(28, 7.0, PORTRAIT, [1.0, 1.0, 1.0, 0.12], 1.0, false)),
         Skin::SeasonRing => (96, season_ring(96)),
     }

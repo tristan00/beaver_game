@@ -9,8 +9,34 @@ path = "src/main.rs"
 
 [dependencies]
 sim = { path = "../sim" }
-bevy = { version = "=0.20.1" }
+bevy = { version = "=0.20.1", default-features = false, features = [
+    "std",
+    "async_executor",
+    "multi_threaded",
+    "bevy_asset",
+    "bevy_log",
+    "bevy_winit",
+    "bevy_window",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_light",
+    "bevy_camera",
+    "bevy_color",
+    "bevy_image",
+    "bevy_mesh",
+    "bevy_shader",
+    "bevy_material",
+    "bevy_gizmos",
+    "bevy_gizmos_render",
+    "bevy_sprite",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_picking",
+    "mesh_picking",
+    "bevy_audio",
+    "vorbis",
+    "reflect_auto_register",
+] }
 winit = { version = "0.30.13", default-features = false }
-
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }

@@ -2,16 +2,8 @@ use crate::SimState;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const FORMAT: u32 = 21;
+pub const FORMAT: u32 = 25;
 const MAGIC: [u8; 8] = *b"BEAVSAVE";
-
-thread_local! {
-    static READING_FORMAT: std::cell::Cell<u32> = const { std::cell::Cell::new(FORMAT) };
-}
-
-pub(crate) fn reading_format() -> u32 {
-    READING_FORMAT.with(|f| f.get())
-}
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Header {
@@ -34,10 +26,6 @@ fn header_for(sim: &SimState, map: &str) -> Header {
     }
 }
 
-pub fn encode(sim: &SimState, map: &str) -> Result<Vec<u8>, String> {
-    encode_with_header(sim, &header_for(sim, map))
-}
-
 fn encode_with_header(sim: &SimState, header: &Header) -> Result<Vec<u8>, String> {
     let head = postcard::to_stdvec(header).map_err(|e| format!("could not write the header: {e}"))?;
     let body = postcard::to_stdvec(sim).map_err(|e| format!("could not write the world: {e}"))?;
@@ -56,7 +44,7 @@ fn split(bytes: &[u8]) -> Result<(Header, &[u8]), String> {
     let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let head = bytes.get(12..12 + n).ok_or("the save is cut short")?;
     let header: Header = postcard::from_bytes(head).map_err(|e| format!("unreadable header: {e}"))?;
-    if !(17..=FORMAT).contains(&header.format) {
+    if header.format != FORMAT {
         return Err(format!("saved in format {} by version {}; this build reads format {FORMAT}", header.format, header.version));
     }
     Ok((header, &bytes[12 + n..]))
@@ -64,27 +52,25 @@ fn split(bytes: &[u8]) -> Result<(Header, &[u8]), String> {
 
 pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
     let (header, body) = split(bytes)?;
-    READING_FORMAT.with(|f| f.set(header.format));
-    let parsed = postcard::from_bytes(body);
-    READING_FORMAT.with(|f| f.set(FORMAT));
-    let mut sim: SimState = parsed
+    let mut sim: SimState = postcard::from_bytes(body)
         .map_err(|e| format!("this save was made by a different build ({}) and cannot be read: {e}", header.version))?;
     sim.water.sky = crate::weather::Sky::for_seed(sim.seed);
     sim.colony.sky = sim.water.sky;
     sim.resources.rebuild_index();
+    for b in &sim.buildings.buildings {
+        let want = b.kind.spec().slots.len();
+        if let Ok(p) = sim.work.place_mut(b.id) {
+            if p.slots.len() > want {
+                p.slots.truncate(want);
+            }
+        }
+    }
     crate::canals::seal_gates(&mut sim);
     crate::dams::refresh_all(&mut sim);
     crate::names::name_ponds(&mut sim);
     crate::ponds::invalidate(&mut sim);
     crate::ponds::step(&mut sim);
     crate::raft_landing::step(&mut sim);
-    for p in &mut sim.work.places {
-        if sim.buildings.building(p.building).is_some_and(|b| b.kind.is_seedbed()) {
-            for who in p.slots.drain(..).filter_map(|s| s.beaver) {
-                sim.agents.assign(who, Some(crate::agents::Assignment::Farm));
-            }
-        }
-    }
     sim.instance = crate::next_instance();
     Ok((header, sim))
 }

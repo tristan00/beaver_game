@@ -19,8 +19,17 @@ impl Picker<'_, '_> {
     pub fn cast_at(&self, ray: Ray3d, ground_distance: Option<f32>) -> Option<(Target, f32)> {
         let mut nearest = ground_distance.unwrap_or(f32::INFINITY);
         let mut picked = None;
+        let ro = ray.origin;
+        let rd = *ray.direction;
         for (target, handle, transform, visible, bounds) in &self.targets {
             if !visible.get() { continue; }
+            let pos = transform.translation();
+            let oc = pos - ro;
+            let proj = oc.dot(rd);
+            let max_r = (bounds.center.length() + bounds.half_extents.length()) * 3.0 + 1.5;
+            if proj + max_r < 0.0 || proj - max_r > nearest { continue; }
+            let perp2 = oc.length_squared() - proj * proj;
+            if perp2 > max_r * max_r { continue; }
             let transform = transform.affine();
             let bounds = Aabb3d::new(bounds.center, bounds.half_extents);
             let Some(distance) = ray_aabb_intersection_3d(ray, &bounds, &transform) else { continue; };

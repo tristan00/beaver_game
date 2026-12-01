@@ -9,7 +9,6 @@ pub mod ecology {
 pub mod water {
     pub const SEASON_DAYS: f64 = crate::calendar::SEASON_DAYS;
     pub const WET_EPS: f32 = 0.01;
-    pub const TREE_VEGETATION: f32 = 0.5;
     pub const MAX_ICE: f32 = 0.8;
     pub const ICE_COVER_M: f32 = 0.03;
     pub const ICE_WALK_M: f32 = 0.04;

@@ -262,6 +262,7 @@ pub struct Spec {
     #[serde(default)] pub refits: BTreeMap<crate::maintenance::Refit, RefitRow>,
     #[serde(default)] pub reinforced_repair: Vec<Amount>,
     #[serde(default)] pub built_as: BuiltAs,
+    #[serde(default)] pub excavation: Option<Excavation>,
     #[serde(default)] pub home: bool,
     #[serde(default)] pub docks_rafts: bool,
     #[serde(default)] pub seedbed: bool,
@@ -274,6 +275,25 @@ pub struct Spec {
     #[serde(default)] pub menu: Option<u32>,
     #[serde(default)] pub category: Option<BuildCategory>,
     #[serde(default)] pub round_area: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum DigShape { Line, Rect }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Excavation {
+    pub shape: DigShape,
+    #[serde(default)] pub min_cells: usize,
+    #[serde(default)] pub min_side: usize,
+    pub default_depth: f32,
+    pub silt_per_day: f32,
+    pub silt_running: f32,
+    #[serde(default)] pub mark_canal: bool,
+    #[serde(default)] pub gates: bool,
+    #[serde(default)] pub pond: bool,
+    #[serde(default)] pub allow_buildings: bool,
+    #[serde(default)] pub grow: Vec<crate::canals::CanalGrowth>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
@@ -302,23 +322,38 @@ impl BuildCategory {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-pub enum BuiltAs { #[default] Site, Dam, Canal, Basin, Field }
+pub enum BuiltAs { #[default] Site, Dam, Canal, Field }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement { Site, Line, Rect, Field }
 
 impl BuildingKind {
     pub fn spec(self) -> &'static Spec { self.row() }
     pub fn category(self) -> Option<BuildCategory> { self.row().category }
+    pub fn excavation(self) -> Option<&'static Excavation> { self.row().excavation.as_ref() }
+    pub fn placement(self) -> Placement {
+        match self.row().built_as {
+            BuiltAs::Site => Placement::Site,
+            BuiltAs::Dam => Placement::Line,
+            BuiltAs::Field => Placement::Field,
+            BuiltAs::Canal => match self.excavation().map(|e| e.shape) {
+                Some(DigShape::Rect) => Placement::Rect,
+                _ => Placement::Line,
+            },
+        }
+    }
     fn one(f: impl Fn(&Spec) -> bool) -> BuildingKind { Self::all().find(|k| f(k.row())).expect("validated on load") }
     pub fn dam() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Dam) }
-    pub fn canal() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Canal) }
-    pub fn basin() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Basin) }
+    pub fn canal() -> BuildingKind { Self::one(|r| r.excavation.as_ref().is_some_and(|e| e.shape == DigShape::Line)) }
     pub fn field() -> BuildingKind { Self::one(|r| r.built_as == BuiltAs::Field) }
     pub fn home() -> BuildingKind { Self::one(|r| r.home) }
     pub fn seedbed() -> BuildingKind { Self::one(|r| r.seedbed) }
     pub fn is_dam(self) -> bool { self.row().built_as == BuiltAs::Dam }
     pub fn is_canal(self) -> bool { self.row().built_as == BuiltAs::Canal }
-    pub fn is_basin(self) -> bool { self.row().built_as == BuiltAs::Basin }
     pub fn is_field(self) -> bool { self.row().built_as == BuiltAs::Field }
     pub fn is_home(self) -> bool { self.row().home }
+    pub fn is_pond_excavation(self) -> bool { self.excavation().is_some_and(|e| e.pond) }
+    pub fn allows_buildings_inside(self) -> bool { self.excavation().is_some_and(|e| e.allow_buildings) }
     pub fn docks_rafts(self) -> bool { self.row().docks_rafts }
     pub fn seats(self, d: Duty) -> bool { self.row().slots.iter().any(|j| j.duty() == d) }
     pub fn watches(self) -> bool { self.seats(Duty::Watch) }
@@ -426,13 +461,21 @@ pub struct JobRow {
     pub skill: String,
     pub duty: Duty,
     pub priority: u32,
+    #[serde(default)] pub requires: Option<BuildingKind>,
+    #[serde(default)] pub freezes: bool,
     #[serde(default)] pub shore_limit: bool,
     pub icon: String,
     pub path_colour: [f32; 3],
+    #[serde(skip)] pub seated_at: Option<BuildingKind>,
 }
 
 impl Job {
     pub fn duty(self) -> Duty { self.row().duty }
+    pub fn seated_at(self) -> Option<BuildingKind> { self.row().seated_at }
+    pub fn is_seated(self) -> bool { self.seated_at().is_some() }
+    pub fn requires(self) -> Option<BuildingKind> { self.row().requires }
+    pub fn freezes(self) -> bool { self.row().freezes }
+    pub fn building_kind(self) -> Option<BuildingKind> { self.seated_at().or(self.requires()) }
     pub fn with_duty(d: Duty) -> Job {
         Job::all().find(|j| j.duty() == d).unwrap_or_else(|| panic!("no job does {d:?}"))
     }
@@ -460,7 +503,6 @@ struct File {
     good: Vec<GoodRow>,
     repair_fallback: Vec<Amount>,
     works: Option<Works>,
-    start: Vec<Amount>,
     building: Vec<Spec>,
     resource: Vec<ResourceRow>,
     groups: BTreeMap<String, Vec<Vec<ResourceKind>>>,
@@ -478,7 +520,6 @@ pub struct Content {
     pub food: Good,
     pub repair_fallback: Vec<Amount>,
     pub works: Works,
-    pub start: Vec<Amount>,
     pub buildings: Vec<Spec>,
     pub resources: Vec<ResourceRow>,
     pub roles: Roles,
@@ -533,7 +574,6 @@ impl Content {
             c.good.extend(f.good);
             c.repair_fallback.extend(f.repair_fallback);
             c.works = c.works.or(f.works);
-            c.start.extend(f.start);
             c.building.extend(f.building);
             c.resource.extend(f.resource);
             c.groups.extend(f.groups);
@@ -555,8 +595,12 @@ impl Content {
             Ok(Good(found[0] as u16))
         };
         let food = one(|g| g.edible, "edible")?;
-        for w in [BuiltAs::Dam, BuiltAs::Canal, BuiltAs::Basin, BuiltAs::Field] {
+        for w in [BuiltAs::Dam, BuiltAs::Field] {
             check(c.building.iter().filter(|b| b.built_as == w).count() == 1, || format!("building: exactly one must be built as a {w:?}"))?;
+        }
+        check(c.building.iter().any(|b| b.excavation.as_ref().is_some_and(|e| e.shape == DigShape::Line)), || "building: needs a line excavation".into())?;
+        for b in &c.building {
+            check((b.built_as == BuiltAs::Canal) == b.excavation.is_some(), || format!("building {}: excavation config must match built_as = Canal", b.key))?;
         }
         check(c.building.iter().any(|b| b.home), || "building: some building must be a home".into())?;
         for b in &mut c.building {
@@ -584,6 +628,11 @@ impl Content {
         }
         for d in [Duty::Build, Duty::Haul, Duty::Raft, Duty::Watch, Duty::Mend, Duty::Farm] {
             check(c.job.iter().filter(|j| j.duty == d).count() == 1, || format!("job: exactly one must have duty {d:?}"))?;
+        }
+        for i in 0..c.job.len() {
+            let job = Job(i as u16);
+            c.job[i].seated_at = c.building.iter().enumerate().find(|(_, b)| b.slots.contains(&job)).map(|(bi, _)| BuildingKind(bi as u16));
+            check(c.job[i].seated_at.is_none() || c.job[i].requires.is_none(), || format!("job {}: cannot both sit in building slots and require a separate building", c.job[i].key))?;
         }
         for r in &c.resource {
             check(c.job[r.role.index()].duty == Duty::Gather, || format!("resource {}: its role must be a gathering job", r.key))?;
@@ -616,7 +665,7 @@ impl Content {
             check(tree_flora.contains_key(*m), || format!("flora {m}: missing"))?;
         }
         Ok(Content {
-            goods: c.good, food, repair_fallback: c.repair_fallback, works: c.works.ok_or("content: buildings: no `works`")?, start: c.start, buildings: c.building, resources: c.resource, roles: c.roles.ok_or("content: resources: no `roles`")?, jobs: c.job, trees: c.tree, plants: c.plant, tree_flora, plant_flora,
+            goods: c.good, food, repair_fallback: c.repair_fallback, works: c.works.ok_or("content: buildings: no `works`")?, buildings: c.building, resources: c.resource, roles: c.roles.ok_or("content: resources: no `roles`")?, jobs: c.job, trees: c.tree, plants: c.plant, tree_flora, plant_flora,
             names: c.names.into_iter().map(|(k, v)| (k, v.into_iter().map(|w| &*Box::leak(w.into_boxed_str())).collect())).collect(),
         })
     }

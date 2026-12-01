@@ -101,7 +101,7 @@ impl Changes {
 
 const BUCKET_SHIFT: usize = 4;
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ResourceWorld {
     items: Vec<Resource>,
     #[serde(skip)] changes: Changes,
@@ -111,12 +111,52 @@ pub struct ResourceWorld {
     #[serde(skip)] non_trees: Vec<u32>,
     #[serde(skip)] sparse: Vec<u32>,
     #[serde(skip)] non_trees_valid: bool,
+    #[serde(skip)] pending_days: f32,
     pub water_plants_seeded: bool,
-    pub log_changes: bool,
     pub flora: String,
     pub boulders: Vec<Boulder>,
     next_id: u64,
     nav_revision: u64,
+}
+
+impl Clone for ResourceWorld {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            changes: self.changes.clone(),
+            buckets: self.buckets.clone(),
+            bucket_cols: self.bucket_cols,
+            by_id: self.by_id.clone(),
+            non_trees: self.non_trees.clone(),
+            sparse: self.sparse.clone(),
+            non_trees_valid: self.non_trees_valid,
+            pending_days: self.pending_days,
+            water_plants_seeded: self.water_plants_seeded,
+            flora: self.flora.clone(),
+            boulders: self.boulders.clone(),
+            next_id: self.next_id,
+            nav_revision: self.nav_revision,
+        }
+    }
+
+    fn clone_from(&mut self, src: &Self) {
+        self.items.clone_from(&src.items);
+        self.changes.clone_from(&src.changes);
+        self.buckets.clone_from(&src.buckets);
+        self.bucket_cols = src.bucket_cols;
+        self.by_id.clone_from(&src.by_id);
+        self.non_trees.clone_from(&src.non_trees);
+        self.sparse.clone_from(&src.sparse);
+        self.non_trees_valid = src.non_trees_valid;
+        self.pending_days = src.pending_days;
+        self.water_plants_seeded = src.water_plants_seeded;
+        self.flora.clone_from(&src.flora);
+        if self.boulders.len() != src.boulders.len() {
+            self.boulders.clone_from(&src.boulders);
+        }
+        self.next_id = src.next_id;
+        self.nav_revision = src.nav_revision;
+    }
 }
 
 fn is_water(world: &World, (x, y): Cell) -> bool {
@@ -140,13 +180,6 @@ pub fn is_bank(world: &World, cell: Cell) -> bool {
 }
 pub fn is_wet(world: &World, (x, y): Cell) -> bool {
     !is_water(world, (x, y)) && world.moisture.get(x, y).is_some_and(|&m| m >= WET_MOISTURE)
-}
-
-pub fn note(what: &str, r: &Resource, detail: std::fmt::Arguments) {
-    if crate::trace::enabled() {
-        crate::trace::event(format!("RESOURCE_{what} {} id={} kind={:?} cell=({},{}) amount={:.2} branches={:.2} bark={:.2} age_days={:.0} species={:?} snag={} wet={} {detail}",
-            crate::trace::sim_stamp(), r.id.0, r.kind, r.cell.0, r.cell.1, r.amount, r.branches, r.bark, r.age_days, r.species, r.snag, r.wet));
-    }
 }
 
 impl ResourceWorld {
@@ -373,7 +406,6 @@ impl ResourceWorld {
     }
     pub fn clear(&mut self) { self.keep(|_| false); }
     pub fn at(&self, cell: Cell) -> impl Iterator<Item = &Resource> { self.in_area(cell, cell).filter(move |r| r.cell == cell) }
-    pub fn blocks(&self, cell: Cell) -> bool { self.at(cell).any(|r| r.is_solid() && r.has_yield()) || self.boulder_at(cell) }
     pub fn boulder_at(&self, cell: Cell) -> bool { self.boulders.iter().any(|b| b.cell == cell) }
     pub fn taken_cells(&self) -> impl Iterator<Item = Cell> + '_ { self.items.iter().map(|r| r.cell).chain(self.boulders.iter().map(|b| b.cell)) }
 
@@ -387,7 +419,6 @@ impl ResourceWorld {
         r.amount -= work;
         let felled = if r.amount <= 0.0 {
             (r.kind, r.amount, r.max_amount, r.branches, r.bark) = (ResourceKind::felled(), logs, logs, branches, bark);
-            if self.log_changes { note("FELLED", &self.items[i], format_args!("")); }
             self.nav_revision = self.nav_revision.wrapping_add(1);
             self.non_trees_valid = false;
             true
@@ -404,7 +435,6 @@ impl ResourceWorld {
         if !r.kind.is_felled() { return Err(ResourceError::WrongKind); }
         let got = want.min(r.bark);
         r.bark -= got;
-        if self.log_changes { note("STRIPPED", &self.items[i], format_args!("asked={want:.3} got={got:.3}")); }
         self.note_look(i, was);
         Ok((Good::food(), got))
     }
@@ -419,7 +449,6 @@ impl ResourceWorld {
         let got = want.min(*slot);
         let out = if got > 0.0 {
             *slot -= got;
-            if self.log_changes { note("TAKEN", &self.items[i], format_args!("good={good:?} asked={want:.3} got={got:.3}")); }
             Some((good, got))
         } else { None };
         self.note_look(i, was);
@@ -430,13 +459,19 @@ impl ResourceWorld {
     pub(crate) fn remove_if_bare(&mut self, id: ResourceId) {
         let Some(i) = self.index_of(id) else { return };
         if self.items[i].kind.is_food_plant() && self.items[i].amount < PLANT_BARE {
-            if self.log_changes { note("GONE", &self.items[i], format_args!("why=picked bare")); }
             self.remove_at(i);
         }
     }
 
+    pub(crate) fn bump_nav(&mut self) {
+        self.nav_revision = self.nav_revision.wrapping_add(1);
+    }
+
     pub fn step(&mut self, dt_days: f32, growth: f32, fields: &crate::fields::Fields) -> Result<(), ResourceError> {
         if !dt_days.is_finite() || dt_days < 0.0 { return Err(ResourceError::InvalidAmount); }
+        self.pending_days += dt_days;
+        if self.pending_days < 0.125 { return Ok(()); }
+        let dt_days = std::mem::take(&mut self.pending_days);
         let (decay, keep) = (plant_decay(growth), |r: &Resource| if r.kind.is_food_plant() { r.wet || r.amount >= PLANT_BARE } else { r.kind.flowing() || r.has_yield() });
         let (survival, stress_survival, mut any_gone) = ((-decay * dt_days).exp(), (-WINTER_PLANT_DECAY_PER_DAY * dt_days).exp(), false);
         let tree = ResourceKind::tree();
@@ -451,6 +486,7 @@ impl ResourceWorld {
             }
             self.non_trees_valid = true;
         }
+        let has_fields = !fields.items.is_empty();
         let (items, changes, non_trees) = (&mut self.items, &mut self.changes, &self.non_trees);
         let mut grew = |r: &Resource, was: f32, grown_out: bool| {
             let steps = r.kind.row().fill_steps as f32;
@@ -464,7 +500,7 @@ impl ResourceWorld {
                     r.amount *= stress_survival;
                     grew(r, was, false);
                 } else if decay > 1e-7 || r.amount < r.max_amount || r.seedling {
-                    let boost = r.plant.and_then(|p| fields.plant_boost(r.cell, p)).unwrap_or(1.0);
+                    let boost = if has_fields { r.plant.and_then(|p| fields.plant_boost(r.cell, p)).unwrap_or(1.0) } else { 1.0 };
                     let (was, rate) = (r.amount, plant_regrow(r, growth) * boost + decay * plant_winter_floor(r));
                     r.amount = (if decay > 1e-7 { r.amount * survival + rate / decay * (1.0 - survival) } else { r.amount + rate * dt_days }).clamp(0.0, r.max_amount);
                     let grown_out = r.seedling && r.amount >= SEEDLING_GROWN * r.max_amount;
@@ -480,7 +516,6 @@ impl ResourceWorld {
             any_gone |= !keep(r);
         }
         if !any_gone { return Ok(()); }
-        if self.log_changes { for r in self.items.iter().filter(|r| !keep(r)) { note("GONE", r, format_args!("why=used up")); } }
         self.keep(keep);
         Ok(())
     }
@@ -499,7 +534,6 @@ impl ResourceWorld {
         });
         let idx = self.items.len() - 1;
         self.index_push(idx, cell);
-        if self.log_changes { note("NEW", self.items.last().unwrap(), format_args!("")); }
         id
     }
 
@@ -520,7 +554,6 @@ impl ResourceWorld {
         });
         let idx = self.items.len() - 1;
         self.index_push(idx, cell);
-        if self.log_changes { note("NEW", self.items.last().unwrap(), format_args!("")); }
         id
     }
 }

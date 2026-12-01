@@ -3,16 +3,6 @@ use crate::buildings::{Good, PerId, Producer, Stores, Use};
 use crate::ponds::PondId;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-fn deserialize_pond_flows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<(PondId, Good), f32>, D::Error> {
-    use serde::Deserialize;
-    if crate::save::reading_format() < 20 { Ok(Default::default()) } else { BTreeMap::deserialize(d) }
-}
-
-fn deserialize_pond_days<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<PondId, PondDay>, D::Error> {
-    use serde::Deserialize;
-    if crate::save::reading_format() < 20 { Ok(Default::default()) } else { BTreeMap::deserialize(d) }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PondDay {
     pub produced: PerId<Good, f32>,
@@ -33,9 +23,7 @@ struct Open {
     consumed: PerId<Good, f32>,
     produced_by: BTreeMap<(Producer, Good), f32>,
     consumed_by: [PerId<Good, f32>; Use::COUNT],
-    #[serde(deserialize_with = "deserialize_pond_flows")]
     pond_in: BTreeMap<(PondId, Good), f32>,
-    #[serde(deserialize_with = "deserialize_pond_flows")]
     pond_out: BTreeMap<(PondId, Good), f32>,
 }
 
@@ -72,7 +60,6 @@ pub struct ColonyDay {
     pub stock: PerId<Good, f32>,
     #[serde(default)]
     pub breakdown: Option<DayBreakdown>,
-    #[serde(deserialize_with = "deserialize_pond_days")]
     pub ponds: BTreeMap<PondId, PondDay>,
 }
 
@@ -189,10 +176,6 @@ impl Ledger {
     }
     pub fn pond_net_per_day(&self, pond: PondId, g: Good) -> f32 {
         self.pond_in_per_day(pond, g) - self.pond_out_per_day(pond, g)
-    }
-    pub fn pond_days_left(&self, pond: PondId, g: Good, stock: f32) -> Option<f32> {
-        let net = self.pond_net_per_day(pond, g);
-        (net < -1e-3).then(|| (stock.max(0.0) / -net).max(0.0))
     }
 
     pub fn days_left(&self, g: Good, stock: f32) -> Option<f32> {

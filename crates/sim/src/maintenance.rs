@@ -28,7 +28,7 @@ pub fn lasts(kind: K, refit: Refit) -> f32 {
 fn cells(b: &Building) -> f32 {
     let (w, h) = b.kind.spec().footprint;
     if let Some(d) = b.dam.as_ref() { d.cells.len().max(1) as f32 }
-    else if let Some(k) = b.basin.as_ref() { k.cells.len().max(1) as f32 }
+    else if let Some(k) = b.canal.as_ref() { k.cells.len().max(1) as f32 }
     else { (w * h) as f32 }
 }
 
@@ -77,14 +77,14 @@ fn covered(s: &SimState, spot: crate::supply::Spot, materials: &[Amount]) -> f32
 
 pub fn mend_ready(s: &SimState, id: BuildingId) -> bool {
     let Some(b) = s.buildings.building(id).filter(|b| needs_mending(s, b)) else { return false };
-    let spot = crate::supply::Spot { building: id, cell: b.pos };
+    let spot = crate::supply::Spot::building(id);
     let (materials, _) = mend_rates(b);
     covered(s, spot, &materials) >= 1e-3
 }
 
 pub fn mend(s: &mut SimState, id: BuildingId, labour: f32) -> bool {
     let Some(b) = s.buildings.building(id) else { return false };
-    let spot = crate::supply::Spot { building: id, cell: b.pos };
+    let spot = crate::supply::Spot::building(id);
     let (materials, per_unit) = mend_rates(b);
     let gain = (labour / per_unit).min(1.0 - b.condition).min(covered(s, spot, &materials)).max(0.0);
     if gain <= 1e-6 { return false; }

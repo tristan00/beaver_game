@@ -480,7 +480,6 @@ pub fn cell_fit(sim: &SimState, seedbed: BuildingId, sp: Species, c: Cell) -> Ce
         return CellFit::Invalid;
     }
     if sim.fields.at(c).is_some()
-        || sim.work.supplies == Some(c)
         || sim.resources.boulder_at(c)
         || sim.water.has_dam(c.0, c.1)
         || sim.buildings.buildings.iter().any(|b| b.blocks_cell(c))

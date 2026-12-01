@@ -77,12 +77,12 @@ pub fn pond_good_tip(s: &sim::SimState, pid: sim::ponds::PondId, g: Good) -> Tip
     let (stored, cap) = sim::ponds::pond_stored(s, pid, g);
     let ground = sim::ponds::pond_piles(s, pid, g);
     let total = stored + ground;
-    let title = format!("{} · {}", sim::ponds::pond_label(s, pid), g.name());
+    let title = if pid.dam().is_some() { format!("{} · {}", sim::ponds::pond_label(s, pid), g.name()) } else { g.name().into() };
     let mut t = Tip::titled(Some((good_icon(g), good_color(g))), title).with_value(format!("{}/{}", total.round() as i64, cap.round() as i64));
     if ground >= 0.5 { t.push(TipLine::new("On the ground", num(ground))); }
     if cap <= 0.0 {
         let hint = BuildingKind::store_for(g).map_or_else(|| "Build a store".into(), |k| format!("Build a {}", k.name().to_lowercase()));
-        t.push(TipLine::new("No storage in pond", hint).icon(Icon::Warn, BAD).color(BAD));
+        t.push(TipLine::new(if pid.dam().is_some() { "No storage in pond" } else { "No storage" }, hint).icon(Icon::Warn, BAD).color(BAD));
     }
     if g == Good::food() {
         let rate = sim::hud::food_spoilage(s);
@@ -377,9 +377,14 @@ fn fix_face(f: &Fix) -> Option<(Icon, String, String)> {
     })
 }
 
+pub fn shows_world_pin(p: &Problem) -> bool {
+    !matches!(p.kind, ProblemKind::NoStorage | ProblemKind::StoreFull | ProblemKind::Food | ProblemKind::Overcrowded)
+}
+
 pub fn alert_token(s: &sim::SimState, p: &Problem) -> (Icon, Color, String, String, Skin) {
     let ((icon, col), value, name) = alert_face(s, p);
-    (icon, col, value.split_whitespace().next().unwrap_or("").to_string(), name, if p.severity == Severity::Urgent { Skin::TokenBad } else { Skin::TokenWarn })
+    let skin = if p.kind == ProblemKind::Stranger { Skin::TokenGood } else if p.severity == Severity::Urgent { Skin::TokenBad } else { Skin::TokenWarn };
+    (icon, col, value.split_whitespace().next().unwrap_or("").to_string(), name, skin)
 }
 
 pub fn alert_tip(c: &Ctx, p: &Problem) -> Tip { alert_tip_in(c.s, p) }
@@ -395,6 +400,15 @@ pub fn alert_tip_in(s: &sim::SimState, p: &Problem) -> Tip {
     cause
 }
 
+fn item_goto(p: &Problem) -> Option<(HudAction, &'static str)> {
+    match (p.kind, p.subject, p.focus) {
+        (ProblemKind::Wolf, _, _) => Some((HudAction::GoTo(NoticeAt::Wolf(None)), "Locate wolf")),
+        (_, Some(Subject::Pond(pid)), _) if pid.dam().is_some() => Some((HudAction::GoTo(NoticeAt::Pond(pid)), "Go to pond")),
+        (_, _, Some(f)) => Some((HudAction::Fix(Fix::Focus, Some(f)), "Go there")),
+        _ => None,
+    }
+}
+
 fn problem_action(p: &Problem, key: String) -> HudAction {
     match (p.kind, p.subject, p.fix) {
         (ProblemKind::Wolf, _, _) => HudAction::GoTo(NoticeAt::Wolf(None)),
@@ -404,65 +418,139 @@ fn problem_action(p: &Problem, key: String) -> HudAction {
     }
 }
 
+fn group_tip(s: &sim::SimState, list: &[&Problem], urgent: bool) -> Tip {
+    if list.len() == 1 {
+        let mut tip = alert_tip_in(s, list[0]);
+        if !urgent {
+            tip.push(TipLine::new("Right-click to snooze", "1 season").color(MUTED));
+        }
+        return tip;
+    }
+    let first = list[0];
+    let ((icon, col), _, name) = alert_face(s, first);
+    let mut tip = Tip::titled(Some((icon, col)), format!("{name} ({})", list.len()));
+    for p in list {
+        let ((pi, pc), val, pname) = alert_face(s, p);
+        let act = match (p.kind, p.subject, p.fix) {
+            (ProblemKind::Wolf, _, _) => HudAction::GoTo(NoticeAt::Wolf(None)),
+            (ProblemKind::Overcrowded, Some(Subject::Pond(pid)), _) => HudAction::GoTo(NoticeAt::Pond(pid)),
+            (ProblemKind::Stranger, _, Fix::InspectCandidate(id)) => HudAction::Overlay(Some(Overlay::Ledger(LedgerView::candidate(id)))),
+            (_, _, f) => HudAction::Fix(f, p.focus),
+        };
+        tip.push(TipLine::new(pname, val).icon(pi, pc).color(if p.severity == Severity::Urgent { BAD } else { INK }).act(act));
+    }
+    if !urgent {
+        tip.push(TipLine::new("Right-click to snooze", "1 season").color(MUTED));
+    }
+    tip
+}
+
+fn group_card(s: &sim::SimState, kind: ProblemKind, list: &[&Problem], urgent: bool) -> VNode {
+    let first = list[0];
+    let (icon, col, value, name, _) = alert_token(s, first);
+    let title = if list.len() > 1 { format!("{name} ({})", list.len()) } else { name };
+    let mut body = panel_box(Node { padding: UiRect::axes(Val::Px(14.0), Val::Px(10.0)), min_width: Val::Px(260.0), max_width: Val::Px(380.0), max_height: Val::Px(340.0), ..default() }.with_col(6.0), |k| {
+        k.row(8.0, |row| {
+            row.icon(icon, 20.0, col);
+            row.bold(title, 16.0, INK);
+            if list.len() == 1 && !value.is_empty() { row.bold(value.clone(), 16.0, MUTED); }
+            row.spacer();
+            if !urgent {
+                row.small_button(Some(Icon::Hourglass), Some("Snooze"), Some(HudAction::SnoozeAlert(kind)), Tip::name("Snooze for 1 season (90 days)"), Small::Idle);
+            }
+        });
+        for (idx, p) in list.iter().enumerate() {
+            if idx > 0 { k.rule(); }
+            if list.len() > 1 {
+                let ((pi, pc), val, pname) = alert_face(s, p);
+                k.row(6.0, |row| {
+                    row.icon(pi, 14.0, pc);
+                    row.bold(pname, 13.0, if p.severity == Severity::Urgent { BAD } else { INK });
+                    if !val.is_empty() { row.bold(val, 13.0, MUTED); }
+                });
+            }
+            for l in breakdown_lines(s, &p.cause, p.kind == ProblemKind::Food) {
+                k.row(8.0, |row| {
+                    if let Some((i, c)) = l.icon { row.icon(i, 14.0, c); }
+                    row.text(l.label, 13.0, l.color.unwrap_or(INK));
+                    row.spacer();
+                    if !l.value.is_empty() { row.bold(l.value, 13.0, l.color.unwrap_or(INK)); }
+                });
+            }
+            let fixes: Vec<_> = std::iter::once(&p.fix).chain(p.alt_fix.iter()).filter_map(|f| fix_face(f).map(|face| (*f, face))).collect();
+            let goto = item_goto(p);
+            if goto.is_some() || !fixes.is_empty() {
+                k.row(6.0, |row| {
+                    if let Some((act, label)) = goto {
+                        row.pebble(Icon::Focus, 12.0, act, Peb::Idle).tip(Tip::name(label));
+                    }
+                    for (f, (fi, _, words)) in fixes {
+                        row.pebble(fi, 12.0, HudAction::Fix(f, p.focus), Peb::Good).tip(Tip::name(words));
+                    }
+                });
+            }
+        }
+    });
+    body.scroll_y();
+    body
+}
+
 pub fn badges(c: &Ctx) -> Vec<VNode> {
-    if c.problems.is_empty() || c.hud.overlay.is_some() { return Vec::new(); }
+    if c.hud.overlay.is_some() { return Vec::new(); }
+    let mut groups: Vec<(ProblemKind, Vec<&Problem>)> = Vec::new();
+    for p in c.problems {
+        if c.hud.snoozed.contains_key(&p.kind) { continue; }
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == p.kind) {
+            list.push(p);
+        } else {
+            groups.push((p.kind, vec![p]));
+        }
+    }
+    let snoozed_count = c.hud.snoozed.len();
+    if groups.is_empty() && snoozed_count == 0 { return Vec::new(); }
     let open = c.hud.open_badge.as_deref();
-    let (shown, rest) = if c.problems.len() > sim::hud::MAX_PROBLEMS {
-        c.problems.split_at(sim::hud::MAX_PROBLEMS)
+    let (shown, rest) = if groups.len() > sim::hud::MAX_PROBLEMS {
+        groups.split_at(sim::hud::MAX_PROBLEMS)
     } else {
-        (c.problems, &[][..])
+        (groups.as_slice(), &[][..])
     };
     let mut col = VNode::new(Node { align_items: AlignItems::Center, ..abs(Some(76.0), Some(256.0), Some(56.0), None) }.with_col(8.0));
     let mut ui = Ui::default();
     let mut card = None;
     ui.row(6.0, |r| {
-        for p in shown {
-            let key = format!("alert:{:?}:{:?}:{:?}", p.kind, p.subject, p.focus);
-            let (icon, col, value, name, skin) = alert_token(c.s, p);
+        for (kind, list) in shown {
+            let key = format!("alert:{kind:?}");
+            let first = list[0];
+            let urgent = list.iter().any(|p| p.severity == Severity::Urgent);
+            let (icon, col, value, _, mut skin) = alert_token(c.s, first);
+            if urgent && *kind != ProblemKind::Stranger { skin = Skin::TokenBad; }
+            let count = list.len();
             let t = r.node(Node { width: Val::Px(BADGE), height: Val::Px(BADGE), flex_direction: FlexDirection::Column, justify_content: JustifyContent::Center, align_items: AlignItems::Center, flex_shrink: 0.0, ..default() }, |k| {
                 k.icon(icon, if value.is_empty() { 22.0 } else { 18.0 }, col);
                 if !value.is_empty() { k.bold(value.clone(), 11.0, INK); }
-            });
-            t.skin(skin).tip(alert_tip(c, p)).action(problem_action(p, key.clone()));
-            if open == Some(key.as_str()) {
-                let mut v = panel_box(Node { padding: UiRect::axes(Val::Px(14.0), Val::Px(10.0)), ..default() }.with_col(6.0), |k| {
-                    k.row(8.0, |row| {
-                        row.icon(icon, 20.0, col);
-                        row.bold(name, 16.0, INK);
-                        if !value.is_empty() { row.bold(value.clone(), 16.0, MUTED); }
+                if count > 1 {
+                    let pill = k.node(Node { position_type: PositionType::Absolute, right: Val::Px(-4.0), top: Val::Px(-4.0), min_width: Val::Px(17.0), height: Val::Px(17.0), padding: UiRect::axes(Val::Px(4.0), Val::Px(0.0)), justify_content: JustifyContent::Center, align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Px(9.0)), border: UiRect::all(Val::Px(1.0)), ..default() }, |p| {
+                        p.bold(format!("{count}"), 10.0, INK);
                     });
-                    for l in breakdown_lines(c.s, &p.cause, p.kind == ProblemKind::Food) {
-                        k.row(8.0, |row| {
-                            if let Some((i, c)) = l.icon { row.icon(i, 14.0, c); }
-                            row.text(l.label, 13.0, l.color.unwrap_or(INK));
-                            row.spacer();
-                            if !l.value.is_empty() { row.bold(l.value, 13.0, l.color.unwrap_or(INK)); }
-                        });
-                    }
-                    let fixes: Vec<_> = std::iter::once(&p.fix).chain(p.alt_fix.iter()).filter_map(|f| fix_face(f).map(|face| (*f, face))).collect();
-                    if p.focus.is_some() || !fixes.is_empty() {
-                        k.row(6.0, |row| {
-                            if let Some(Subject::Pond(pid)) = p.subject {
-                                row.pebble(Icon::Focus, 12.0, HudAction::GoTo(NoticeAt::Pond(pid)), Peb::Idle).tip(Tip::name("Go to pond"));
-                            } else if let Some(f) = p.focus {
-                                row.pebble(Icon::Focus, 12.0, HudAction::Fix(Fix::Focus, Some(f)), Peb::Idle).tip(Tip::name("Go there"));
-                            }
-                            for (f, (icon, _, words)) in fixes {
-                                row.pebble(icon, 12.0, HudAction::Fix(f, p.focus), Peb::Good).tip(Tip::name(words));
-                            }
-                        });
-                    }
-                });
-                v.tip(alert_tip(c, p));
-                card = Some(v);
+                    pill.bg(if urgent { BAD } else { PANEL }).border(BorderColor::all(if urgent { INK } else { WARN })).click_through();
+                }
+            });
+            let act = if count == 1 { problem_action(first, key.clone()) } else { HudAction::Badge(key.clone()) };
+            t.skin(skin).tip(group_tip(c.s, list, urgent)).action(act);
+            if !urgent {
+                t.right_action(HudAction::SnoozeAlert(*kind));
+            }
+            if open == Some(key.as_str()) {
+                card = Some(group_card(c.s, *kind, list, urgent));
             }
         }
         if !rest.is_empty() {
-            let urgent = rest.iter().any(|p| p.severity == Severity::Urgent);
+            let rest_items: Vec<&Problem> = rest.iter().flat_map(|(_, l)| l.iter().copied()).collect();
+            let urgent = rest_items.iter().any(|p| p.severity == Severity::Urgent);
             let ocol = if urgent { BAD } else { WARN };
             let oskin = if urgent { Skin::TokenBad } else { Skin::TokenWarn };
-            let mut tip = Tip::titled(Some((Icon::Warn, ocol)), format!("Other problems ({})", rest.len()));
-            for p in rest {
+            let mut tip = Tip::titled(Some((Icon::Warn, ocol)), format!("Other alerts ({})", rest.len()));
+            for p in &rest_items {
                 let ((icon, col), val, name) = alert_face(c.s, p);
                 let act = match (p.kind, p.subject, p.fix) {
                     (ProblemKind::Wolf, _, _) => HudAction::GoTo(NoticeAt::Wolf(None)),
@@ -477,28 +565,38 @@ pub fn badges(c: &Ctx) -> Vec<VNode> {
             });
             b.skin(oskin).tip(tip).action(HudAction::Badge("alert:other".into()));
             if open == Some("alert:other") {
-                card = Some(panel_box(Node { padding: UiRect::axes(Val::Px(14.0), Val::Px(10.0)), ..default() }.with_col(6.0), |k| {
+                let mut other = panel_box(Node { padding: UiRect::axes(Val::Px(14.0), Val::Px(10.0)), max_height: Val::Px(340.0), ..default() }.with_col(6.0), |k| {
                     k.row(8.0, |row| {
                         row.icon(Icon::Warn, 18.0, ocol);
-                        row.bold(format!("Other problems ({})", rest.len()), 15.0, INK);
+                        row.bold(format!("Other alerts ({})", rest.len()), 15.0, INK);
                     });
-                    for p in rest {
+                    for p in &rest_items {
                         let ((icon, col), val, name) = alert_face(c.s, p);
                         k.row(8.0, |row| {
                             row.icon(icon, 15.0, col);
                             row.text(name, 13.0, if p.severity == Severity::Urgent { BAD } else { INK });
                             if !val.is_empty() { row.bold(val, 13.0, MUTED); }
                             row.spacer();
-                            if let Some(f) = p.focus {
-                                row.pebble(Icon::Focus, 11.0, HudAction::Fix(Fix::Focus, Some(f)), Peb::Idle).tip(Tip::name("Go there"));
+                            if let Some((act, label)) = item_goto(p) {
+                                row.pebble(Icon::Focus, 11.0, act, Peb::Idle).tip(Tip::name(label));
                             }
                             if let Some((fi, _, words)) = fix_face(&p.fix) {
                                 row.pebble(fi, 11.0, HudAction::Fix(p.fix, p.focus), Peb::Good).tip(Tip::name(words));
                             }
                         });
                     }
-                }));
+                });
+                other.scroll_y();
+                card = Some(other);
             }
+        }
+        if snoozed_count > 0 {
+            let pill = r.node(Node { height: Val::Px(32.0), padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)), flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), justify_content: JustifyContent::Center, align_items: AlignItems::Center, flex_shrink: 0.0, ..default() }, |k| {
+                k.icon(Icon::Hourglass, 12.0, MUTED);
+                k.bold(format!("{snoozed_count}"), 11.0, MUTED);
+            });
+            pill.skin(Skin::Pebble).faded().action(HudAction::RestoreSnoozed)
+                .tip(Tip::name("Snoozed alerts").line("Click to restore", format!("{snoozed_count} hidden")));
         }
     });
     col.children = ui.nodes;
@@ -571,7 +669,7 @@ fn item_tip(kind: BuildingKind) -> Tip {
     if kind.is_dam() { t.push(TipLine::new("Per load", "raises one cell")); }
     let cost = if kind.is_dam() { build_logic::path_cost(kind, 1) } else { spec.cost.to_vec() };
     for (g, a) in cost { t.push(TipLine::new(g.name(), num(a)).icon(good_icon(g), good_color(g)).sub()); }
-    if kind.is_canal() || kind.is_basin() {
+    if kind.is_canal() {
         if let Some(g) = sim::canals::spoil_good() { t.push(TipLine::new(g.name(), "+").icon(good_icon(g), good_color(g)).color(GOOD).sub()); }
     }
     t
@@ -591,14 +689,7 @@ pub fn bottom(c: &Ctx) -> Vec<VNode> {
     fn bar(y: f32, f: impl FnOnce(&mut Ui)) -> VNode {
         centred(y, panel_box(Node { padding: UiRect::axes(Val::Px(10.0), Val::Px(8.0)), ..default() }.with_row(7.0), f))
     }
-    let active_cat = c.hud.build_cat.or_else(|| match c.hud.tool {
-        Tool::Dam => BuildingKind::dam().category(),
-        Tool::Canal => BuildingKind::canal().category(),
-        Tool::Basin => BuildingKind::basin().category(),
-        Tool::Field(_) => BuildingKind::field().category(),
-        Tool::Building(k) => k.category(),
-        _ => None,
-    });
+    let active_cat = c.hud.build_cat.or_else(|| c.hud.tool.kind().and_then(|k| k.category()));
     let mut out = Vec::new();
     if let Tool::Opening(_, o) = c.hud.tool {
         let (icon, label) = match o {
@@ -651,43 +742,13 @@ pub fn bottom(c: &Ctx) -> Vec<VNode> {
     out
 }
 
-pub fn settle_chip(_c: &Ctx) -> Vec<VNode> {
-    vec![centred(12.0, panel_box(Node { padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)), ..default() }.with_row(12.0), |u| {
-        u.row(4.0, |r| { r.icon(Icon::Beaver, 22.0, INK); r.bold("4", 14.0, INK); }).tip(Tip::titled(Some((Icon::Beaver, INK)), "The family").line("Adults", "2").line("Young", "2"));
-        u.add(VNode::new(Node { width: Val::Px(1.0), height: Val::Px(22.0), ..default() })).bg(LINE);
-        u.row(4.0, |r| { r.icon(Icon::Home, 18.0, ACCENT); r.keycap("LMB"); }).tip(Tip::name("Settle here").line("Pick the spot", ""));
-    }))]
-}
-
-pub fn settle_tag(s: &sim::SimState, cell: Cell, cur: Vec2) -> Vec<VNode> {
-    let mut v = VNode::new(Node { padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)), column_gap: Val::Px(6.0), align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Px(5.0)), ..abs(Some(cur.x + 18.0), None, Some(cur.y + 14.0), None) });
-    v.bg = Color::srgba(0.08, 0.07, 0.06, 0.88);
-    let mut ui = Ui::default();
-    let band = |x: f32| if x >= 0.5 { GOOD } else if x >= 0.3 { WARN } else { BAD };
-    match crate::flow::can_settle(s, cell) {
-        Ok(()) => {
-            let h = crate::flow::site_hint(s, cell);
-            let col = band(h.overall());
-            ui.icon(Icon::Home, 14.0, col);
-            for (i, x) in [(Icon::Drop, h.water), (resource_icon(sim::resources::ResourceKind::tree()), h.trees), (good_icon(Good::food()), h.food), (Icon::Health, h.safety), (Icon::Building, h.room)] {
-                ui.icon(i, 12.0, MUTED);
-                ui.bar(x, 22.0, 4.0, band(x));
-            }
-            ui.bold(h.verdict(), 12.0, col);
-        }
-        Err(e) => { ui.icon(Icon::Cross, 14.0, BAD); ui.bold(super::settle_error(e), 12.0, INK); }
-    }
-    v.children = ui.nodes;
-    vec![v]
-}
-
 pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
     let Some(cur) = c.cursor else { return Vec::new() };
     let tag_node = Node { padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)), column_gap: Val::Px(6.0), align_items: AlignItems::Center, ..abs(Some(cur.x + 20.0), None, Some(cur.y + 16.0), None) };
     let mut v = VNode::new(tag_node);
     let mut ui = Ui::default();
     match (c.hud.tool, c.hover) {
-        (Tool::Building(kind), Some(cell)) => {
+        (Tool::Place(kind), Some(cell)) if kind.placement() == sim::content::Placement::Site => {
             let pv = build_logic::site_preview(c.s, kind, cell);
             v.skin(if pv.verdict.is_ok() { Skin::Plate } else { Skin::PlateBad });
             match &pv.verdict {
@@ -702,13 +763,13 @@ pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
                 }
             }
         }
-        (Tool::Basin, Some(cell)) => {
+        (Tool::Place(kind), Some(cell)) if kind.placement() == sim::content::Placement::Rect => {
             if let Some(a) = c.hud.drag_from {
                 let area = sim::work::Area { min: (a.0.min(cell.0), a.1.min(cell.1)), max: (a.0.max(cell.0), a.1.max(cell.1)) };
-                match sim::basins::plan(c.s, area).and_then(|p| sim::basins::check(&p).map(|()| p)) {
+                match sim::canals::plan_area(c.s, kind, area).and_then(|p| sim::canals::check(&p).map(|()| p)) {
                     Ok(p) => {
                         v.skin(Skin::Plate);
-                        ui.icon(Icon::Pond, 14.0, GOOD);
+                        ui.icon(building_icon(kind), 14.0, GOOD);
                         ui.bold(format!("{} cells · {}d", p.cells.len(), p.labour_days().ceil().max(1.0) as i64), 12.0, INK);
                     }
                     Err(why) => {
@@ -719,8 +780,8 @@ pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
                 }
             } else {
                 v.skin(Skin::Plate);
-                ui.icon(Icon::Pond, 14.0, WATER);
-                ui.bold("Drag pond basin", 12.0, INK);
+                ui.icon(building_icon(kind), 14.0, WATER);
+                ui.bold(format!("Drag {}", kind.name().to_lowercase()), 12.0, INK);
             }
         }
         (Tool::Field(sp), Some(cell)) => {
@@ -886,11 +947,12 @@ pub fn minimap(c: &Ctx) -> Vec<VNode> {
     const SIZE: f32 = 150.0;
     let at = |p: (f32, f32)| { let (u, v) = map.to_map(p); (u * SIZE, v * SIZE) };
     let (cx, cy) = at(c.view_cell);
-    let markers: Vec<_> = c.problems.iter().filter_map(|p| {
+    let markers: Vec<_> = c.problems.iter().filter(|p| shows_world_pin(p) && !c.hud.snoozed.contains_key(&p.kind)).filter_map(|p| {
         let f = match p.kind { ProblemKind::Wolf => sim::predators::in_sight(c.s), _ => p.focus.map(|f| (f.0 as f32 + 0.5, f.1 as f32 + 0.5)) }?;
         let (x, y) = at(f);
         let (icon, col) = alert_face(c.s, p).0;
-        ((0.0..=SIZE).contains(&x) && (0.0..=SIZE).contains(&y)).then_some((x, y, icon, col, if p.severity == Severity::Urgent { BAD } else { WARN }, p))
+        let ring = if p.kind == ProblemKind::Stranger { GOOD } else if p.severity == Severity::Urgent { BAD } else { WARN };
+        ((0.0..=SIZE).contains(&x) && (0.0..=SIZE).contains(&y)).then_some((x, y, icon, col, ring, p))
     }).collect();
     let mut out = vec![panel_box(Node { padding: UiRect::all(Val::Px(8.0)), ..abs(Some(12.0), None, None, Some(12.0)) }.with_col(0.0), |u| {
         u.image(map.image.clone(), Node { width: Val::Px(SIZE), height: Val::Px(SIZE), ..default() }).tag(Tag::Minimap).solid().children.extend({
@@ -925,15 +987,9 @@ pub fn status_line(s: &sim::SimState, id: BuildingId) -> Option<(Option<Icon>, S
     if let Some(k) = b.canal.as_deref() {
         let work = sim::canals::has_work_for(s, id, false);
         let wet = k.status.as_ref().is_some_and(|st| st.wet > 0);
+        let wet_word = if b.kind.is_pond_excavation() { "Holding" } else { "Flowing" };
         return Some(if work { (Some(Icon::Hammer), "Digging".into(), vec![], GOOD) }
-            else if wet { (Some(Icon::Drop), "Flowing".into(), vec![], GOOD) }
-            else { (Some(Icon::Drop), "Dry".into(), vec![], WARN) });
-    }
-    if let Some(k) = b.basin.as_deref() {
-        let work = sim::basins::has_work_for(s, id, false);
-        let wet = k.status.as_ref().is_some_and(|st| st.wet > 0);
-        return Some(if work { (Some(Icon::Hammer), "Digging".into(), vec![], GOOD) }
-            else if wet { (Some(Icon::Drop), "Holding".into(), vec![], GOOD) }
+            else if wet { (Some(Icon::Drop), wet_word.into(), vec![], GOOD) }
             else { (Some(Icon::Drop), "Dry".into(), vec![], WARN) });
     }
     if let Some(site) = place.and_then(|p| p.site.as_ref()) {

@@ -94,9 +94,9 @@ pub fn pick(s: &sim::SimState, drawn: Option<&BeaverDrawn>, cell: Cell, p: (f32,
         return Selection::Beaver(id);
     }
     if let Some(w) = s.predators.wolves.iter().filter(|w| !crate::fog_render::unexplored(s, w.cell()) && d2(w.pos) < 1.44).min_by(|a, b| d2(a.pos).total_cmp(&d2(b.pos))) { return Selection::Wolf(w.id); }
-    if let Some(b) = s.buildings.buildings.iter().find(|b| !b.kind.is_basin() && b.cells().any(|c| c == cell)) { return Selection::Site(b.id); }
+    if let Some(b) = s.buildings.buildings.iter().find(|b| !b.kind.allows_buildings_inside() && b.cells().any(|c| c == cell)) { return Selection::Site(b.id); }
     if let Some(fid) = s.fields.field_at(cell) { return Selection::Field(fid); }
-    if let Some(b) = s.buildings.buildings.iter().find(|b| b.kind.is_basin() && b.cells().any(|c| c == cell)) { return Selection::Site(b.id); }
+    if let Some(b) = s.buildings.buildings.iter().find(|b| b.kind.allows_buildings_inside() && b.cells().any(|c| c == cell)) { return Selection::Site(b.id); }
     if let Some(r) = s.resources.at(cell).find(|r| r.amount > 0.0 || r.kind.flowing()) { return Selection::Tree(r.id); }
     Selection::Cell(cell)
 }
@@ -206,15 +206,15 @@ pub fn thing_tip(s: &sim::SimState, t: Selection) -> Tip {
 
 #[allow(clippy::too_many_arguments)]
 pub fn world_hover(
-    cli: Res<crate::cli::Cli>, windows: Query<&Window, With<PrimaryWindow>>, cams: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    windows: Query<&Window, With<PrimaryWindow>>, cams: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     sim: Res<Sim>, over: Res<super::PointerOverUi>, hud: Res<HudState>, active: Res<super::ActiveLens>, mut hover: ResMut<Hover>,
     mut tips: ResMut<Tips>, menu: Res<super::MenuOpen>, picker: crate::picking::Picker,
     sel: Res<Selection>, drawn: Option<Res<BeaverDrawn>>,
+    mut last_tip: Local<Option<(Selection, Option<Cell>, MapLens, Tool, u64, u64)>>,
 ) {
-    let _p = ::sim::prof::scope("game/world hover");
     let (mut model, mut on_works_cell) = (Selection::None, None);
     let p = (|| {
-        if over.0 || menu.0 || cli.report_dir.is_some() { return None; }
+        if over.0 || menu.0 { return None; }
         let (cam, gt) = cams.single().ok()?;
         let ray = cam.viewport_to_world(gt, windows.single().ok()?.cursor_position()?).ok()?;
         if let Selection::Site(id) = *sel { on_works_cell = works_cell_on_ray(&sim.0, id, ray.origin, *ray.direction); }
@@ -249,15 +249,24 @@ pub fn world_hover(
     let order = if matches!(model, Selection::Animal(_)) { ground } else { t };
     let next = Hover { point: p, thing: t, order, works_cell: on_works_cell };
     if *hover != next { *hover = next; }
+    let tip_sig = (t, p.map(|x| x.0), active.0, hud.tool, sim.0.instance, sim.0.steps);
+    if *last_tip == Some(tip_sig) {
+        return;
+    }
+    *last_tip = Some(tip_sig);
     if active.0 == MapLens::Ecology
         && hud.tool == Tool::None
         && let (Some((c, _)), Selection::Cell(_)) = (p, t)
     {
+        let rad = crate::terrain_render::ECOLOGY_RADIUS;
+        let max_c = sim.0.world.size.saturating_sub(1);
+        let lo = (c.0.saturating_sub(rad), c.1.saturating_sub(rad));
+        let hi = ((c.0 + rad).min(max_c), (c.1 + rad).min(max_c));
         let mut counts = std::collections::BTreeMap::<sim::fields::Species, usize>::new();
-        for r in sim.0.resources.items() {
+        for r in sim.0.resources.in_area(lo, hi) {
             if sim.0.fog.explored(r.cell)
-                && r.cell.0.abs_diff(c.0) <= crate::terrain_render::ECOLOGY_RADIUS
-                && r.cell.1.abs_diff(c.1) <= crate::terrain_render::ECOLOGY_RADIUS
+                && r.cell.0.abs_diff(c.0) <= rad
+                && r.cell.1.abs_diff(c.1) <= rad
                 && let Some(sp) = sim::fields::Species::of_resource(r)
             {
                 *counts.entry(sp).or_default() += 1;
@@ -279,15 +288,6 @@ pub fn world_hover(
         return;
     }
     if let (Some((c, _)), Tool::None, Selection::Cell(_)) = (p, hud.tool, t) {
-        if sim.0.work.supplies == Some(c) {
-            let mut tip = Tip::titled(Some((Icon::Haul, INK)), "Supplies");
-            for g in Good::all() {
-                let a = sim.0.buildings.stores.stock_of(sim::agents::SUPPLIES, g);
-                if a > 0.05 { tip.push(TipLine::new(g.name(), num(a)).icon(good_icon(g), good_color(g))); }
-            }
-            tips.world = Some((u64::MAX, tip));
-            return;
-        }
         let here: Vec<_> = sim.0.work.piles.items.iter().filter(|q| q.cell == c).collect();
         if let Some(first) = here.first() {
             let mut tip = Tip::titled(Some((good_icon(first.good), good_color(first.good))), "On the ground");
@@ -314,8 +314,11 @@ pub fn markers(s: &sim::SimState, drawn: Option<&BeaverDrawn>, cam: &Camera, gt:
         v.skin(skin);
         v
     };
+    let mut pin_cells = HashSet::new();
     for p in problems {
+        if !super::panels::shows_world_pin(p) || hud.snoozed.contains_key(&p.kind) { continue; }
         let Some(f) = p.focus else { continue };
+        if p.kind != sim::hud::ProblemKind::Wolf && !pin_cells.insert(f) { continue; }
         let at = match (p.kind, wolf_at) {
             (sim::hud::ProblemKind::Wolf, Some(w)) => project(w, 2.4),
             (sim::hud::ProblemKind::Wolf, None) => None,
@@ -336,7 +339,7 @@ pub fn markers(s: &sim::SimState, drawn: Option<&BeaverDrawn>, cam: &Camera, gt:
         if let Some(k) = b.canal.as_deref() {
             if let Some(st) = &k.status && st.cells > 0 && st.silted * 2 >= st.cells {
                 let mid = k.cells[k.cells.len() / 2].cell;
-                if !problems.iter().any(|p| p.focus == Some(mid)) && let Some(pos) = place((mid.0 as f32 + 0.5, mid.1 as f32 + 0.5), 1.8) {
+                if !pin_cells.contains(&mid) && let Some(pos) = place((mid.0 as f32 + 0.5, mid.1 as f32 + 0.5), 1.8) {
                     let mut v = pin(pos, building_icon(b.kind), WARN, Skin::Pebble, 24.0);
                     v.action(super::HudAction::GoTo(super::NoticeAt::Building(b.id)))
                         .tip(Tip::titled(Some((building_icon(b.kind), WARN)), "Canal silting").line("Silted", format!("{}/{}", st.silted, st.cells))).pin();
@@ -346,10 +349,10 @@ pub fn markers(s: &sim::SimState, drawn: Option<&BeaverDrawn>, cam: &Camera, gt:
             continue;
         }
         if b.kind.is_dam() { continue; }
-        let preview = hud.tool == Tool::Dam && hud.dam_settled().is_some_and(|r| r.drowned.contains(&b.id));
+        let preview = hud.tool.is_dam() && hud.dam_settled().is_some_and(|r| r.drowned.contains(&b.id));
         let icon = if preview {
             Some((Icon::Flood, BAD, "This dam would flood it"))
-        } else if problems.iter().any(|p| p.focus == Some(b.pos)) {
+        } else if pin_cells.contains(&b.pos) {
             None
         } else if sim::buildings::flooded(b, &s.water.depth) {
             Some((Icon::Flood, BAD, "Flooded"))
@@ -436,7 +439,7 @@ pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale
     let surface = |c: Cell| s.height.get(c.0, c.1).copied().unwrap_or(0.0) + depth(c);
     let wet = |c: Cell| depth(c) > sim::buildings::WET_DEPTH;
     let project_cell = |c: Cell, level: f32| cam.world_to_viewport(gt, cell_y(&s.height, c, level + 1.3)).ok().map(|v| v / scale.max(0.01));
-    let mut entries: Vec<(Option<String>, Option<f32>, Vec2)> = Vec::new();
+    let mut entries: Vec<(Option<String>, Option<f32>, Vec2, bool)> = Vec::new();
     let mut seen_names = HashSet::new();
     for b in &s.buildings.buildings {
         let Some(d) = b.dam.as_deref() else { continue };
@@ -451,6 +454,7 @@ pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale
                 .map(|(x, y)| (x as usize, y as usize))
         }).filter(|&c| wet(c)).collect();
         let flooded: Vec<Cell> = d.pond.iter().flat_map(|p| p.flooded.iter().copied()).filter(|&c| wet(c)).collect();
+        if flooded.is_empty() && face.is_empty() { continue; }
         let Some(mid) = water_anchor(if !flooded.is_empty() { &flooded } else { &face }) else { continue };
         let level = d.pond.as_ref().map_or_else(
             || if !face.is_empty() { face.iter().map(|&c| surface(c)).sum::<f32>() / face.len() as f32 } else { surface(mid) },
@@ -459,17 +463,18 @@ pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale
         let Some(at) = project_cell(mid, level) else { continue };
         if let Some(ref nm) = name { if !seen_names.insert(nm.clone()) { continue; } }
         else if entries.iter().any(|e| e.1.is_some_and(|l| (l - level).abs() < 0.05) && e.2.distance(at) < 90.0) { continue; }
-        entries.push((name, in_water.then_some(level), at));
+        let settled = sim::names::pond_settled(s, b.id);
+        entries.push((name, in_water.then_some(level), at, settled));
     }
     if name_alpha > 0.0 {
         for pond in &s.names.ponds {
             if pond.dam.is_none() || pond.name.is_empty() || seen_names.contains(&pond.name) { continue; }
             let wet_cells: Vec<Cell> = pond.cells().iter().copied().filter(|&c| wet(c)).collect();
-            let chosen = if !wet_cells.is_empty() { &wet_cells[..] } else { pond.cells() };
-            let Some(mid) = water_anchor(chosen) else { continue };
+            if wet_cells.is_empty() { continue; }
+            let Some(mid) = water_anchor(&wet_cells) else { continue };
             let Some(at) = project_cell(mid, surface(mid)) else { continue };
             seen_names.insert(pond.name.clone());
-            entries.push((Some(pond.name.clone()), None, at));
+            entries.push((Some(pond.name.clone()), None, at, pond.settled()));
         }
     }
     let pointed = in_water.then(|| hover.filter(|&c| wet(c)).map(surface)).flatten();
@@ -478,7 +483,7 @@ pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale
     } else { None };
     let mut out = Vec::new();
     let mut pond_pts: Vec<Vec2> = Vec::new();
-    for (name, level, at) in entries {
+    for (name, level, at, settled) in entries {
         let show_name = name.as_deref().filter(|_| name_alpha > 0.0);
         let dz = level.zip(reference).map(|(l, r)| l - r);
         if show_name.is_none() && dz.is_none() { continue; }
@@ -486,11 +491,16 @@ pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale
         let mut wrap = VNode::new(Node { position_type: PositionType::Absolute, left: Val::Px(at.x - 110.0), top: Val::Px(at.y - 18.0), width: Val::Px(220.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(3.0), ..default() });
         let mut ui = Ui::default();
         if let Some(name) = show_name {
-            let pill = ui.row(5.0, |r| { r.icon(Icon::Drop, 12.0, WATER.with_alpha(name_alpha)); r.bold(name, 13.0, INK.with_alpha(name_alpha)); });
+            let (icon_col, text_col, bg_alpha, border_alpha) = if settled {
+                (WATER.with_alpha(name_alpha), INK.with_alpha(name_alpha), 0.80 * name_alpha, 0.45 * name_alpha)
+            } else {
+                (MUTED.with_alpha(name_alpha * 0.75), MUTED.with_alpha(name_alpha * 0.85), 0.58 * name_alpha, 0.22 * name_alpha)
+            };
+            let pill = ui.row(5.0, |r| { r.icon(Icon::Drop, 12.0, icon_col); r.bold(name, 13.0, text_col); });
             pill.node.padding = UiRect::axes(Val::Px(9.0), Val::Px(3.0));
             pill.node.border = UiRect::all(Val::Px(1.0));
             pill.node.border_radius = BorderRadius::all(Val::Px(6.0));
-            pill.bg(Color::srgba(0.07, 0.10, 0.14, 0.80 * name_alpha)).border(BorderColor::all(WATER.with_alpha(0.45 * name_alpha))).click_through();
+            pill.bg(Color::srgba(0.07, 0.10, 0.14, bg_alpha)).border(BorderColor::all(WATER.with_alpha(border_alpha))).click_through();
         }
         if let Some(dz) = dz {
             let even = dz.abs() < 0.05;
@@ -601,34 +611,61 @@ fn bed_y(s: &sim::SimState, x: f32, y: f32) -> f32 {
     height_at(&s.height, x, y) - crate::terrain_render::channel_cut(s, x.round() as i32, y.round() as i32)
 }
 
-fn draw_contours(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (usize, usize), r: usize) {
+#[derive(Resource, Default)]
+pub struct WaterContours {
+    key: Option<(u64, [usize; 4])>,
+    stamps: Option<((u64, u64), (u64, u64))>,
+    next_check: f32,
+    segs: Vec<(Vec3, Vec3, Color)>,
+}
+
+fn draw_contours(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (usize, usize), r: usize, now: f32, cache: &mut WaterContours) {
     let n = s.world.size;
-    let depth = |x: usize, y: usize| s.water.depth.get(x, y).copied().unwrap_or(0.0);
-    let line = Color::srgba(0.05, 0.18, 0.35, 0.55);
-    let (near, max) = crate::terrain_render::flood_depths();
-    let mut levels = vec![(crate::terrain_render::SHORE_DEPTH, Color::srgba(1.0, 1.0, 1.0, 0.9)), (sim::raft_landing::RAFT_DEPTH, line), (near, line), (max, line)];
-    levels.extend(crate::terrain_render::DEPTH_BANDS.iter().map(|b| b.0).filter(|&d| d.is_finite() && d < near).map(|d| (d, line)));
-    let point = |x: f32, y: f32| cell_world(&s.height, (x, y)).with_y(bed_y(s, x, y) + 0.05);
-    for y in ty.saturating_sub(r)..(ty + r).min(n - 1) {
-        for x in tx.saturating_sub(r)..(tx + r).min(n - 1) {
-            let c = [depth(x, y), depth(x + 1, y), depth(x + 1, y + 1), depth(x, y + 1)];
-            let pos = [(x as f32, y as f32), (x as f32 + 1.0, y as f32), (x as f32 + 1.0, y as f32 + 1.0), (x as f32, y as f32 + 1.0)];
-            for &(level, colour) in &levels {
-                let mut hits = [Vec3::ZERO; 4];
-                let mut k = 0;
-                for e in 0..4 {
-                    let (a, b) = (c[e], c[(e + 1) % 4]);
-                    if (a < level) != (b < level) {
-                        let t = (level - a) / (b - a);
-                        let (pa, pb) = (pos[e], pos[(e + 1) % 4]);
-                        hits[k] = point(pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t);
-                        k += 1;
+    if n < 2 { return; }
+    let snap = |v: usize| (v / 16) * 16;
+    let r_snap = r.div_ceil(16) * 16;
+    let x0 = snap(tx.saturating_sub(r_snap));
+    let y0 = snap(ty.saturating_sub(r_snap));
+    let x1 = (snap(tx + r_snap) + 16).min(n - 1);
+    let y1 = (snap(ty + r_snap) + 16).min(n - 1);
+    let win = [x0, y0, x1, y1];
+    let stamps = (s.water.depth.stamp(), s.height.stamp());
+    let moved = cache.key != Some((s.instance, win));
+    if moved || (cache.stamps != Some(stamps) && now >= cache.next_check) {
+        cache.key = Some((s.instance, win));
+        cache.stamps = Some(stamps);
+        cache.next_check = now + 0.25;
+        cache.segs.clear();
+        let depth = |x: usize, y: usize| s.water.depth.get(x, y).copied().unwrap_or(0.0);
+        let line = Color::srgba(0.05, 0.18, 0.35, 0.55);
+        let (near, max) = crate::terrain_render::flood_depths();
+        let mut levels = vec![(crate::terrain_render::SHORE_DEPTH, Color::srgba(1.0, 1.0, 1.0, 0.9)), (sim::raft_landing::RAFT_DEPTH, line), (near, line), (max, line)];
+        levels.extend(crate::terrain_render::DEPTH_BANDS.iter().map(|b| b.0).filter(|&d| d.is_finite() && d < near).map(|d| (d, line)));
+        let point = |x: f32, y: f32| cell_world(&s.height, (x, y)).with_y(bed_y(s, x, y) + 0.05);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let c = [depth(x, y), depth(x + 1, y), depth(x + 1, y + 1), depth(x, y + 1)];
+                let pos = [(x as f32, y as f32), (x as f32 + 1.0, y as f32), (x as f32 + 1.0, y as f32 + 1.0), (x as f32, y as f32 + 1.0)];
+                for &(level, colour) in &levels {
+                    let mut hits = [Vec3::ZERO; 4];
+                    let mut k = 0;
+                    for e in 0..4 {
+                        let (a, b) = (c[e], c[(e + 1) % 4]);
+                        if (a < level) != (b < level) {
+                            let t = (level - a) / (b - a);
+                            let (pa, pb) = (pos[e], pos[(e + 1) % 4]);
+                            hits[k] = point(pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t);
+                            k += 1;
+                        }
                     }
+                    if k >= 2 { cache.segs.push((hits[0], hits[1], colour)); }
+                    if k == 4 { cache.segs.push((hits[2], hits[3], colour)); }
                 }
-                if k >= 2 { g.line(hits[0], hits[1], colour); }
-                if k == 4 { g.line(hits[2], hits[3], colour); }
             }
         }
+    }
+    for &(a, b, colour) in &cache.segs {
+        g.line(a, b, colour);
     }
 }
 
@@ -680,7 +717,7 @@ fn draw_work_area(g: &mut Gizmos, h: &sim::grid::HeightGrid, a: sim::work::Area,
 fn shown_lookouts(s: &sim::SimState, hud: &HudState, hover: Option<Cell>, sel: Selection, thing: Selection) -> Vec<((f32, f32), f32)> {
     let mut out: Vec<((f32, f32), f32)> = [match sel { Selection::Site(id) => Some(id), _ => None }, match thing { Selection::Site(id) => Some(id), _ => None }]
         .into_iter().flatten().filter_map(|id| s.buildings.building(id).filter(|b| b.kind.watches()).map(|b| (sim::predators::lookout_centre(b), sim::predators::lookout_sight(s, b)))).collect();
-    if let (Tool::Building(kind), Some(c)) = (hud.tool, hover) && kind.watches() {
+    if let (Some(kind), Some(c)) = (hud.tool.site_kind(), hover) && kind.watches() {
         let b = sim::buildings::Building::new(BuildingId(0), kind, build_logic::anchor(kind, c), sim::buildings::Status::Site);
         out.push((sim::predators::lookout_centre(&b), sim::predators::LOOKOUT_SIGHT));
     }
@@ -770,7 +807,7 @@ fn draw_currents(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (f32, f32), distan
     let stride = if r <= 60 { 2 } else if r <= 95 { 3 } else { 4 };
     let (cx0, cy0) = (tx as i32, ty as i32);
     let wet = |x: i32, y: i32| s.water.depth.get(x as usize, y as usize).copied().unwrap_or(0.0) >= MIN_DEPTH;
-    let key = (s.instance, s.water.revision, cx0 / 8, cy0 / 8, r / 8);
+    let key = (s.instance, s.water.velocity.marked_stamp().1, cx0 / 8, cy0 / 8, r / 8);
     if cache.key != Some(key) {
         let ((x0, y0), (x1, y1)) = (((cx0 - r - 16).max(0), (cy0 - r - 16).max(0)), ((cx0 + r + 16).min(n), (cy0 + r + 16).min(n)));
         let (ww, wh) = ((x1 - x0).max(0) as usize, (y1 - y0).max(0) as usize);
@@ -965,15 +1002,14 @@ fn draw_raft_lens(g: &mut Gizmos, s: &sim::SimState, cache: &mut RaftRouteCache)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_world_overlay(mut g: Gizmos, sim: Res<Sim>, hud: Res<HudState>, hover: Res<Hover>, sel: Res<Selection>, active: Res<super::ActiveLens>, orbit: Res<crate::camera::OrbitCamera>, drawn: Option<Res<BeaverDrawn>>, mut currents: Local<CurrentCache>, mut raft_cache: Local<RaftRouteCache>) {
-    let _p = ::sim::prof::scope("game/draw world overlay");
+pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Res<HudState>, hover: Res<Hover>, sel: Res<Selection>, active: Res<super::ActiveLens>, orbit: Res<crate::camera::OrbitCamera>, drawn: Option<Res<BeaverDrawn>>, mut water_contours: ResMut<WaterContours>, mut currents: Local<CurrentCache>, mut raft_cache: Local<RaftRouteCache>) {
     let (s, h, lens) = (&sim.0, &sim.0.height, active.0);
     let (tx, ty) = crate::flow::world_cell(h, orbit.target);
     let (utx, uty) = (tx.max(0.0) as usize, ty.max(0.0) as usize);
     if lens == MapLens::Water {
         draw_currents(&mut g, s, (tx, ty), orbit.distance, &mut currents);
         let r = (orbit.distance * 1.4).clamp(30.0, 110.0) as usize;
-        draw_contours(&mut g, s, (utx, uty), r);
+        draw_contours(&mut g, s, (utx, uty), r, time.elapsed_secs(), &mut water_contours);
         for d in s.resources.items().iter().filter(|d| d.has_yield() && d.cell.0.abs_diff(utx) <= r && d.cell.1.abs_diff(uty) <= r && crate::terrain_render::underwater_deposit(s, d)) {
             let [cr, cg, cb] = crate::terrain_render::deposit_color(d.kind);
             cell_outline(&mut g, h, d.cell, Some(bed_y(s, d.cell.0 as f32 + 0.5, d.cell.1 as f32 + 0.5)), Color::srgb(cr, cg, cb));
@@ -999,10 +1035,12 @@ pub fn draw_world_overlay(mut g: Gizmos, sim: Res<Sim>, hud: Res<HudState>, hove
             if let Some(d) = b.dam.as_deref() {
                 draw_dam(&mut g, s, &hud, b.id, d);
             } else if let Some(k) = b.canal.as_deref() {
-                draw_canal(&mut g, s, &hud, b.id, k);
-            } else if let Some(k) = b.basin.as_deref() {
-                for c in &k.cells {
-                    cell_outline(&mut g, h, c.cell, Some(works_top(s, c.cell) + 0.04), WATER.with_alpha(0.75));
+                if b.kind.excavation().is_some_and(|e| e.shape == sim::content::DigShape::Rect) {
+                    for c in &k.cells {
+                        cell_outline(&mut g, h, c.cell, Some(works_top(s, c.cell) + 0.04), WATER.with_alpha(0.75));
+                    }
+                } else {
+                    draw_canal(&mut g, s, &hud, b.id, k);
                 }
             } else {
                 for c in b.cells() { cell_outline(&mut g, h, c, surface_y(s, c), SELECT); }
@@ -1051,25 +1089,28 @@ pub fn draw_world_overlay(mut g: Gizmos, sim: Res<Sim>, hud: Res<HudState>, hove
     }
     match hud.tool {
         Tool::None | Tool::Opening(_, _) => {}
-        Tool::Building(kind) => if let Some(c) = hover.cell() {
-            let pv = build_logic::site_preview(s, kind, c);
-            if let Some(a) = kind.work_area_at(pv.pos) { draw_work_area(&mut g, h, a, kind.row().round_area, Color::WHITE.with_alpha(0.6)); }
-            for &c in &pv.cells {
-                cell_outline(&mut g, h, c, None, if pv.is_valid() { Color::WHITE } else { BAD });
-                if !pv.is_valid() {
-                    let p = |dx: f32, dz: f32| cell_world(h, (c.0 as f32 + 0.5 + dx, c.1 as f32 + 0.5 + dz)) + Vec3::Y * 0.1;
-                    g.line(p(-0.35, -0.35), p(0.35, 0.35), BAD);
-                    g.line(p(0.35, -0.35), p(-0.35, 0.35), BAD);
+        Tool::Place(kind) => match kind.placement() {
+            sim::content::Placement::Site => if let Some(c) = hover.cell() {
+                let pv = build_logic::site_preview(s, kind, c);
+                if let Some(a) = kind.work_area_at(pv.pos) { draw_work_area(&mut g, h, a, kind.row().round_area, Color::WHITE.with_alpha(0.6)); }
+                for &c in &pv.cells {
+                    cell_outline(&mut g, h, c, None, if pv.is_valid() { Color::WHITE } else { BAD });
+                    if !pv.is_valid() {
+                        let p = |dx: f32, dz: f32| cell_world(h, (c.0 as f32 + 0.5 + dx, c.1 as f32 + 0.5 + dz)) + Vec3::Y * 0.1;
+                        g.line(p(-0.35, -0.35), p(0.35, 0.35), BAD);
+                        g.line(p(0.35, -0.35), p(-0.35, 0.35), BAD);
+                    }
                 }
-            }
-        },
-        Tool::Dam => draw_line_ghost(&mut g, s, &hud, hover.cell()),
-        Tool::Canal => draw_canal_ghost(&mut g, s, &hud, hover.cell()),
-        Tool::Basin => if let Some(cell) = hover.cell() {
-            let a = hud.drag_from.unwrap_or(cell);
-            let area = sim::work::Area { min: (a.0.min(cell.0), a.1.min(cell.1)), max: (a.0.max(cell.0), a.1.max(cell.1)) };
-            let ok = hud.drag_from.is_none() || sim::basins::plan(s, area).and_then(|p| sim::basins::check(&p)).is_ok();
-            draw_work_area(&mut g, h, area, false, if ok { WATER } else { BAD });
+            },
+            sim::content::Placement::Line if kind.is_dam() => draw_line_ghost(&mut g, s, &hud, hover.cell()),
+            sim::content::Placement::Line => draw_canal_ghost(&mut g, s, &hud, hover.cell()),
+            sim::content::Placement::Rect => if let Some(cell) = hover.cell() {
+                let a = hud.drag_from.unwrap_or(cell);
+                let area = sim::work::Area { min: (a.0.min(cell.0), a.1.min(cell.1)), max: (a.0.max(cell.0), a.1.max(cell.1)) };
+                let ok = hud.drag_from.is_none() || sim::canals::plan_area(s, kind, area).and_then(|p| sim::canals::check(&p)).is_ok();
+                draw_work_area(&mut g, h, area, false, if ok { WATER } else { BAD });
+            },
+            sim::content::Placement::Field => {}
         },
         Tool::Field(sp) => {
             use sim::fields::CellFit;

@@ -143,6 +143,7 @@ pub struct VNode {
     pub kind: Kind,
     pub skin: Option<(Skin, Color)>,
     pub action: Option<HudAction>,
+    pub right_action: Option<HudAction>,
     pub tip: Option<Tip>,
     pub solid: bool,
     pub tag: Tag,
@@ -157,7 +158,7 @@ pub struct VNode {
 
 impl VNode {
     pub fn new(node: Node) -> VNode {
-        VNode { node, bg: Color::NONE, border: None, kind: Kind::Box, skin: None, action: None, tip: None, solid: false, tag: Tag::None, depth: 0, peek: None, click_through: false, pin: false, scroll_x: false, scroll_y: false, children: Vec::new() }
+        VNode { node, bg: Color::NONE, border: None, kind: Kind::Box, skin: None, action: None, right_action: None, tip: None, solid: false, tag: Tag::None, depth: 0, peek: None, click_through: false, pin: false, scroll_x: false, scroll_y: false, children: Vec::new() }
     }
     pub fn skin(&mut self, s: Skin) -> &mut Self { self.skin = Some((s, Color::WHITE)); self.bg = Color::NONE; self.border = None; self }
     pub fn faded(&mut self) -> &mut Self { if let Some((s, _)) = self.skin { self.skin = Some((s, Color::srgba(1.0, 1.0, 1.0, 0.4))); } self }
@@ -165,6 +166,7 @@ impl VNode {
     pub fn border(&mut self, b: BorderColor) -> &mut Self { self.border = Some(b); self }
     pub fn tip(&mut self, t: Tip) -> &mut Self { self.tip = Some(t); self.solid = true; self }
     pub fn action(&mut self, a: HudAction) -> &mut Self { self.action = Some(a); self.solid = true; self }
+    pub fn right_action(&mut self, a: HudAction) -> &mut Self { self.right_action = Some(a); self.solid = true; self }
     pub fn solid(&mut self) -> &mut Self { self.solid = true; self }
     pub fn peek(&mut self, b: sim::colony::BeaverId) -> &mut Self { self.peek = Some(b); self.solid = true; self }
     pub fn click_through(&mut self) -> &mut Self { self.click_through = true; self }
@@ -174,7 +176,7 @@ impl VNode {
     pub fn scroll_xy(&mut self) -> &mut Self { self.scroll_x = true; self.scroll_y = true; self.solid = true; self }
     fn scrolls(&self) -> bool { self.scroll_x || self.scroll_y }
     pub fn style(&mut self, f: impl FnOnce(&mut Node)) -> &mut Self { f(&mut self.node); self }
-    fn interactive(&self) -> bool { self.solid || self.action.is_some() || self.tip.is_some() || self.peek.is_some() }
+    fn interactive(&self) -> bool { self.solid || self.action.is_some() || self.right_action.is_some() || self.tip.is_some() || self.peek.is_some() }
     fn same_shape(&self, o: &VNode) -> bool {
         std::mem::discriminant(&self.kind) == std::mem::discriminant(&o.kind)
             && self.skin.is_some() == o.skin.is_some()
@@ -276,9 +278,6 @@ impl Ui {
             u.add(VNode::new(Node { height: Val::Px(1.0), width: Val::Percent(100.0), ..default() })).bg(GROOVE);
             u.add(VNode::new(Node { height: Val::Px(1.0), width: Val::Percent(100.0), ..default() })).bg(Color::srgba(1.0, 1.0, 1.0, 0.06));
         })
-    }
-    pub fn bar(&mut self, frac: f32, w: f32, h: f32, fill: Color) -> &mut VNode {
-        self.ticks(frac, ((w / 14.0).round() as usize).clamp(3, 12), w, h.max(6.0), fill)
     }
     pub fn ticks(&mut self, frac: f32, n: usize, w: f32, h: f32, fill: Color) -> &mut VNode {
         let on = (frac.clamp(0.0, 1.0) * n as f32).round() as usize;
@@ -412,6 +411,8 @@ pub fn panel(v: &mut VNode) -> &mut VNode {
     v
 }
 
+#[derive(Component, Clone, Debug, PartialEq)]
+pub struct RightAction(pub HudAction);
 #[derive(Component, Clone)]
 pub struct TipComp { pub tip: Tip, pub depth: u8 }
 #[derive(Component)]
@@ -485,6 +486,7 @@ fn spawn_tree(p: &mut ChildSpawnerCommands, icons: &Icons, v: &VNode) -> Mounted
         else { ec.insert((Interaction::default(), FocusPolicy::Block, Blocks)); if v.pin { ec.insert(MapPin); } }
     }
     if let Some(a) = &v.action { ec.insert(a.clone()); }
+    if let Some(a) = &v.right_action { ec.insert(RightAction(a.clone())); }
     if let Some(t) = &v.tip { ec.insert(TipComp { tip: t.clone(), depth: v.depth }); }
     if let Some(b) = v.peek { ec.insert(Peek(b)); }
     if v.tag != Tag::None {
@@ -522,6 +524,7 @@ fn update_tree(cmd: &mut Commands, icons: &Icons, old: &VNode, new: &VNode, m: &
     if old.border != new.border { ec.insert(new.border.unwrap_or(BorderColor::all(Color::NONE))); }
     if old.kind != new.kind || (matches!(new.kind, Kind::Icon { .. }) && old.node != new.node) { insert_kind(&mut ec, icons, &new.kind, &new.node); }
     if old.action != new.action { match &new.action { Some(a) => { ec.insert(a.clone()); } None => { ec.remove::<HudAction>(); } } }
+    if old.right_action != new.right_action { match &new.right_action { Some(a) => { ec.insert(RightAction(a.clone())); } None => { ec.remove::<RightAction>(); } } }
     if old.peek != new.peek { match new.peek { Some(b) => { ec.insert(Peek(b)); } None => { ec.remove::<Peek>(); } } }
     if old.tip != new.tip || old.depth != new.depth { match &new.tip { Some(t) => { ec.insert(TipComp { tip: t.clone(), depth: new.depth }); } None => { ec.remove::<TipComp>(); } } }
     for ((o, n), mc) in old.children.iter().zip(&new.children).zip(&m.children) { update_tree(cmd, icons, o, n, mc); }
@@ -584,7 +587,6 @@ pub fn tip_logic(
     hovered: Query<(Entity, &Interaction, &TipComp)>, layer_roots: Query<(&TagComp, &RelativeCursorPosition)>,
     over_ui: Res<super::PointerOverUi>, mut tips: ResMut<Tips>,
 ) {
-    let _p = ::sim::prof::scope("game/tip logic");
     let now = time.elapsed_secs();
     let Some(cursor) = windows.single().ok().and_then(|w| w.cursor_position()).map(|p| p / ui_scale.0.max(0.01)) else {
         tips.layers.retain(|l| l.frozen);
@@ -648,10 +650,16 @@ pub fn tip_draw(
     mut tips: ResMut<Tips>, mut hosts: Query<(Entity, &TipHost, &mut Mounted, &mut Visibility, &mut Node, Option<&Children>)>,
     computed: Query<&ComputedNode>,
 ) {
+    if tips.layers.is_empty() && hosts.iter().all(|(_, _, m, v, _, _)| m.tree.is_empty() && *v == Visibility::Hidden) {
+        return;
+    }
     let win = windows.single().map(|w| Vec2::new(w.width(), w.height()) / ui_scale.0.max(0.01)).unwrap_or(Vec2::new(1280.0, 720.0));
     for (_, h, _, _, _, children) in &hosts {
         if let Some(c) = children.and_then(|c| c.first()).and_then(|c| computed.get(*c).ok()) {
-            tips.sizes[h.0 as usize] = c.size() * c.inverse_scale_factor();
+            let sz = c.size() * c.inverse_scale_factor();
+            if tips.sizes[h.0 as usize] != sz {
+                tips.sizes[h.0 as usize] = sz;
+            }
         }
     }
     let (sizes, layers) = (tips.sizes, tips.layers.clone());
@@ -661,7 +669,9 @@ pub fn tip_draw(
                 let size = sizes[h.0 as usize];
                 let x = if l.pos.x + size.x > win.x - 8.0 { (l.pos.x - size.x - 24.0).max(8.0) } else { l.pos.x };
                 let y = if l.pos.y + size.y > win.y - 8.0 { (win.y - size.y - 8.0).max(8.0) } else { l.pos.y };
-                (node.left, node.top) = (Val::Px(x), Val::Px(y));
+                let (wx, wy) = (Val::Px(x), Val::Px(y));
+                if node.left != wx { node.left = wx; }
+                if node.top != wy { node.top = wy; }
                 reconcile(&mut commands, &icons, e, &mut m, vec![tip_tree(&l.tip, l.frozen, h.0)], h.0 + 1);
                 vis.set_if_neq(Visibility::Inherited);
             }

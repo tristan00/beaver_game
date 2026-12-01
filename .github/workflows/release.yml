@@ -44,8 +44,8 @@ jobs:
           echo "VERSION=$new" >> "$GITHUB_ENV"
           echo "Releasing $old -> $new"
 
-      - run: cargo build --release --locked --bin beaver_colony
-      - run: mv target/release/beaver_colony.exe "beaver_colony-v$VERSION-windows-x86_64.exe"
+      - run: cargo build --profile dist --locked --bin beaver_colony
+      - run: mv target/dist/beaver_colony.exe "beaver_colony-v$VERSION-windows-x86_64.exe"
 
       - name: Commit, tag and push
         run: |

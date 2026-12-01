@@ -373,7 +373,7 @@ impl NavGrid {
         for l in crate::locks::built(sim) {
             buildings=(buildings^((l.cell.0 as u64)<<32|l.cell.1 as u64)).wrapping_mul(0x100000001b3);
         }
-        (sim.water.nav_revision,sim.water.topology_revision,buildings,sim.resources.nav_revision(),sim.time_days.floor() as u64)
+        (sim.water.nav_revision,sim.water.topology_revision,buildings,sim.resources.nav_revision(),0)
     }
 
     pub fn refresh(&mut self, sim: &mut crate::SimState) {
@@ -616,7 +616,6 @@ impl NavGrid {
         let (w, h) = (self.surface.width(), self.surface.height());
         let surf = self.surface.as_slice();
         let start = from.1 * w + from.0;
-        let _p = crate::prof::scope("+path search");
 
         SCRATCH.with(|sc| {
             let sc = &mut *sc.borrow_mut();

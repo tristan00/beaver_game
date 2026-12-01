@@ -42,10 +42,6 @@ pub struct FlowEdge {
     pub active: u32,
 }
 
-fn de_flows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RaftFlow>, D::Error> {
-    if crate::save::reading_format() < 21 { Ok(Vec::new()) } else { serde::Deserialize::deserialize(d) }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Raft {
     pub id: u32,
@@ -77,7 +73,7 @@ pub struct PotentialRoute {
 pub struct Fleet {
     pub rafts: Vec<Raft>,
     next: u32,
-    #[serde(default, deserialize_with = "de_flows")]
+    #[serde(default)]
     pub flows: Vec<RaftFlow>,
     #[serde(skip)]
     regions: Vec<u32>,
@@ -282,8 +278,7 @@ fn label_regions(sim: &mut SimState) {
 }
 
 pub fn step(sim: &mut SimState) {
-    let slot = if sim.water.ice_any { (sim.time_days * 4.0).floor() as u64 } else { sim.time_days.floor() as u64 };
-    let key = sim.nav.refresh_key().map(|k| (k.1, k.2, slot));
+    let key = sim.nav.refresh_key().map(|k| (k.0, k.1, k.2));
     let any = sim.buildings.buildings.iter().any(|b| b.kind.docks_rafts());
     if any && (sim.fleet.regions.is_empty() || sim.fleet.regions_key != key) {
         label_regions(sim);
@@ -298,6 +293,12 @@ pub fn step(sim: &mut SimState) {
         .collect();
     sim.fleet.rafts.retain(|b| raft_landings.iter().any(|h| h.0 == b.raft_landing));
     for (id, docks) in &raft_landings {
+        let mut owned: Vec<(u32, bool)> = sim.fleet.rafts.iter().filter(|b| b.raft_landing == *id).map(|b| (b.id, b.hauler.is_some())).collect();
+        if owned.len() > RAFTS_PER_RAFT_LANDING {
+            owned.sort_by_key(|&(rid, busy)| (!busy, rid));
+            let drop: Vec<u32> = owned.into_iter().skip(RAFTS_PER_RAFT_LANDING).map(|(rid, _)| rid).collect();
+            sim.fleet.rafts.retain(|r| !drop.contains(&r.id));
+        }
         let have = sim.fleet.rafts.iter().filter(|b| b.raft_landing == *id).count();
         for k in have..RAFTS_PER_RAFT_LANDING {
             let Some(&cell) = docks.get(k % docks.len().max(1)) else { break };

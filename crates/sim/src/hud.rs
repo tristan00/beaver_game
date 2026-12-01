@@ -104,10 +104,6 @@ pub fn food_runout_days(stock: f32, need: f32, gain: f32, spoilage: f32) -> f32 
     (stock * spoilage / deficit).ln_1p() / spoilage
 }
 
-pub fn food_days_left(sim: &SimState) -> f32 {
-    food_runout_days(sim.buildings.stores.amount(Good::food()), food_need_per_day(sim), sim.ledger.in_per_day(Good::food()), food_spoilage(sim))
-}
-
 pub fn headcount_breakdown(sim: &SimState) -> Breakdown {
     let c = &sim.colony;
     let housed = c.beavers.iter().filter(|b| b.lodge.is_some()).count();
@@ -152,7 +148,7 @@ pub enum Fix {
     Focus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum ProblemKind {
     Food, Idle, NoBuilders, NoStorage, StoreFull, WeakDam, Maintenance, Stranger,
     ForestFalling, HighAndDry, Flooded, CanalDry, CanalSilting, PondDraining, Wolf, NoWork,
@@ -209,21 +205,29 @@ fn food_fix_pond(sim: &SimState, pond: crate::ponds::PondId) -> Fix {
 }
 
 fn no_work_problems(sim: &SimState, out: &mut Vec<Problem>) {
+    let mend = Job::with_duty(crate::content::Duty::Mend);
     for role in Job::by_priority() {
+        if role == mend { continue; }
         let g = gathered_good(role);
         let fit: Vec<_> = sim.colony.beavers.iter()
-            .filter(|b| b.can_work() && !b.resting && crate::jobs::role_of(sim, b.id) == Some(role)
-                && g.is_none_or(|good| !pond_store_full(sim, crate::ponds::pond_of_beaver(sim, b.id), good)))
+            .filter(|b| {
+                let pid = crate::ponds::pond_of_beaver(sim, b.id);
+                b.can_work() && !b.resting && !crate::ponds::auto_assign(sim, pid)
+                    && crate::jobs::role_of(sim, b.id) == Some(role)
+                    && g.is_none_or(|good| !pond_store_full(sim, pid, good))
+            })
             .collect();
         let waits: Vec<_> = fit.iter().filter_map(|b| crate::jobs::waiting(sim, b.id)).collect();
         if fit.is_empty() || waits.len() != fit.len() { continue; }
         let mut counts: Vec<(crate::jobs::Wait, usize)> = Vec::new();
         for w in waits {
+            if matches!(w, crate::jobs::Wait::Frozen) { continue; }
             match counts.iter_mut().find(|c| c.0 == w) {
                 Some(c) => c.1 += 1,
                 None => counts.push((w, 1)),
             }
         }
+        if counts.is_empty() { continue; }
         let rows = counts.into_iter().map(|(w, n)| row(w.label(), n as f32, Source::None)).collect();
         out.push(prob(ProblemKind::NoWork, Severity::Warning, fit.len() as f32, Breakdown::new(fit.len() as f32, rows), Some(Subject::Role(role)), Fix::OpenJobs, None));
     }
@@ -231,7 +235,7 @@ fn no_work_problems(sim: &SimState, out: &mut Vec<Problem>) {
 
 pub fn problems(sim: &SimState) -> Vec<Problem> {
     let mut out = Vec::new();
-    if !sim.colony.is_founded() { return out; }
+    if sim.colony.beavers.is_empty() { return out; }
     let idle = idle_beavers(sim);
     let active = crate::ponds::active_ponds(sim);
 
@@ -248,7 +252,7 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
                     if days < FOOD_WARN_DAYS / 3.0 { Severity::Urgent } else { Severity::Warning },
                     days.floor(),
                     pond_food_days_breakdown(sim, pid),
-                    Some(Subject::Pond(pid)),
+                    pid.dam().map(|_| Subject::Pond(pid)),
                     food_fix_pond(sim, pid),
                     crate::ponds::pond_focus(sim, pid),
                 ));
@@ -300,7 +304,7 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
             let bp = crate::ponds::pond_of_building(sim, p.building);
             let roaming = sim.agents.by_id.values().any(|a| {
                 a.assignment == Some(Assignment::Build(None))
-                    && (bp == crate::ponds::PondId::HOME || crate::ponds::pond_of_beaver(sim, a.id) == bp)
+                    && (bp == crate::ponds::PondId::NONE || crate::ponds::pond_of_beaver(sim, a.id) == bp)
                     && crate::agents::place_in_lodge_range(sim, a.id, p.building)
             });
             !roaming
@@ -363,14 +367,14 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
 
     for &pid in &active {
         for g in Good::all() {
+            if g == Good::food() { continue; }
             let (have, cap) = crate::ponds::pond_stored(sim, pid, g);
-            let arr = sim.ledger.pond_in_per_day(pid, g);
             let held = sim.colony.beavers.iter().any(|b| {
                 crate::ponds::pond_of_beaver(sim, b.id) == pid
-                    && crate::jobs::role_of(sim, b.id).and_then(gathered_good) == Some(g)
-                    && crate::jobs::waiting(sim, b.id).is_some()
+                    && crate::jobs::waiting(sim, b.id) == Some(crate::jobs::Wait::StoreFull(g))
             });
-            if pond_store_full(sim, pid, g) && (arr > 0.0 || held) {
+            if pond_store_full(sim, pid, g) && held {
+                let arr = sim.ledger.pond_in_per_day(pid, g);
                 let pct = (have / cap * 100.0).round();
                 let mut rows = vec![row("Stored", have, Source::None), row("Room", cap, Source::None), row("In / day", arr, Source::None)];
                 if active.len() > 1 {
@@ -379,7 +383,6 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
                 out.push(prob(ProblemKind::StoreFull, Severity::Warning, pct,
                     Breakdown::new(pct, rows),
                     Some(Subject::Good(g)), BuildingKind::store_for(g).map_or(Fix::Focus, |k| place_fix(sim, k)), crate::ponds::pond_focus(sim, pid)));
-                break;
             }
         }
     }
@@ -438,12 +441,15 @@ fn no_free_lodge(sim: &SimState) -> Option<Problem> {
     let c = &sim.colony;
     if sim.buildings.buildings.iter().any(|b| b.kind.is_home() && (!b.is_complete() || !c.beavers.iter().any(|x| x.lodge == Some(b.id))))
     { return None; }
-    let homeless: Vec<_> = c.beavers.iter().filter(|b| b.lodge.is_none()).collect();
-    let leaving: Vec<_> = c.beavers.iter().filter(|b| b.stage == Stage::Adult && b.mate.is_none() && b.age_years() >= crate::colony::LEAVE_HOME_AGE_YEARS && c.lives_with_parent(b)).collect();
+    let warn_from = crate::colony::LEAVE_HOME_AGE_YEARS - 0.25;
+    let leaving: Vec<_> = c.beavers.iter().filter(|b| b.mate.is_none() && b.age_years() >= warn_from && c.lives_with_parent(b)).collect();
+    let homeless: Vec<_> = c.beavers.iter().filter(|b| b.lodge.is_none() && !leaving.iter().any(|l| l.id == b.id)).collect();
     let n = homeless.len() + leaving.len();
     if n == 0 { return None; }
-    let rows = homeless.iter().map(|b| row("No home", 1.0, Source::Beaver(b.id)))
-        .chain(leaving.iter().map(|b| row("Ready to leave home", 1.0, Source::Beaver(b.id)))).collect();
+    let rows = leaving.iter().map(|b| {
+        let days = ((crate::colony::LEAVE_HOME_AGE_YEARS - b.age_years()) * crate::colony::DAYS_PER_YEAR as f32).ceil().max(1.0) as u32;
+        row(format!("Leaves in {days}d"), 1.0, Source::Beaver(b.id))
+    }).chain(homeless.iter().map(|b| row("No home", 1.0, Source::Beaver(b.id)))).collect();
     Some(prob(ProblemKind::NoFreeLodge, Severity::Warning, n as f32, Breakdown::new(n as f32, rows),
         Some(Subject::Building(BuildingKind::home())), place_fix(sim, BuildingKind::home()), None))
 }
@@ -479,23 +485,18 @@ fn canal_problems(sim: &SimState, out: &mut Vec<Problem>) {
     for b in &sim.buildings.buildings {
         if let Some(k) = b.canal.as_deref() && let Some(s) = k.status.as_ref() {
             let at = Some(k.gates.first().map_or(b.pos, |g| g.cell));
-            let shut = k.gates.iter().any(|g| g.built && g.setting == crate::gates::GateSetting::Shut);
-            let dry = k.history.iter().rev().take(3).filter(|d| d.floatable <= 0.0).count();
-            if s.dug * 2 >= s.cells.max(1) && !shut && s.floatable == 0 && dry >= 3 {
-                out.push(prob(ProblemKind::CanalDry, Severity::Warning, 0.0, Breakdown::new(0.0, vec![row("Floats a load", 0.0, Source::Building(b.id))]),
-                    Some(Subject::Building(BuildingKind::canal())), Fix::OpenBuilding { building: b.id }, at));
+            if b.kind.excavation().is_some_and(|e| e.shape == crate::content::DigShape::Line) {
+                let shut = k.gates.iter().any(|g| g.built && g.setting == crate::gates::GateSetting::Shut);
+                let dry = k.history.iter().rev().take(3).filter(|d| d.floatable <= 0.0).count();
+                if s.dug * 2 >= s.cells.max(1) && !shut && s.floatable == 0 && dry >= 3 {
+                    out.push(prob(ProblemKind::CanalDry, Severity::Warning, 0.0, Breakdown::new(0.0, vec![row("Floats a load", 0.0, Source::Building(b.id))]),
+                        Some(Subject::Building(b.kind)), Fix::OpenBuilding { building: b.id }, at));
+                }
             }
             if !k.upkeep && s.silted * 4 >= s.cells.max(1) {
                 let v = (s.silted as f32 / s.cells.max(1) as f32 * 100.0).round();
                 out.push(prob(ProblemKind::CanalSilting, Severity::Warning, v, Breakdown::new(v, vec![row("Silted cells", s.silted as f32, Source::Building(b.id))]),
-                    Some(Subject::Building(BuildingKind::canal())), Fix::OpenBuilding { building: b.id }, at));
-            }
-        }
-        if let Some(k) = b.basin.as_deref() && let Some(s) = k.status.as_ref() {
-            if !k.upkeep && s.silted * 4 >= s.cells.max(1) {
-                let v = (s.silted as f32 / s.cells.max(1) as f32 * 100.0).round();
-                out.push(prob(ProblemKind::CanalSilting, Severity::Warning, v, Breakdown::new(v, vec![row("Silted cells", s.silted as f32, Source::Building(b.id))]),
-                    Some(Subject::Building(BuildingKind::basin())), Fix::OpenBuilding { building: b.id }, Some(b.pos)));
+                    Some(Subject::Building(b.kind)), Fix::OpenBuilding { building: b.id }, at));
             }
         }
         if let Some(d) = b.dam.as_deref() {

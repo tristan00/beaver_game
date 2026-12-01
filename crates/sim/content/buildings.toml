@@ -68,6 +68,7 @@ summary = "Digs a waterway"
 footprint = [1, 1]
 work = 0.15
 built_as = "Canal"
+excavation = { shape = "Line", default_depth = 0.4, silt_per_day = 0.0003, silt_running = 2.0, mark_canal = true, gates = true, grow = ["Deepen", "Raftable", "Widen", "Extend"] }
 wear = 0.00065
 model = "canal"
 icon = "Canal"
@@ -81,7 +82,8 @@ name = "Dug pond"
 summary = "Excavates a canal-fed pond basin"
 footprint = [1, 1]
 work = 0.3
-built_as = "Basin"
+built_as = "Canal"
+excavation = { shape = "Rect", min_cells = 25, min_side = 3, default_depth = 1.0, silt_per_day = 0.0002, silt_running = 2.5, pond = true, allow_buildings = true, grow = ["Deepen"] }
 requires_all = ["PebbleHeap", "RaftLanding", "Canal"]
 requires_pop = 200
 wear = 0.00065
@@ -212,7 +214,7 @@ work = 10.0
 capacity = 120.0
 requires = "HaulMound"
 cost = [["Sticks", 22.0], ["Mud", 6.0]]
-slots = ["Rafter", "Rafter"]
+slots = ["Rafter"]
 stores_all = true
 docks_rafts = true
 wear = 0.00065

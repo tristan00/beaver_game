@@ -21,9 +21,6 @@ impl Fog {
     pub fn unseen(size: usize) -> Fog {
         Fog { size, seen: vec![0.0; size * size], sighted: Default::default(), lookouts: Default::default(), revision: 0 }
     }
-    pub fn clear(size: usize) -> Fog {
-        Fog { size, seen: vec![1.0; size * size], sighted: Default::default(), lookouts: Default::default(), revision: 0 }
-    }
     pub fn get(&self, c: Cell) -> f32 {
         if c.0 < self.size && c.1 < self.size { self.seen[c.1 * self.size + c.0] } else { 0.0 }
     }
@@ -80,60 +77,5 @@ impl Fog {
         }
         self.revision += changed as u64;
         changed
-    }
-}
-
-fn mask<T: Copy>(g: &mut crate::Grid<T>, seen: &[f32], val: T) {
-    for (v, &s) in g.as_mut_slice().iter_mut().zip(seen) {
-        if s < EXPLORED { *v = val; }
-    }
-}
-
-impl crate::SimState {
-    pub fn redact_unexplored(&mut self) {
-        self.seed = 0;
-        self.world.seed = 0;
-        let n = self.fog.size;
-        let seen_slice = self.fog.seen.as_slice();
-        mask(&mut self.height, seen_slice, 0.0);
-        mask(&mut self.water.depth, seen_slice, 0.0);
-        mask(&mut self.water.velocity, seen_slice, (0.0, 0.0));
-        mask(&mut self.water.ice, seen_slice, 0.0);
-        mask(&mut self.water.discharge, seen_slice, 0.0);
-        mask(&mut self.water.riverbed, seen_slice, 0.0);
-        mask(&mut self.water.channel, seen_slice, false);
-        mask(&mut self.water.lake_level, seen_slice, 0.0);
-        mask(&mut self.world.height, seen_slice, 0.0);
-        mask(&mut self.world.surface, seen_slice, 0.0);
-        mask(&mut self.world.flow_to, seen_slice, None);
-        mask(&mut self.world.flow_acc, seen_slice, 0);
-        mask(&mut self.world.river, seen_slice, false);
-        mask(&mut self.world.river_flow, seen_slice, 0.0);
-        mask(&mut self.world.lake, seen_slice, false);
-        mask(&mut self.world.lake_level, seen_slice, 0.0);
-        mask(&mut self.world.pond, seen_slice, false);
-        mask(&mut self.world.forest, seen_slice, None);
-        mask(&mut self.world.moisture, seen_slice, 0.0);
-        mask(&mut self.world.slope, seen_slice, 0.0);
-        mask(&mut self.nav.surface, seen_slice, crate::nav::Surface::Solid);
-        let seen = |c: Cell| c.0 < n && c.1 < n && seen_slice[c.1 * n + c.0] >= EXPLORED;
-        self.water.redact_hidden(seen);
-        self.world.water_inputs.retain(|w| seen(w.cell));
-        self.resources.keep(|r| seen(r.cell));
-        self.resources.boulders.retain(|b| seen(b.cell));
-        self.work.piles.items.retain(|p| seen(p.cell));
-        self.wildlife.animals.retain(|a| seen((a.pos.0.max(0.0) as usize, a.pos.1.max(0.0) as usize)));
-        self.predators.wolves.retain(|w| seen(w.cell()));
-    }
-
-    pub fn player_view(&self) -> Self {
-        let mut view = self.clone();
-        view.redact_unexplored();
-        view
-    }
-
-    pub fn sync_player_view(&self, dst: &mut Self) {
-        dst.clone_from(self);
-        dst.redact_unexplored();
     }
 }

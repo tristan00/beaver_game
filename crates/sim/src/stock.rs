@@ -1,6 +1,6 @@
 include!(concat!(env!("OUT_DIR"), "/stock_constants.rs"));
 use std::collections::BTreeMap;
-use crate::agents::{accepts, is_store, Task, SUPPLIES};
+use crate::agents::{accepts, is_store, Task};
 use crate::buildings::{Building, BuildingId, Good};
 use crate::ponds::{pond_of_building, PondId};
 use crate::water::Cell;
@@ -11,11 +11,7 @@ pub fn dist(c: Cell, b: &Building) -> usize {
 }
 
 pub fn holders(sim: &SimState, good: Good) -> Vec<BuildingId> {
-    let mut out: Vec<BuildingId> = sim.buildings.buildings.iter().filter(|b| b.is_complete() && accepts(b.kind, good)).map(|b| b.id).collect();
-    if sim.work.supplies.is_some() {
-        out.push(SUPPLIES);
-    }
-    out
+    sim.buildings.buildings.iter().filter(|b| b.is_complete() && accepts(b.kind, good)).map(|b| b.id).collect()
 }
 
 pub fn balancing_pond(sim: &SimState, pond: PondId) -> bool {
@@ -91,7 +87,6 @@ pub fn retire_fills(sim: &mut SimState) {
     }).collect();
     for id in done {
         sim.work.fills.remove(&id);
-        crate::trace::event(format!("FILL_DONE {} store={}", crate::trace::sim_stamp(), id.0));
     }
 }
 

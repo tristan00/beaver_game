@@ -6,23 +6,32 @@ use super::{DamTab, HudAction, Opening};
 use crate::flow::{Cell, Selection};
 use crate::icons::Icon;
 use bevy::prelude::*;
-use sim::buildings::BuildingId;
+use sim::buildings::{Building, BuildingId};
 use sim::canals::{Canal, CanalGrowth};
+use sim::content::DigShape;
 use sim::GateSetting;
 
 const PROFILE_H: f32 = 64.0;
 const HEAD: f32 = 46.0;
 const POND_W: f32 = 18.0;
 
-fn portrait(p: &mut Ui, dry: bool) {
+fn portrait(p: &mut Ui, rect: bool, dry: bool) {
     p.node(Node { width: Val::Px(42.0), height: Val::Px(42.0), overflow: Overflow::clip(), ..default() }, |p| {
         p.add(VNode::new(works::abs_box(0.0, 0.0, 42.0, 42.0))).bg(EARTH);
-        p.add(VNode::new(works::abs_box(0.0, 14.0, 42.0, 14.0))).bg(if dry { MUD } else { DEEP });
-        p.add(VNode::new(works::abs_box(0.0, 12.0, 42.0, 2.0))).bg(MUD);
-        p.add(VNode::new(works::abs_box(0.0, 28.0, 42.0, 2.0))).bg(MUD);
-        if !dry {
-            for x in [6.0, 20.0, 32.0] {
-                p.add(VNode::new(works::abs_box(x, 20.0, 6.0, 1.5))).bg(SHALLOW.with_alpha(0.8));
+        if rect {
+            p.add(VNode::new(Node { border_radius: BorderRadius::all(Val::Px(10.0)), ..works::abs_box(5.0, 8.0, 32.0, 26.0) }))
+                .bg(if dry { MUD } else { DEEP });
+            if !dry {
+                p.add(VNode::new(works::abs_box(12.0, 20.0, 18.0, 2.0))).bg(SHALLOW.with_alpha(0.8));
+            }
+        } else {
+            p.add(VNode::new(works::abs_box(0.0, 14.0, 42.0, 14.0))).bg(if dry { MUD } else { DEEP });
+            p.add(VNode::new(works::abs_box(0.0, 12.0, 42.0, 2.0))).bg(MUD);
+            p.add(VNode::new(works::abs_box(0.0, 28.0, 42.0, 2.0))).bg(MUD);
+            if !dry {
+                for x in [6.0, 20.0, 32.0] {
+                    p.add(VNode::new(works::abs_box(x, 20.0, 6.0, 1.5))).bg(SHALLOW.with_alpha(0.8));
+                }
             }
         }
     });
@@ -36,7 +45,7 @@ enum Fix {
     Upkeep,
 }
 
-fn status(s: &sim::SimState, id: BuildingId, k: &Canal, deepen_ok: bool) -> (&'static str, Color, &'static str, Fix) {
+fn status(s: &sim::SimState, id: BuildingId, b: &Building, k: &Canal, deepen_ok: bool) -> (&'static str, Color, &'static str, Fix) {
     let waiting = sim::canals::has_work_for(s, id, false);
     if waiting && !works::has_builders(s, id) {
         return ("No diggers", WARN, "Work is waiting and nobody is on it", Fix::Assign);
@@ -44,17 +53,22 @@ fn status(s: &sim::SimState, id: BuildingId, k: &Canal, deepen_ok: bool) -> (&'s
     if waiting {
         return ("Digging", WARN, "Diggers are at work on it", Fix::None);
     }
+    let rect = b.kind.excavation().is_some_and(|e| e.shape == DigShape::Rect);
     match k.status.as_ref() {
+        None if rect => ("Dry", MUTED, "Connect a canal to fill this pond", Fix::None),
         None => ("No water yet", MUTED, "It fills once the intake is dug", Fix::None),
         Some(st) if st.wet == 0 && k.gates.iter().any(|g| g.built && g.setting == GateSetting::Shut) => ("Gate shut", MUTED, "No water gets past the gate", Fix::None),
+        Some(st) if st.wet == 0 && rect => ("Dry", WARN, "Connect a canal from water to fill this pond", Fix::None),
         Some(st) if st.wet == 0 => ("Dry", WARN, "No water reaches it", Fix::None),
-        Some(st) if st.floatable_share() < 0.5 => ("Too shallow", WARN, "Most cells are too shallow to float a load", if deepen_ok { Fix::Deepen } else { Fix::None }),
+        Some(st) if !rect && st.floatable_share() < 0.5 => ("Too shallow", WARN, "Most cells are too shallow to float a load", if deepen_ok { Fix::Deepen } else { Fix::None }),
         Some(st) if st.silted > 0 && !k.upkeep => ("Silting", WARN, "Silt is filling it and nobody clears it", Fix::Upkeep),
+        Some(st) if rect && st.wet * 2 < st.cells => ("Filling", WATER, "Water is entering the pond", Fix::None),
+        Some(_) if rect => ("Holding", GOOD, "Canal-fed pond holding water", Fix::None),
         Some(_) => ("Flowing", GOOD, "Water runs through it", Fix::None),
     }
 }
 
-fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, Tip), picks: usize) {
+fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, b: &Building, k: &Canal, state: (&str, Color, Tip), picks: usize) {
     let s = c.s;
     let route: Vec<&sim::canals::CanalCell> = k.route().collect();
     if route.is_empty() {
@@ -135,7 +149,7 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, 
                     tip = tip.line("Silted", "");
                 }
                 if g < cell.ground - 0.001 {
-                    let rate = sim::canals::silt_per_day(s, cell.cell);
+                    let rate = sim::canals::silt_per_day(s, b, cell.cell);
                     tip = tip.line("Next silt in", days((sim::canals::SILT_STEP - cell.silt).max(0.0) / rate.max(1e-6)));
                 }
                 col.action(HudAction::DamCell(cell.cell)).tip(tip.line("Click", "pick").line("Shift", "add"));
@@ -174,86 +188,120 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, 
     .bg(FAINT);
 }
 
-fn build(c: &Ctx, u: &mut Ui, id: BuildingId, picks: &[Cell], fix: Fix) {
+fn build(c: &Ctx, u: &mut Ui, id: BuildingId, b: &Building, picks: &[Cell], fix: Fix) {
     let s = c.s;
+    let Some(exc) = b.kind.excavation() else { return };
     let picked = !picks.is_empty();
-    let row1 = [
+    let row1: Vec<_> = [
         (Icon::Down, "Deepen", CanalGrowth::Deepen, if picked { "The picked cells, a step deeper" } else { "A step deeper all along" }),
         (Icon::Raft, "Raft depth", CanalGrowth::Raftable, if picked { "Deepen picked cells until a raft can pass" } else { "Deepen until a raft can pass through" }),
         (Icon::Widen, "Widen", CanalGrowth::Widen, if picked { "A row wider at the picked cells" } else { "A row wider all along" }),
-    ].map(|(i, w, g, d)| (i, w, g, d, sim::canals::growth_labour(s, id, g, picks)));
-    let raft_ok = row1[1].4.is_ok();
-    u.row(6.0, |r| {
-        for (icon, word, growth, what, labour) in row1 {
-            let hint = fix == Fix::Deepen && ((growth == CanalGrowth::Raftable && raft_ok) || (growth == CanalGrowth::Deepen && !raft_ok));
-            let (cost, action, tip) = match labour {
-                Ok(d) => (Some((Icon::Beaver, FUR, format!("{}d", d.ceil().max(1.0) as i64))), Some(HudAction::GrowCanal(id, growth)), Tip::name(word).line(what, "").line("Beaver-days", num(d))),
-                Err(e) => (Some((Icon::Beaver, FUR, "-".into())), None, Tip::name(word).line(what, "").line(cap(&e), "")),
-            };
-            r.big_button(BigButton { icon, word, cost, action, tip, hint, on: false });
-        }
-    });
-    u.row(6.0, |r| {
-        let drawing = c.hud.extending == Some(id);
-        r.big_button(BigButton { icon: Icon::Extend, word: "Extend", cost: None, action: Some(HudAction::GrowCanal(id, CanalGrowth::Extend)), tip: Tip::name("Extend").line("Drag on from the open end", "").line("Click", "add a corner"), hint: false, on: drawing });
-        works::opening_button(c, r, id, Opening::Gate);
-        works::opening_button(c, r, id, Opening::Lock);
-    });
+    ].into_iter()
+        .filter(|(_, _, g, _)| exc.grow.contains(g))
+        .map(|(i, w, g, d)| (i, w, g, d, sim::canals::growth_labour(s, id, g, picks)))
+        .collect();
+    let raft_ok = row1.iter().any(|r| r.2 == CanalGrowth::Raftable && r.4.is_ok());
+    if !row1.is_empty() {
+        u.row(6.0, |r| {
+            for (icon, word, growth, what, labour) in row1 {
+                let hint = fix == Fix::Deepen && ((growth == CanalGrowth::Raftable && raft_ok) || (growth == CanalGrowth::Deepen && !raft_ok));
+                let (cost, action, tip) = match labour {
+                    Ok(d) => (Some((Icon::Beaver, FUR, format!("{}d", d.ceil().max(1.0) as i64))), Some(HudAction::GrowCanal(id, growth)), Tip::name(word).line(what, "").line("Beaver-days", num(d))),
+                    Err(e) => (Some((Icon::Beaver, FUR, "-".into())), None, Tip::name(word).line(what, "").line(cap(&e), "")),
+                };
+                r.big_button(BigButton { icon, word, cost, action, tip, hint, on: false });
+            }
+        });
+    }
+    if exc.grow.contains(&CanalGrowth::Extend) || exc.gates {
+        u.row(6.0, |r| {
+            if exc.grow.contains(&CanalGrowth::Extend) {
+                let drawing = c.hud.extending == Some(id);
+                r.big_button(BigButton { icon: Icon::Extend, word: "Extend", cost: None, action: Some(HudAction::GrowCanal(id, CanalGrowth::Extend)), tip: Tip::name("Extend").line("Drag on from the open end", "").line("Click", "add a corner"), hint: false, on: drawing });
+            }
+            if exc.gates {
+                works::opening_button(c, r, id, Opening::Gate);
+                works::opening_button(c, r, id, Opening::Lock);
+            }
+        });
+    }
 }
 
-fn footer(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, fix: Fix) {
-    let crew = sim::agents::builders_on(c.s, id);
-    u.row(6.0, |r| {
-        works::crew_button(r, crew, Icon::Beaver, "Diggers here", fix == Fix::Assign);
-        works::upkeep_button(r, k.upkeep, HudAction::Cmd(sim::Command::SetUpkeep { building: id, on: !k.upkeep }), "Menders clear silt", fix == Fix::Upkeep);
-        works::pause_button(r, c.s, id);
-        r.spacer();
-        super::costs::page_button(c, r, id);
-        works::remove_button(c, r, id);
-    });
-}
-
-fn history(u: &mut Ui, k: &Canal) {
+fn history(u: &mut Ui, rect: bool, k: &Canal) {
     if k.history.is_empty() {
         u.icon(Icon::Hourglass, 14.0, MUTED).tip(Tip::name("No days recorded yet"));
         return;
     }
-    let flow_top = k.history.iter().map(|h| h.inflow.max(h.outflow)).fold(0.0, f32::max).max(1e-3);
     let silt_top = k.history.iter().map(|h| h.silted).fold(0.0, f32::max).max(1.0);
     let (n, max) = (k.history.len(), sim::canals::HISTORY_DAYS);
-    works::history_row(u, Icon::Raft, WATER, "Floats a raft", n, max, k.history.iter().map(|h| h.floatable));
-    works::history_row(u, Icon::Upstream, SHALLOW, "Water in", n, max, k.history.iter().map(|h| h.inflow / flow_top));
-    works::history_row(u, Icon::Push, WARN, "Water out", n, max, k.history.iter().map(|h| h.outflow / flow_top));
+    if rect {
+        let depth_top = k.history.iter().map(|h| h.mean_depth).fold(0.0, f32::max).max(0.5);
+        works::history_row(u, Icon::Drop, WATER, "Wet share", n, max, k.history.iter().map(|h| h.wet_share));
+        works::history_row(u, Icon::Gauge, SHALLOW, "Mean depth", n, max, k.history.iter().map(|h| h.mean_depth / depth_top));
+    } else {
+        let flow_top = k.history.iter().map(|h| h.inflow.max(h.outflow)).fold(0.0, f32::max).max(1e-3);
+        works::history_row(u, Icon::Raft, WATER, "Floats a raft", n, max, k.history.iter().map(|h| h.floatable));
+        works::history_row(u, Icon::Upstream, SHALLOW, "Water in", n, max, k.history.iter().map(|h| h.inflow / flow_top));
+        works::history_row(u, Icon::Push, WARN, "Water out", n, max, k.history.iter().map(|h| h.outflow / flow_top));
+    }
     works::history_row(u, Icon::Down, BAD, "Silted cells", n, max, k.history.iter().map(|h| h.silted / silt_top));
 }
 
-pub fn canal_panel(c: &Ctx, id: BuildingId, k: &Canal) -> VNode {
+pub fn canal_panel(c: &Ctx, id: BuildingId, b: &Building, k: &Canal) -> VNode {
     let s = c.s;
+    let rect = b.kind.excavation().is_some_and(|e| e.shape == DigShape::Rect);
     let health = sim::canals::health(s, k);
     let dry = k.status.as_ref().is_none_or(|st| st.wet == 0);
-    let picks: Vec<Cell> = c.hud.dam_cells.iter().copied().filter(|p| k.cells.iter().any(|x| x.cell == *p)).collect();
+    let picks: Vec<Cell> = if rect { Vec::new() } else { c.hud.dam_cells.iter().copied().filter(|p| k.cells.iter().any(|x| x.cell == *p)).collect() };
     let deepen_ok = sim::canals::growth_labour(s, id, CanalGrowth::Deepen, &picks).is_ok();
-    let (word, col, why, fix) = status(s, id, k, deepen_ok);
+    let (word, col, why, fix) = status(s, id, b, k, deepen_ok);
+    let title = if b.kind.is_pond_excavation() { sim::names::pond_name(s, id).unwrap_or(b.kind.name()) } else { b.kind.name() };
     let mut state_tip = Tip::name(word).line(why, "");
-    if let Some(st) = k.status.as_ref() {
+    if !rect && let Some(st) = k.status.as_ref() {
         state_tip = state_tip.line("Floats a raft", format!("{} / {} cells", st.floatable, st.cells)).line("Water in", format!("{}/d", num(st.inflow))).line("Water out", format!("{}/d", num(st.outflow)));
     }
     let silted = k.status.as_ref().map_or(0, |st| st.silted);
     let cond_tip = Tip::name("Condition").with_value(format!("{:.0}%", health * 100.0)).line("Silted cells", format!("{silted}"));
-    works::works_panel(c, id, sim::buildings::BuildingKind::canal().name(), c.sel == Selection::Site(id), health, cond_tip, |p| portrait(p, dry), |u| {
+    works::works_panel(c, id, title, c.sel == Selection::Site(id), health, cond_tip, |p| portrait(p, rect, dry), |u| {
         if c.hud.dam_tab == DamTab::History {
-            history(u, k);
+            history(u, rect, k);
             return;
         }
-        profile(c, u, id, k, (word, col, state_tip), picks.len());
-        build(c, u, id, &picks, fix);
+        if rect {
+            u.node(Node { width: Val::Px(VIEW_W), padding: UiRect::all(Val::Px(10.0)), flex_direction: FlexDirection::Column, row_gap: Val::Px(6.0), border_radius: BorderRadius::all(Val::Px(5.0)), ..default() }, |box_ui| {
+                box_ui.row(8.0, |r| {
+                    r.bold(word, 13.0, col).tip(state_tip);
+                    r.spacer();
+                    if let Some(st) = k.status.as_ref() {
+                        r.text(format!("{}/{} wet", st.wet, st.cells), 12.0, WATER);
+                        r.text(format!("{:.1} m", st.mean_depth), 12.0, INK);
+                    } else {
+                        r.text(format!("{} cells", k.cells.len()), 12.0, MUTED);
+                    }
+                });
+                let done = k.cells.iter().filter(|c| c.done).count();
+                box_ui.row(8.0, |r| {
+                    r.text("Excavated", 11.0, MUTED);
+                    r.ticks(done as f32 / k.cells.len().max(1) as f32, 10, 140.0, 10.0, ACCENT);
+                    r.spacer();
+                    r.bold(format!("{done}/{}", k.cells.len()), 11.0, INK);
+                });
+            }).bg(FAINT);
+        } else {
+            profile(c, u, id, b, k, (word, col, state_tip), picks.len());
+        }
+        build(c, u, id, b, &picks, fix);
         let picked_gate = c.hud.gate_sel.filter(|g| g.0 == id).and_then(|(_, cell)| k.gates.iter().find(|g| g.cell == cell))
             .or_else(|| (k.gates.len() == 1).then(|| &k.gates[0]));
         if let Some(g) = picked_gate {
             let usable = if g.built || sim::canals::gates_unlocked(s) { Ok(()) } else { Err("Needs a haul mound") };
             works::gate_row(u, s, id, g, k.status.as_ref().map(|st| st.source_level), true, usable);
         }
+        if b.kind.is_pond_excavation() && k.status.as_ref().is_some_and(|st| st.wet >= 4) {
+            super::dam_panel::pond_resources_row(s, u, sim::ponds::PondId::of_dam(id));
+        }
         super::costs::upkeep_row(c, u, id);
-        footer(c, u, id, k, fix);
+        let pond_ready = b.kind.is_pond_excavation() && k.status.as_ref().is_some_and(|st| st.wet >= 4);
+        works::works_footer(c, u, id, b, k.upkeep, pond_ready, fix == Fix::Assign, fix == Fix::Upkeep);
     })
 }

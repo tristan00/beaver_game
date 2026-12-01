@@ -84,8 +84,8 @@ impl Motion {
         while self.samples.len() > 512 { self.samples.pop_front(); }
     }
 
-    fn observe(&mut self, sim: &sim::SimState, ag: &sim::agents::Agent, game: bool) {
-        let p = agent_world_pos(sim, ag, 0.0) + spread_in(sim, ag.cell, ag.id.0, game);
+    fn observe(&mut self, sim: &sim::SimState, active_locks: &super::raft_landing::ActiveLocks, ag: &sim::agents::Agent, game: bool) {
+        let p = agent_world_pos_in(sim, active_locks, ag, 0.0) + spread_in(sim, ag.cell, ag.id.0, game);
         let ground = |xz: Vec2| height_at_world(&sim.height, xz.x, xz.y);
         if self.instance != sim.instance {
             self.samples.clear();
@@ -100,7 +100,7 @@ impl Motion {
                 if !stopped && (xz.distance(p.xz()) < 1e-3 || self.samples.back().is_some_and(|b| t - b.t < 1e-3 && b.xz.distance(xz) < 1e-3)) {
                     continue;
                 }
-                let y = stand_y(sim, cell);
+                let y = stand_y_in(sim, active_locks, cell);
                 self.record(t, xz, y, (!on_water(sim, cell)).then(|| y - ground(xz)));
             }
         }
@@ -213,12 +213,12 @@ pub fn look_of(sim: &sim::SimState, id: sim::colony::BeaverId) -> super::Look {
 pub(super) fn sync_sim_beavers(
     mut commands: Commands, sim: Res<Sim>, clock: Option<Res<SimClock>>,
     render: Res<super::RenderClock>, slaps: Res<super::TailSlapTimes>, time: Res<Time>,
+    active_locks: Res<super::raft_landing::ActiveLocks>,
     felling: Query<&Target, With<FelledHidden>>,
     mut q: Query<(Entity, &mut Transform, &mut BeaverSprite, &mut Visibility, &mut Motion, &mut LodgeDive, &mut super::raft_landing::LockGlide, Option<&Newborn>), With<SimBeaver>>,
     mut seen: Local<HashSet<u64>>, mut epoch: Local<Option<u64>>, mut sep: Local<HashMap<u64, Vec2>>, mut drawn: ResMut<super::BeaverDrawn>,
 ) {
     use super::scene::Pose;
-    let _p = ::sim::prof::scope("game/sync sim beavers");
     seen.clear();
     drawn.0.clear();
     let falling: HashSet<ResourceId> = felling.iter().filter_map(|t| match *t { Target::Resource(id) => Some(id), _ => None }).collect();
@@ -227,6 +227,7 @@ pub(super) fn sync_sim_beavers(
     if fresh { sep.clear(); }
     *epoch = Some(s.instance);
     let now = clock.as_ref().map_or(s.time_days, |c| c.render_days(s.time_days));
+    let pending = clock.as_ref().map_or(0.0, |c| c.pending_days());
     let idle: Vec<_> = s.agents.by_id.values()
         .filter(|a| !a.inside && a.path.is_none() && matches!(a.task, sim::agents::Task::Idle | sim::agents::Task::Rest) && a.assignment.is_none() && s.work.slot_of(a.id).is_none())
         .filter_map(|a| s.colony.beaver(a.id).map(|b| (a.id, b.family, a.cell)))
@@ -237,15 +238,14 @@ pub(super) fn sync_sim_beavers(
     };
     let speed = clock.as_ref().map_or(crate::sim_driver::Speed::X1, |c| c.speed);
     let (smooth_cells, dive_s) = (SMOOTH_CELLS * speed.smoothing(), DIVE_S * speed.smoothing());
-    let chambers = super::raft_landing::chambers(s);
     let face = |at: Vec3, to: (f32, f32)| { let w = cell_xz(s, to); (w.x - at.x).atan2(w.y - at.z) };
     let mut visible: Vec<(Entity, u64, Vec2, f32, bool, bool)> = Vec::new();
     for (e, mut tr, mut sprite, mut vis, mut motion, mut dive, mut glide, newborn) in &mut q {
         let id = sim::colony::BeaverId(sprite.id);
         let Some((ag, age)) = (!fresh).then(|| find_agent(s, id)).flatten() else { commands.entity(e).despawn(); continue; };
         seen.insert(sprite.id);
-        let p = agent_world_pos(s, ag, 0.0) + spread_in(s, ag.cell, sprite.id, clock.is_some());
-        motion.observe(s, ag, clock.is_some());
+        let p = agent_world_pos_in(s, &active_locks, ag, 0.0) + spread_in(s, ag.cell, sprite.id, clock.is_some());
+        motion.observe(s, &active_locks, ag, clock.is_some());
         let mut heading = match motion.at(now, smooth_cells) {
             Some((xz, y, lift, dir)) => {
                 tr.translation = Vec3::new(xz.x, lift.map_or(y, |l| height_at_world(&s.height, xz.x, xz.y) + l), xz.y);
@@ -253,7 +253,7 @@ pub(super) fn sync_sim_beavers(
             }
             None => { tr.translation = p; None }
         };
-        if let Some((at, yaw)) = super::raft_landing::lock_pose(s, ag, (now - s.time_days) as f32, tr.translation) {
+        if let Some((at, yaw)) = super::raft_landing::lock_pose_live(s, &active_locks, ag, pending, tr.translation) {
             tr.translation = at;
             if let Some(yaw) = yaw { heading = Some(Vec2::new(yaw.sin(), yaw.cos())); }
         }
@@ -278,7 +278,7 @@ pub(super) fn sync_sim_beavers(
             }
             None => (false, false),
         };
-        tr.translation = super::raft_landing::glide(&mut glide, &chambers, tr.translation, time.delta_secs(), speed.smoothing());
+        tr.translation = super::raft_landing::glide(&mut glide, &active_locks, tr.translation, time.delta_secs(), speed.smoothing());
         sprite.pose = if alarming_water { Pose::Swim } else if perched { Pose::Watch } else { pose_of(s, ag, heading.is_some() || is_moving(ag)) };
         if sprite.pose == Pose::Buck && matches!(ag.task, sim::agents::Task::Collect { target, .. } if falling.contains(&target)) {
             sprite.pose = Pose::Watch;
@@ -408,8 +408,8 @@ pub(super) fn sync_sim_beavers(
         if seen.contains(&ag.id.0) { continue; }
         let yaw = facing_of(s, ag).unwrap_or(0.0);
         let mut motion = Motion::default();
-        motion.observe(s, ag, clock.is_some());
-        let at = agent_world_pos(s, ag, 0.0) + spread_in(s, ag.cell, ag.id.0, clock.is_some());
+        motion.observe(s, &active_locks, ag, clock.is_some());
+        let at = agent_world_pos_in(s, &active_locks, ag, 0.0) + spread_in(s, ag.cell, ag.id.0, clock.is_some());
         let features = s.colony.looks_of(ag.id);
         let mut e = commands.spawn((
             SimBeaver, motion, super::raft_landing::LockGlide::default(),
@@ -701,22 +701,19 @@ pub(super) fn sync_sim_resources(
     mut meshes: ResMut<Assets<Mesh>>, felled_hidden: Query<&FelledHidden>,
     mut st: Local<ResourceSync>, clock: Res<super::RenderClock>,
 ) {
-    let _p = ::sim::prof::scope("game/sync sim resources");
-    let Some(mut models) = models else { return };
+    let Some(mut models) = models else { return; };
     let (sim, season) = (&sim.0, models::Season::at(season.phase));
     if st.res.reset_if(sim.instance, &mut commands, |c, (e, _)| c.entity(e).despawn()) {
         for e in st.rocks.drain(..).flatten() { commands.entity(e).despawn(); }
         st.drawn = None;
     }
     let st = &mut *st;
-    let no_trees = std::env::var_os("BC_NO_TREES").is_some();
-    let shown = |r: &sim::resources::Resource| !(no_trees && r.kind.is_tree()) && !hidden(sim, r) && !crate::fog_render::unexplored(sim, r.cell);
+    let shown = |r: &sim::resources::Resource| !hidden(sim, r) && !crate::fog_render::unexplored(sim, r.cell);
     let tile_of = |r: &sim::resources::Resource| (r.cell.1 / sim::grid::TILE) * sim.water.depth.width().div_ceil(sim::grid::TILE) + r.cell.0 / sim::grid::TILE;
     let changes = sim.resources.changes();
-    let water = [sim.water.depth.stamp(), sim.water.shore.stamp(), sim.water.riverbed.stamp()];
+    let water = [sim.water.depth.marked_stamp(), sim.water.shore.marked_stamp(), sim.water.riverbed.marked_stamp()];
     match st.drawn.and_then(|drawn| changes.since(drawn)).filter(|_| !st.res.map.is_empty()) {
         None => {
-            let _p = ::sim::prof::scope("game/sync sim resources/all of them");
             st.plants = Plants::default();
             let mut live = HashSet::with_capacity(sim.resources.items().len());
             for r in sim.resources.items() {
@@ -750,7 +747,6 @@ pub(super) fn sync_sim_resources(
             }
             if lost { let known = &st.plants.known; st.plants.at.retain(|(id, _, _)| known.contains(id)); }
             if st.fog != sim.fog.revision {
-                let _p = ::sim::prof::scope("game/sync sim resources/fog cleared");
                 for r in sim.resources.items() {
                     if !st.res.map.contains_key(&r.id) && shown(r) {
                         show_resource(&mut commands, &mut st.res.map, &mut models, &mut meshes, sim, r, season, clock.0, &felled_hidden);
@@ -851,8 +847,7 @@ pub(super) fn sync_sim_buildings(
     mut materials: ResMut<Assets<StandardMaterial>>, mut puff_mesh: ResMut<super::effects::PuffMesh>,
     children: Query<&Children>, clock: Res<super::RenderClock>, mut st: Local<BuildingSync>,
 ) {
-    let _p = ::sim::prof::scope("game/sync sim buildings");
-    let Some(mut models) = models else { return };
+    let Some(mut models) = models else { return; };
     let (changed, epoch, sim) = (sim.is_changed(), sim.0.instance, &sim.0);
     let sband = models::season_band(season.phase);
     if st.bld.reset_if(epoch, &mut commands, |c, (e, _)| c.entity(e).despawn()) {
@@ -1074,10 +1069,8 @@ fn dams_key(sim: &sim::SimState) -> ((u64, u64), (u64, u64), u64) {
                 let span = sim::canals::gate_cells(k, g.cell).len() as u64;
                 add(b.id.0 ^ (g.cell.0 as u64) << 8 ^ (g.cell.1 as u64) << 24 ^ (g.built as u64) << 48 ^ (g.lock as u64) << 50 ^ (span << 54));
             }
-        }
-        if let Some(ba) = b.basin.as_deref() {
             if b.pebbled {
-                add(b.id.0 ^ (ba.cells.len() as u64) << 32 ^ 0x55AA);
+                add(b.id.0 ^ (k.cells.len() as u64) << 32 ^ 0x55AA);
             }
         }
     }
@@ -1107,8 +1100,7 @@ pub(super) fn sync_sim_dams(
     mut materials: ResMut<Assets<StandardMaterial>>, mut puff_mesh: ResMut<super::effects::PuffMesh>,
     mut transforms: Query<&mut Transform>, mut st: Local<DamSync>,
 ) {
-    let _p = ::sim::prof::scope("game/sync sim dams");
-    let Some(mut models) = models else { return };
+    let Some(mut models) = models else { return; };
     let (changed, epoch, sim) = (sim.is_changed(), sim.0.instance, &sim.0);
     let sband = models::season_band(season.phase);
     if st.cells.reset_if(epoch, &mut commands, |c, (e, _)| c.entity(e).despawn()) {
@@ -1234,8 +1226,8 @@ pub(super) fn sync_sim_dams(
         }
         st.gates.retain_live(&live_gates, &mut commands, |c, (e, _)| c.entity(e).despawn());
         let mut live_rims = HashSet::new();
-        for b in sim.buildings.buildings.iter().filter(|b| b.pebbled && b.basin.is_some()) {
-            let ba = b.basin.as_deref().unwrap();
+        for b in sim.buildings.buildings.iter().filter(|b| b.pebbled && b.canal.is_some()) {
+            let ba = b.canal.as_deref().unwrap();
             let set: HashSet<(usize, usize)> = ba.cells.iter().map(|c| c.cell).collect();
             for &c in &set {
                 let dirs: [(i32, i32, u8, f32); 4] = [(0, -1, 0, 0.0), (0, 1, 1, std::f32::consts::PI), (-1, 0, 2, std::f32::consts::FRAC_PI_2), (1, 0, 3, -std::f32::consts::FRAC_PI_2)];
@@ -1270,11 +1262,10 @@ pub(super) fn sync_dam_ghosts(
     mut commands: Commands, sim: Res<Sim>, hud: Option<Res<crate::hud::HudState>>, hover: Option<Res<crate::hud::Hover>>,
     models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut st: Local<GhostSync>,
 ) {
-    let _p = ::sim::prof::scope("game/sync dam ghosts");
-    let Some(mut models) = models else { return };
+    let Some(mut models) = models else { return; };
     let sim = &sim.0;
     let mut want = HashMap::new();
-    if let Some(plan) = hud.as_ref().filter(|h| h.tool == crate::hud::Tool::Dam).and_then(|h| h.plan.as_ref().filter(|p| p.line == h.line)) {
+    if let Some(plan) = hud.as_ref().filter(|h| h.tool.is_dam()).and_then(|h| h.plan.as_ref().filter(|p| p.line == h.line)) {
         let line: Vec<_> = plan.targets.iter().map(|t| t.0).collect();
         let pieces = wall_pieces(&line);
         for &(c, t) in &plan.targets {
@@ -1286,7 +1277,7 @@ pub(super) fn sync_dam_ghosts(
     }
     let stale: Vec<_> = st.cells.iter().filter(|(c, (_, k))| want.get(*c) != Some(k)).map(|(c, _)| *c).collect();
     for c in stale { if let Some((e, _)) = st.cells.remove(&c) { commands.entity(e).despawn(); } }
-    let want_bld = hud.as_ref().and_then(|h| match h.tool { crate::hud::Tool::Building(kind) => hover.as_ref().and_then(|hv| hv.cell()).map(|c| (kind, c)), _ => None })
+    let want_bld = hud.as_ref().and_then(|h| h.tool.site_kind().and_then(|kind| hover.as_ref().and_then(|hv| hv.cell()).map(|c| (kind, c))))
         .map(|(kind, cell)| {
             let p = crate::build_logic::site_preview(sim, kind, cell);
             (kind, p.pos, !p.is_valid())
@@ -1320,12 +1311,9 @@ pub(super) fn sync_dam_ghosts(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum GroundKey { Pile(u64), Supplies }
-
 #[derive(Default)]
 pub struct GroundSync {
-    drawn: SyncedMap<GroundKey, (Entity, ((usize, usize), (u8, u8)))>,
+    drawn: SyncedMap<u64, (Entity, ((usize, usize), (u8, u8)))>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1334,46 +1322,39 @@ pub(super) fn sync_ground_goods(
     mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut puff_mesh: ResMut<super::effects::PuffMesh>,
     beavers: Query<(Entity, &Transform, &BeaverSprite), With<SimBeaver>>, clock: Res<super::RenderClock>, mut st: Local<GroundSync>,
 ) {
-    let _p = ::sim::prof::scope("game/sync ground goods");
-    let Some(models) = models else { return };
+    let Some(models) = models else { return; };
     let s = &sim.0;
     let loading = st.drawn.reset_if(s.instance, &mut commands, |c, (e, _)| c.entity(e).despawn());
-    let mut want: Vec<_> = s.work.piles.items.iter().map(|p| {
+    let mut live = HashSet::new();
+    for p in &s.work.piles.items {
+        let key = p.id;
+        let cell = p.cell;
+        let good = p.good;
         let rot = (1.0 - p.days_left(s.time_days) / sim::piles::SPOIL_DAYS) as f32;
         let band = if rot < 0.45 { 0 } else if rot < 0.8 { 1 } else { 2 };
-        (GroundKey::Pile(p.id), p.cell, Some(p.good), (p.amount / 4.0).cbrt().clamp(0.5, 1.8) * (1.0 - 0.25 * rot.clamp(0.0, 1.0)), band)
-    }).collect();
-    if let Some(c) = s.work.supplies {
-        let start: f32 = sim::content::content().start.iter().map(|g| g.1).sum();
-        let left: f32 = sim::buildings::Good::all().map(|g| s.buildings.stores.stock_of(sim::agents::SUPPLIES, g)).sum();
-        if left > 0.05 { want.push((GroundKey::Supplies, c, None, (left / start.max(1.0)).sqrt().clamp(0.45, 1.0), 0)); }
-    }
-    let mut live = HashSet::new();
-    for (key, cell, good, scale, band) in want {
+        let scale = (p.amount / 4.0).cbrt().clamp(0.5, 1.8) * (1.0 - 0.25 * rot.clamp(0.0, 1.0));
         live.insert(key);
         let depth = s.water.depth.get(cell.0, cell.1).copied().unwrap_or(0.0);
-        let float_y = if depth > 0.12 && good.is_none_or(|g| !matches!(g.row().model.as_str(), "mud" | "pebbles")) { depth - 0.03 } else { 0.0 };
+        let float_y = if depth > 0.12 && !matches!(good.row().model.as_str(), "mud" | "pebbles") { depth - 0.03 } else { 0.0 };
         let sig = (cell, ((scale * 20.0).round() as u8, band | ((float_y > 0.0) as u8) << 4));
         if st.drawn.map.get(&key).is_some_and(|d| d.1 == sig) { continue; }
         let mat = if band == 0 { models.white.clone() } else { models.rot[(band - 1) as usize].clone() };
-        let p = cell_mid(s, cell);
-        let ground = Vec3::new(p.x, height_at_world(&s.height, p.x, p.y) + float_y, p.y);
-        let dropped = !loading && st.drawn.map.get(&key).is_none_or(|d| (d.1).1.0 < sig.1.0) && matches!(key, GroundKey::Pile(_));
+        let mid = cell_mid(s, cell);
+        let ground = Vec3::new(mid.x, height_at_world(&s.height, mid.x, mid.y) + float_y, mid.y);
+        let dropped = !loading && st.drawn.map.get(&key).is_none_or(|d| (d.1).1.0 < sig.1.0);
         if dropped {
             let by: Vec<_> = s.agents.by_id.values().filter(|a| a.cell.0.abs_diff(cell.0) <= 1 && a.cell.1.abs_diff(cell.1) <= 1).map(|a| a.id.0).collect();
             if let Some((e, btr, _)) = beavers.iter().find(|(_, _, b)| by.contains(&b.id)) {
                 commands.entity(e).insert(super::SetDown { until: clock.0 + 1.0 });
-                if let Some(g) = good {
-                    let from = btr.translation + Vec3::Y * 0.8 * btr.scale.y + btr.rotation * Vec3::Z * 0.6 * btr.scale.z;
-                    commands.spawn((Mesh3d(models.loads[g.index()].clone()), MeshMaterial3d(models.white.clone()),
-                        Transform::from_translation(from).with_scale(btr.scale * super::LOAD_LOOK),
-                        super::effects::Fall { from, to: ground + Vec3::Y * 0.05, since: clock.0 + 0.3, secs: 0.35 }));
-                }
+                let from = btr.translation + Vec3::Y * 0.8 * btr.scale.y + btr.rotation * Vec3::Z * 0.6 * btr.scale.z;
+                commands.spawn((Mesh3d(models.loads[good.index()].clone()), MeshMaterial3d(models.white.clone()),
+                    Transform::from_translation(from).with_scale(btr.scale * super::LOAD_LOOK),
+                    super::effects::Fall { from, to: ground + Vec3::Y * 0.05, since: clock.0 + 0.3, secs: 0.35 }));
             }
             super::effects::puff(&mut commands, &mut meshes, &mut materials, &mut puff_mesh, ground, 0.7);
         }
         let tr = Transform::from_translation(ground).with_rotation(Quat::from_rotation_y(hash01(cell.0, cell.1, 23) * std::f32::consts::TAU)).with_scale(Vec3::splat(scale));
-        let mesh = match good { Some(g) => models.heaps[g.index()].clone(), None => models.supplies.clone() };
+        let mesh = models.heaps[good.index()].clone();
         match st.drawn.map.get(&key) {
             Some(&(e, (_, (old_scale, _)))) => {
                 let from = (old_scale as f32 / 20.0 / scale.max(0.01)).clamp(0.2, 5.0);

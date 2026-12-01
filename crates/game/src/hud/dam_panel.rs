@@ -258,39 +258,6 @@ fn build(c: &Ctx, u: &mut Ui, id: BuildingId, o: &Offers, fix: Fix) {
     });
 }
 
-fn face_button(s: &sim::SimState, r: &mut Ui, id: BuildingId) {
-    let Some(b) = s.buildings.building(id) else { return };
-    if b.pebbled {
-        let slower = format!("{}× slower", num(sim::maintenance::lasts(b.kind, sim::maintenance::Refit::Facing)));
-        r.stat(Icon::Pebbles, GOOD, "Faced", None, GOOD, Tip::name("Pebble faced").line("Wears", slower));
-    } else if s.maintenance.jobs.get(&id) == Some(&sim::maintenance::Refit::Facing) {
-        r.small_button(Some(Icon::Pebbles), Some("Stop"), Some(HudAction::Cmd(sim::Command::Refit { building: id, refit: None })), Tip::name("Facing with pebbles").line("Stop", "").line("Delivered pebbles come back", ""), Small::On);
-    } else {
-        let tip = super::inspect::refit_tip(b, sim::maintenance::Refit::Facing, "Face with pebbles", true);
-        if b.is_complete() {
-            r.small_button(Some(Icon::Pebbles), Some("Face"), Some(HudAction::Cmd(sim::Command::Refit { building: id, refit: Some(sim::maintenance::Refit::Facing) })), tip, Small::Idle);
-        } else {
-            r.small_button(Some(Icon::Pebbles), Some("Face"), None, tip.line("Finish the dam first", ""), Small::Idle);
-        }
-    }
-}
-
-fn footer(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, fix: Fix) {
-    let builders = sim::agents::builders_on(c.s, id);
-    u.row(6.0, |r| {
-        works::crew_button(r, builders, crate::hud::words::job_icon(sim::jobs::Job::with_duty(sim::content::Duty::Build)), "Builders here", fix == Fix::Assign);
-        works::upkeep_button(r, d.upkeep, HudAction::Cmd(sim::Command::SetUpkeep { building: id, on: !d.upkeep }), "Menders repair worn cells", fix == Fix::Upkeep);
-        face_button(c.s, r, id);
-        works::pause_button(r, c.s, id);
-        r.spacer();
-        let has_pond = d.pond.is_some();
-        let ptip = if has_pond { Tip::name("Pond jobs & leader") } else { Tip::name("Pond jobs & leader").line("No pond yet", "") };
-        r.pebble_opt(Icon::Drop, 12.0, has_pond.then_some(HudAction::ManagePond(sim::ponds::PondId::of_dam(id))), if has_pond { Peb::Idle } else { Peb::Faded }).tip(ptip);
-        super::costs::page_button(c, r, id);
-        works::remove_button(c, r, id);
-    });
-}
-
 fn history(u: &mut Ui, d: &Dam) {
     if d.history.is_empty() {
         u.icon(Icon::Hourglass, 14.0, MUTED).tip(Tip::name("No days recorded yet"));
@@ -324,10 +291,24 @@ pub fn dam_panel(c: &Ctx, id: BuildingId, d: &Dam) -> VNode {
             works::gate_row(u, s, id, g, d.pond.as_ref().map(|p| p.level), true, Ok(()));
         }
         if d.pond.is_some() {
-            pond_resources_row(s, u, sim::ponds::PondId::of_dam(id));
+            let pid = sim::ponds::PondId::of_dam(id);
+            if let Some(f) = sim::ponds::founder(s, pid) {
+                u.row(5.0, |r| {
+                    r.icon(Icon::Home, 12.0, MUTED);
+                    r.text(format!("Founded by {} clan", f.name), 11.0, MUTED);
+                });
+            } else if !sim::ponds::is_settled(s, pid) {
+                u.row(5.0, |r| {
+                    r.icon(Icon::Pond, 12.0, MUTED);
+                    r.text("Unsettled pond", 11.0, MUTED);
+                });
+            }
+            pond_resources_row(s, u, pid);
         }
         super::costs::upkeep_row(c, u, id);
-        footer(c, u, id, d, fix);
+        if let Some(b) = s.buildings.building(id) {
+            works::works_footer(c, u, id, b, d.upkeep, d.pond.is_some(), fix == Fix::Assign, fix == Fix::Upkeep);
+        }
     })
 }
 

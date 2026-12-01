@@ -18,10 +18,6 @@ const WINDOW_MIN: f32 = 32.0;
 const WINDOW_MAX: f32 = 160.0;
 const WINDOW_SNAP: i32 = 16;
 
-pub fn surface(s: &sim::SimState) -> Vec<f32> {
-    s.height.as_slice().iter().zip(s.water.dam_height.as_slice()).map(|(t, d)| t + d.max(0.0)).collect()
-}
-
 pub fn contours(z: &[f32], wet: &[bool], w: usize, d: usize, step: f32, major_every: i32) -> (Vec<[Vec3; 2]>, Vec<[Vec3; 2]>) {
     let (mut minor, mut major) = (Vec::new(), Vec::new());
     if w < 2 || d < 2 || z.len() < w * d || step <= 0.0 {
@@ -42,10 +38,6 @@ pub fn contours(z: &[f32], wet: &[bool], w: usize, d: usize, step: f32, major_ev
         }
     }
     (minor, major)
-}
-
-pub fn wet_mask(s: &sim::SimState) -> Vec<bool> {
-    s.water.depth.as_slice().iter().map(|&d| d > crate::terrain_render::WET_EPS).collect()
 }
 
 fn triangle(t: [Vec3; 3], step: f32, major_every: i32, minor: &mut Vec<[Vec3; 2]>, major: &mut Vec<[Vec3; 2]>) {
@@ -76,12 +68,21 @@ fn triangle(t: [Vec3; 3], step: f32, major_every: i32, minor: &mut Vec<[Vec3; 2]
     }
 }
 
-fn surface_key(s: &sim::SimState, wet: &[bool]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ ((s.height.width() as u64) << 32 | s.height.height() as u64);
-    for ((t, d), &w) in s.height.as_slice().iter().zip(s.water.dam_height.as_slice()).zip(wet) {
-        let dq = (d / DAM_QUANTUM).round() as i32 as u32 as u64;
-        h = (h ^ (t.to_bits() as u64 | dq << 32 | (w as u64) << 63)).wrapping_mul(0x100_0000_01b3);
-        h ^= h >> 29;
+fn window_surface_key(s: &sim::SimState, [x0, y0, x1, y1]: [i32; 4]) -> u64 {
+    let w = s.height.width();
+    let heights = s.height.as_slice();
+    let dams = s.water.dam_height.as_slice();
+    let depths = s.water.depth.as_slice();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ s.instance.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for y in y0 as usize..y1 as usize {
+        let row = y * w;
+        for x in x0 as usize..x1 as usize {
+            let i = row + x;
+            let dq = (dams[i] / DAM_QUANTUM).round() as i32 as u32 as u64;
+            let wet = (depths[i] > crate::terrain_render::WET_EPS) as u64;
+            h = (h ^ (heights[i].to_bits() as u64 | dq << 32 | wet << 63)).wrapping_mul(0x100_0000_01b3);
+            h ^= h >> 29;
+        }
     }
     h
 }
@@ -105,13 +106,18 @@ fn asset(segs: &[[Vec3; 2]], w: usize, d: usize, color: Color) -> GizmoAsset {
     g
 }
 
+fn spawn_gizmos(commands: &mut Commands, c: &mut Contours) {
+    for (handle, width) in [(c.minor.clone(), 1.2), (c.major.clone(), 2.4)] {
+        let e = commands.spawn(Gizmo { handle, line_config: GizmoLineConfig { width, ..default() }, depth_bias: -0.002 }).id();
+        c.shown.push(e);
+    }
+}
+
 pub fn update_contours(mut commands: Commands, time: Res<Time>, sim: Res<Sim>, orbit: Res<crate::camera::OrbitCamera>, active: Res<super::ActiveLens>, mut c: ResMut<Contours>, mut assets: ResMut<Assets<GizmoAsset>>) {
-    let _p = ::sim::prof::scope("game/update contours");
     if active.0 != MapLens::Elevation {
         for e in c.shown.drain(..) {
             commands.entity(e).despawn();
         }
-        c.key = None;
         return;
     }
     let now = time.elapsed_secs();
@@ -125,23 +131,30 @@ pub fn update_contours(mut commands: Commands, time: Res<Time>, sim: Res<Sim>, o
     let (x1, y1) = ((snap(cx + half) + WINDOW_SNAP).clamp(x0 + 2, w as i32), (snap(cy + half) + WINDOW_SNAP).clamp(y0 + 2, d as i32));
     let window = [x0, y0, x1, y1];
     let moved = c.key.is_none_or(|(_, win)| win != window);
-    if !moved && now < c.next_check {
+    let reentering = c.shown.is_empty();
+    if !moved && !reentering && now < c.next_check {
         return;
     }
     c.next_check = now + CHECK_SECS;
-    let wet = wet_mask(s);
-    let key = (surface_key(s, &wet), window);
+    let key = (window_surface_key(s, window), window);
     if c.key == Some(key) {
+        if c.shown.is_empty() {
+            spawn_gizmos(&mut commands, &mut c);
+        }
         return;
     }
     let (ww, wd) = ((x1 - x0) as usize, (y1 - y0) as usize);
-    let full = surface(s);
+    let heights = s.height.as_slice();
+    let dams = s.water.dam_height.as_slice();
+    let depths = s.water.depth.as_slice();
     let mut z = Vec::with_capacity(ww * wd);
     let mut wz = Vec::with_capacity(ww * wd);
     for y in y0 as usize..y1 as usize {
+        let row = y * w;
         for x in x0 as usize..x1 as usize {
-            z.push(full[y * w + x]);
-            wz.push(wet[y * w + x]);
+            let i = row + x;
+            z.push(heights[i] + dams[i].max(0.0));
+            wz.push(depths[i] > crate::terrain_render::WET_EPS);
         }
     }
     let (mut minor, mut major) = contours(&z, &wz, ww, wd, STEP_M, MAJOR_EVERY);
@@ -157,8 +170,5 @@ pub fn update_contours(mut commands: Commands, time: Res<Time>, sim: Res<Sim>, o
     for e in c.shown.drain(..) {
         commands.entity(e).despawn();
     }
-    for (handle, width) in [(c.minor.clone(), 1.2), (c.major.clone(), 2.4)] {
-        let e = commands.spawn(Gizmo { handle, line_config: GizmoLineConfig { width, ..default() }, depth_bias: -0.002 }).id();
-        c.shown.push(e);
-    }
+    spawn_gizmos(&mut commands, &mut c);
 }

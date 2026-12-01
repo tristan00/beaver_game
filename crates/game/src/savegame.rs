@@ -75,17 +75,11 @@ pub fn saves() -> Vec<(PathBuf, Result<sim::save::Header, String>)> {
 }
 
 pub fn map_name(m: &MapChoice) -> String {
-    match m {
-        MapChoice::Real(id) => id.clone(),
-        MapChoice::Generated(seed) => format!("generated:{seed}"),
-    }
+    m.0.clone()
 }
 
 pub fn map_from(name: &str) -> MapChoice {
-    match name.strip_prefix("generated:").and_then(|s| s.parse().ok()) {
-        Some(seed) => MapChoice::Generated(seed),
-        None => MapChoice::Real(name.to_string()),
-    }
+    MapChoice(name.to_string())
 }
 
 #[derive(Resource, Default)]
@@ -109,12 +103,8 @@ impl Plugin for SaveGamePlugin {
     }
 }
 
-fn automated(cli: &crate::cli::Cli) -> bool {
-    cli.is_automated()
-}
-
 fn playing(sim: &Sim) -> bool {
-    sim.0.colony.is_founded() && !sim.0.sandbox && !sim.0.colony.is_collapsed()
+    !sim.0.colony.is_collapsed()
 }
 
 fn save_keys(keys: Res<ButtonInput<KeyCode>>, mut req: ResMut<SaveRequest>) {
@@ -124,8 +114,8 @@ fn save_keys(keys: Res<ButtonInput<KeyCode>>, mut req: ResMut<SaveRequest>) {
     }
 }
 
-fn autosave(time: Res<Time<Real>>, clock: Res<SimClock>, sim: Res<Sim>, current: Res<CurrentMap>, cli: Res<crate::cli::Cli>, mut job: ResMut<SaveJob>) {
-    if clock.paused || !playing(&sim) || automated(&cli) {
+fn autosave(time: Res<Time<Real>>, clock: Res<SimClock>, sim: Res<Sim>, current: Res<CurrentMap>, mut job: ResMut<SaveJob>) {
+    if clock.paused || !playing(&sim) {
         return;
     }
     job.played += time.delta_secs();
@@ -174,8 +164,7 @@ fn finish_saves(mut job: ResMut<SaveJob>, mut notices: ResMut<crate::hud::Notice
     };
     job.running = None;
     match result {
-        Ok((path, h)) => {
-            sim::trace::event(format!("SAVED path={} day={:.2} map={} population={}", path.display(), h.day, h.map, h.population));
+        Ok((path, _)) => {
             if path == quick_path() {
                 notices.push(vec![(Icon::Check, GOOD)], "Saved", time.elapsed_secs());
                 if let Some(m) = menu.as_mut().filter(|m| m.saved.is_some()) {
@@ -184,7 +173,6 @@ fn finish_saves(mut job: ResMut<SaveJob>, mut notices: ResMut<crate::hud::Notice
             }
         }
         Err(e) => {
-            sim::trace::event(format!("SAVE_FAILED {e}"));
             notices.push(vec![(Icon::Cross, BAD)], format!("Not saved: {e}"), time.elapsed_secs());
             if let Some(m) = menu.as_mut().filter(|m| m.saved.is_some()) {
                 m.saved = Some(crate::menu::SaveNote::Failed(format!("Not saved: {e}")));
@@ -193,13 +181,9 @@ fn finish_saves(mut job: ResMut<SaveJob>, mut notices: ResMut<crate::hud::Notice
     }
 }
 
-fn save_on_exit(mut exits: MessageReader<AppExit>, sim: Res<Sim>, current: Res<CurrentMap>, cli: Res<crate::cli::Cli>) {
-    if exits.read().next().is_none() || !playing(&sim) || automated(&cli) {
+fn save_on_exit(mut exits: MessageReader<AppExit>, sim: Res<Sim>, current: Res<CurrentMap>) {
+    if exits.read().next().is_none() || !playing(&sim) {
         return;
     }
-    match sim::save::save(&sim.0, &map_name(&current.0), &auto_path()) {
-        Ok(h) => sim::trace::event(format!("SAVED_ON_EXIT day={:.2}", h.day)),
-        Err(e) => sim::trace::event(format!("SAVE_FAILED on exit: {e}")),
-    }
-    sim::trace::flush();
+    let _ = sim::save::save(&sim.0, &map_name(&current.0), &auto_path());
 }

@@ -1,18 +1,11 @@
 use crate::worldgen::{self, World};
 use std::fmt;
 
-static FILES: [(&str, &[u8]); 11] = [
-    ("algonquin", include_bytes!("../maps/algonquin.map")),
-    ("voyageurs", include_bytes!("../maps/voyageurs.map")),
-    ("bavarian", include_bytes!("../maps/bavarian.map")),
-    ("telemark", include_bytes!("../maps/telemark.map")),
-    ("voyageurs_forks", include_bytes!("../maps/voyageurs_forks.map")),
-    ("adirondacks_fork", include_bytes!("../maps/adirondacks_fork.map")),
-    ("adirondacks_huntington", include_bytes!("../maps/adirondacks_huntington.map")),
-    ("agder_tarn", include_bytes!("../maps/agder_tarn.map")),
+static FILES: [(&str, &[u8]); 4] = [
     ("voyageurs_twin", include_bytes!("../maps/voyageurs_twin.map")),
     ("algonquin_mizzy", include_bytes!("../maps/algonquin_mizzy.map")),
-    ("bavarian_lusen", include_bytes!("../maps/bavarian_lusen.map")),
+    ("agder_tarn", include_bytes!("../maps/agder_tarn.map")),
+    ("voyageurs_forks", include_bytes!("../maps/voyageurs_forks.map")),
 ];
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

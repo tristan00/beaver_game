@@ -743,20 +743,3 @@ pub fn heap_mesh(good: sim::buildings::Good) -> Mesh {
     }
     mb.build()
 }
-
-pub fn supplies_mesh() -> Mesh {
-    let mut mb = Mb::new();
-    for k in 0..9 {
-        let (y, z) = (0.1 + 0.09 * (k / 3) as f32, -0.1 + 0.1 * (k % 3) as f32);
-        stick(&mut mb, v(-0.7, y, z), v(0.7, y + 0.02, z + 0.02), 0.05, 0.2 + 0.08 * k as f32);
-    }
-    for x in [-0.4f32, 0.4] {
-        mb.cyl(v(x, 0.0, -0.22), v(x, 0.42, 0.22), 0.03, 0.03, hex(0x9c7a4a), hex(0xb8935c), 5);
-    }
-    mb.ellipsoid_g(v(0.1, 0.0, 0.55), v(0.4, 0.24, 0.32), col(palette::MUD_DARK), hex(0x80603f), 9, 5);
-    for k in 0..5 {
-        let a = k as f32 * 1.25;
-        mb.ellipsoid_r(v(-0.45 + 0.14 * a.cos(), 0.08 + 0.04 * (k % 2) as f32, 0.5 + 0.14 * a.sin()), v(0.17, 0.04, 0.09), Quat::from_rotation_y(a), mix(col(palette::LEAF), col(palette::LEAF_LIGHT), 0.3 * (k % 3) as f32));
-    }
-    mb.build()
-}

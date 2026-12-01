@@ -88,7 +88,6 @@ pub(super) fn world_input(
     mut hud: ResMut<HudState>,
     mut sel: ResMut<Selection>,
     menu: Res<MenuOpen>,
-    mut flow: ResMut<Flow>,
 ) {
     if menu.0 {
         return;
@@ -97,28 +96,13 @@ pub(super) fn world_input(
         if mouse.just_released(MouseButton::Left) { hud.consume_left_release = false; return; }
         if mouse.pressed(MouseButton::Left) { return; }
     }
-    if !sim.0.is_running() {
-        if !over.0 && mouse.just_pressed(MouseButton::Left) {
-            if let Some(cell) = hover.cell() {
-                match crate::flow::can_settle(&sim.0, cell) {
-                    Ok(()) => {
-                        if let Err(e) = crate::flow::settle(&mut sim.0, &mut flow, cell) {
-                            hud.refuse(sim_error(&e));
-                        }
-                    }
-                    Err(e) => hud.refuse(settle_error(e)),
-                }
-            }
-        }
-        return;
-    }
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     if ctrl && keys.just_pressed(KeyCode::KeyZ) {
         undo_last(&mut sim.0, &mut hud, &mut sel);
         return;
     }
-    if keys.just_pressed(KeyCode::Enter) && matches!(hud.tool, Tool::Dam | Tool::Canal) {
+    if keys.just_pressed(KeyCode::Enter) && hud.tool.is_line() {
         if let Some(id) = commit_line(&mut sim.0, &mut hud) {
             hud.select(&mut sel, Selection::Site(id));
         }
@@ -140,9 +124,9 @@ pub(super) fn world_input(
         return;
     }
     if mouse.just_pressed(MouseButton::Right) {
-        if matches!(hud.tool, Tool::Dam | Tool::Canal) && hud.corners.len() > usize::from(hud.extending.is_some()) {
+        if hud.tool.is_line() && hud.corners.len() > usize::from(hud.extending.is_some()) {
             hud.corners.pop();
-            hud.line = if hud.tool == Tool::Canal { sim::sandbox::canal_line(&hud.corners) } else { sim::sandbox::line(&hud.corners) };
+            hud.line = if hud.tool.is_line_excavation() { sim::canals::canal_line(&hud.corners) } else { sim::dams::line(&hud.corners) };
             return;
         }
         if hud.tool != Tool::None {
@@ -183,7 +167,7 @@ pub(super) fn world_input(
                 if mouse.pressed(MouseButton::Left) && moved {
                     hud.grab = None;
                     hud.box_from = None;
-                    hud.set_tool(if sim::canals::canal(&sim.0, id).is_some() { Tool::Canal } else { Tool::Dam });
+                    hud.set_tool(sim.0.buildings.building(id).map_or_else(|| Tool::Place(BuildingKind::dam()), |b| Tool::Place(b.kind)));
                     hud.extending = Some(id);
                     hud.corners = vec![end];
                     hud.drag_from = Some(end);
@@ -229,71 +213,74 @@ pub(super) fn world_input(
             }
         }
         Tool::Opening(_, _) => {}
-        Tool::Building(_) | Tool::Dam | Tool::Canal | Tool::Basin | Tool::Field(_) if mouse.just_pressed(MouseButton::Left) && !sim.0.fog.explored(cell) => {
+        Tool::Place(_) | Tool::Field(_) if mouse.just_pressed(MouseButton::Left) && !sim.0.fog.explored(cell) => {
             hud.refuse("Unexplored");
         }
-        Tool::Basin => {
-            if mouse.just_pressed(MouseButton::Left) {
-                hud.drag_from = Some(cell);
-            } else if mouse.just_released(MouseButton::Left)
-                && let Some(a) = hud.drag_from.take()
-            {
-                let area = sim::work::Area {
-                    min: (a.0.min(cell.0), a.1.min(cell.1)),
-                    max: (a.0.max(cell.0), a.1.max(cell.1)),
-                };
-                match sim.0.apply(sim::Command::PlaceBasin { area }) {
-                    Ok(()) => {
-                        if let Some(id) = sim.0.buildings.buildings.last().map(|b| b.id) {
-                            hud.undo.push(id);
-                            hud.select(&mut sel, Selection::Site(id));
-                        }
-                        hud.finish_placement();
-                    }
-                    Err(e) => hud.refuse(sim_error(&e.to_string())),
-                }
-            }
-        }
-        Tool::Building(kind) => {
-            if mouse.just_pressed(MouseButton::Left) {
-                let p = build_logic::site_preview(&sim.0, kind, cell);
-                match build_logic::place_building(&mut sim.0, kind, p.pos) {
-                    Ok(()) => {
-                        if let Some(b) = sim.0.buildings.buildings.last() {
-                            let id = b.id;
-                            hud.undo.push(id);
-                            if !shift {
-                                hud.frame_req = Some(cell_world(&sim.0.height, b.centre()));
+        Tool::Place(kind) => match kind.placement() {
+            sim::content::Placement::Rect => {
+                if mouse.just_pressed(MouseButton::Left) {
+                    hud.drag_from = Some(cell);
+                } else if mouse.just_released(MouseButton::Left)
+                    && let Some(a) = hud.drag_from.take()
+                {
+                    let area = sim::work::Area {
+                        min: (a.0.min(cell.0), a.1.min(cell.1)),
+                        max: (a.0.max(cell.0), a.1.max(cell.1)),
+                    };
+                    match sim.0.apply(sim::Command::PlaceArea { kind, area }) {
+                        Ok(()) => {
+                            if let Some(id) = sim.0.buildings.buildings.last().map(|b| b.id) {
+                                hud.undo.push(id);
                                 hud.select(&mut sel, Selection::Site(id));
                             }
-                        }
-                        if !shift {
                             hud.finish_placement();
                         }
-                        hud.swallow_click();
+                        Err(e) => hud.refuse(sim_error(&e.to_string())),
                     }
-                    Err(w) => hud.say(Some((Icon::Cross, BAD)), Some((building_icon(kind), INK)), w),
                 }
             }
-        }
-        Tool::Dam | Tool::Canal => {
-            if mouse.just_pressed(MouseButton::Left) {
-                if hud.corners.is_empty() {
+            sim::content::Placement::Site => {
+                if mouse.just_pressed(MouseButton::Left) {
+                    let p = build_logic::site_preview(&sim.0, kind, cell);
+                    match build_logic::place_building(&mut sim.0, kind, p.pos) {
+                        Ok(()) => {
+                            if let Some(b) = sim.0.buildings.buildings.last() {
+                                let id = b.id;
+                                hud.undo.push(id);
+                                if !shift {
+                                    hud.frame_req = Some(cell_world(&sim.0.height, b.centre()));
+                                    hud.select(&mut sel, Selection::Site(id));
+                                }
+                            }
+                            if !shift {
+                                hud.finish_placement();
+                            }
+                            hud.swallow_click();
+                        }
+                        Err(w) => hud.say(Some((Icon::Cross, BAD)), Some((building_icon(kind), INK)), w),
+                    }
+                }
+            }
+            sim::content::Placement::Line => {
+                if mouse.just_pressed(MouseButton::Left) {
+                    if hud.corners.is_empty() {
+                        hud.corners.push(cell);
+                    }
+                    hud.drag_from = Some(cell);
+                } else if mouse.just_released(MouseButton::Left) && hud.drag_from.take().is_some() && hud.corners.last() != Some(&cell) {
                     hud.corners.push(cell);
                 }
-                hud.drag_from = Some(cell);
-            } else if mouse.just_released(MouseButton::Left) && hud.drag_from.take().is_some() && hud.corners.last() != Some(&cell) {
-                hud.corners.push(cell);
+                let mut live = hud.corners.clone();
+                if hud.drag_from.is_some() && live.last() != Some(&cell) {
+                    live.push(cell);
+                }
+                let line = if hud.tool.is_line_excavation() { sim::canals::canal_line(&live) } else { sim::dams::line(&live) };
+                if line != hud.line {
+                    hud.line = line;
+                }
             }
-            let mut live = hud.corners.clone();
-            if hud.drag_from.is_some() && live.last() != Some(&cell) {
-                live.push(cell);
-            }
-            let line = if hud.tool == Tool::Canal { sim::sandbox::canal_line(&live) } else { sim::sandbox::line(&live) };
-            if line != hud.line {
-                hud.line = line;
-            }
-        }
+            sim::content::Placement::Field => {}
+        },
         Tool::Field(species) => {
             if mouse.just_pressed(MouseButton::Left) {
                 hud.drag_from = Some(cell);
@@ -403,7 +390,9 @@ pub(super) fn follow_beaver(hud: Res<HudState>, sim: Res<Sim>, mut flow: ResMut<
 }
 
 fn on_line(s: &sim::SimState, id: BuildingId, cell: Cell) -> bool {
-    sim::dams::dam(s, id).is_some_and(|d| d.line().any(|c| c.cell == cell)) || sim::canals::canal(s, id).is_some_and(|k| k.cells.iter().any(|c| c.cell == cell))
+    sim::dams::dam(s, id).is_some_and(|d| d.line().any(|c| c.cell == cell))
+        || s.buildings.building(id).filter(|b| b.kind.excavation().is_some_and(|e| e.shape == sim::content::DigShape::Line))
+            .and_then(|b| b.canal.as_deref()).is_some_and(|k| k.cells.iter().any(|c| c.cell == cell))
 }
 
 fn dam_end_near(s: &sim::SimState, sel: Selection, thing: Selection, cell: Cell) -> Option<(BuildingId, Cell)> {
@@ -416,7 +405,10 @@ fn dam_end_near(s: &sim::SimState, sel: Selection, thing: Selection, cell: Cell)
         _ => None,
     };
     [under, selected].into_iter().flatten().find_map(|id| {
-        if let Some(k) = sim::canals::canal(s, id) {
+        if let Some(b) = s.buildings.building(id)
+            && b.kind.excavation().is_some_and(|e| e.grow.contains(&sim::CanalGrowth::Extend))
+            && let Some(k) = b.canal.as_deref()
+        {
             let near = k.cells.iter().any(|c| c.cell.0.abs_diff(cell.0).max(c.cell.1.abs_diff(cell.1)) <= 1);
             return near.then(|| (id, k.end()));
         }

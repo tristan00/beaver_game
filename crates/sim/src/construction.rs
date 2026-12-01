@@ -18,16 +18,12 @@ impl SimState {
         b.is_complete()
             && (b.dam.is_none() || !crate::dams::has_work_for(self, b.id, false))
             && b.canal.as_deref().is_none_or(|k| k.cells.iter().all(|c| c.done))
-            && b.basin.as_deref().is_none_or(|k| k.cells.iter().all(|c| c.done))
     }
 
     pub fn check_site(&self, kind: buildings::BuildingKind, pos: water::Cell) -> Result<(), buildings::BuildError> {
         use buildings::BuildError;
         self.unlocked(kind)?;
         let cells = buildings::Buildings::footprint(kind, pos);
-        if self.work.supplies.is_some_and(|pile| cells.contains(&pile)) {
-            return Err(BuildError::SupplyPile);
-        }
         if cells.iter().any(|&(x, y)| x < self.fog.size && y < self.fog.size && !self.fog.explored((x, y))) {
             return Err(BuildError::Unexplored);
         }
@@ -39,17 +35,12 @@ impl SimState {
     }
 
     pub fn place_site(&mut self, kind: buildings::BuildingKind, pos: (usize, usize)) -> Result<buildings::BuildingId, SimError> {
-        if kind.is_dam() {
-            return crate::dams::place(self, &[pos]);
-        }
-        if kind.is_canal() {
-            return Err(SimError::InvalidCommand("draw a canal from water onto land".into()));
-        }
-        if kind.is_basin() {
-            return Err(SimError::InvalidCommand("drag an area on land to dig a pond".into()));
-        }
-        if kind.is_field() {
-            return Err(SimError::InvalidCommand("pick a species to place a field".into()));
+        match kind.placement() {
+            crate::content::Placement::Line if kind.is_dam() => return crate::dams::place(self, &[pos]),
+            crate::content::Placement::Line => return Err(SimError::InvalidCommand("draw a canal from water onto land".into())),
+            crate::content::Placement::Rect => return Err(SimError::InvalidCommand("drag an area on land to dig".into())),
+            crate::content::Placement::Field => return Err(SimError::InvalidCommand("pick a species to place a field".into())),
+            crate::content::Placement::Site => {}
         }
         self.check_site(kind, pos).map_err(|e| SimError::InvalidCommand(e.to_string()))?;
         let terrain = buildings::Terrain { depth: &self.water.depth };
@@ -65,13 +56,9 @@ impl SimState {
         Ok(id)
     }
 
-    pub fn has_building(&self, kind: buildings::BuildingKind) -> bool {
-        self.buildings.buildings.iter().any(|b| b.kind == kind && b.is_complete())
-    }
-
     pub fn cancel_site(&mut self, id: buildings::BuildingId) -> Result<Vec<buildings::Amount>, SimError> {
         let b = self.buildings.building(id).ok_or_else(|| SimError::InvalidCommand(format!("no building {}", id.0)))?;
-        let (kind, pos, complete, works) = (b.kind, b.pos, b.is_complete(), b.dam.is_some() || b.canal.is_some() || b.basin.is_some());
+        let (kind, pos, complete, works) = (b.kind, b.pos, b.is_complete(), b.dam.is_some() || b.canal.is_some());
         if self.maintenance.jobs.contains_key(&id) {
             maintenance::cancel(self, id)?;
         }
@@ -158,7 +145,6 @@ impl SimState {
         }
         if wrecked {
             self.buildings.wrecked.insert(id);
-            crate::trace::event(format!("BUILDING_WRECKED {} id={} kind={kind:?}", crate::trace::sim_stamp(), id.0));
         }
     }
 
@@ -185,50 +171,4 @@ impl SimState {
     }
 }
 
-use crate::buildings::{BuildingId, BuildingKind};
-use crate::water::Cell;
-use crate::Command;
 
-pub fn place_best(s: &mut SimState, kind: BuildingKind, around: Cell, keep_clear: &[Cell]) -> Result<BuildingId, String> {
-    place_ring(s, kind, around, 2..=29, keep_clear)
-}
-
-fn place_ring(s: &mut SimState, kind: BuildingKind, around: Cell, radii: std::ops::RangeInclusive<usize>, keep_clear: &[Cell]) -> Result<BuildingId, String> {
-    let walker = s.colony.beavers.iter().find(|b| b.stage == crate::colony::Stage::Adult).map(|b| b.id);
-    let from = walker.and_then(|w| s.agents.get(w)).map(|a| a.cell);
-    let mut last = String::from("no cell tried");
-    for r in radii {
-        for y in around.1.saturating_sub(r)..=around.1 + r {
-            for x in around.0.saturating_sub(r)..=around.0 + r {
-                if x.abs_diff(around.0).max(y.abs_diff(around.1)) != r {
-                    continue;
-                }
-                if let Err(e) = s.check_site(kind, (x, y)) {
-                    last = e.to_string();
-                    continue;
-                }
-                if crate::buildings::Buildings::footprint(kind, (x, y)).iter().any(|c| keep_clear.contains(c)) {
-                    last = "on the planned dam".into();
-                    continue;
-                }
-                if let (Some(w), Some(f)) = (walker, from) {
-                    if s.nav.find_path(w, f, crate::nav::Goal::Beside((x, y))).is_none() {
-                        last = "unreachable".into();
-                        continue;
-                    }
-                }
-                s.apply(Command::PlaceSite { kind, pos: (x, y) }).map_err(|e| e.to_string())?;
-                let id = s.buildings.buildings.last().map(|b| b.id).ok_or("placed nothing")?;
-                if let (Some(w), Some(f), Some(pile)) = (walker, from, s.work.supplies) {
-                    if s.nav.find_path(w, f, crate::nav::Goal::Beside(pile)).is_none() {
-                        let _ = s.apply(Command::CancelSite { building: id });
-                        last = "would wall the family in".into();
-                        continue;
-                    }
-                }
-                return Ok(id);
-            }
-        }
-    }
-    Err(last)
-}

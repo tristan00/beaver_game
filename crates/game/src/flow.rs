@@ -102,7 +102,6 @@ fn ray_level(origin: Vec3, dir: Vec3, h: &HeightGrid, level: impl Fn(f32, f32) -
     let dir = dir.try_normalize()?;
     let (w, d) = (h.width() as f32, h.height() as f32);
     let max_t = 4000.0;
-    let step = 0.5;
     let inside = |p: Vec3| {
         let (cx, cy) = world_cell(h, p);
         cx >= -0.5 && cy >= -0.5 && cx <= w - 0.5 && cy <= d - 0.5
@@ -130,35 +129,15 @@ fn ray_level(origin: Vec3, dir: Vec3, h: &HeightGrid, level: impl Fn(f32, f32) -
             return Some((cell, hit, hi));
         }
         prev_t = t;
-        t += step;
+        t += 0.5 + (t * 0.015).min(3.5);
     }
     None
 }
 
-pub use sim::site::{can_settle, score as site_hint, SettleError};
-
 #[derive(Resource, Default)]
 pub struct Flow {
     pub focus: Option<Vec3>,
-    pub arrive_left: f32,
     pub welcome: bool,
-}
-
-pub fn settle(sim: &mut sim::SimState, flow: &mut Flow, cell: Cell) -> Result<(), String> {
-    if sim.is_running() {
-        return Err("The colony can only be founded while choosing the settling place".into());
-    }
-    can_settle(sim, cell).map_err(|e| format!("{e:?}"))?;
-    sim.apply(sim::Command::Settle { cell }).map_err(|e| e.to_string())?;
-    after_settle(sim, flow, cell);
-    flow.welcome = true;
-    Ok(())
-}
-
-pub fn after_settle(sim: &sim::SimState, flow: &mut Flow, cell: Cell) {
-    let pos = (cell.0 as f32 + 0.5, cell.1 as f32 + 0.5);
-    flow.arrive_left = 3.0;
-    flow.focus = Some(cell_world(&sim.height, family_centre(sim).unwrap_or(pos)));
 }
 
 pub struct FlowPlugin;
@@ -201,6 +180,7 @@ fn watch_collapse(mut sim: ResMut<Sim>, mut notices: ResMut<crate::hud::Notices>
             E::Born { id, .. } => notices.push_at(vec![(Icon::Kit, GOOD)], format!("{} born", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
             E::Matured { id, stage: sim::colony::Stage::Adult } => notices.push_at(vec![(Icon::Adult, INK)], format!("{} grown", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
             E::Departed { id } => notices.push_at(vec![(Icon::Beaver, MUTED), (Icon::Back, MUTED)], format!("{} left", name_of(&names, s, *id)), now, None),
+            E::Dispersed { id } => notices.push_at(vec![(Icon::Beaver, MUTED), (Icon::Back, MUTED)], format!("{} left · no free lodge", name_of(&names, s, *id)), now, None),
             E::Immigrated { id } => notices.push_at(vec![(Icon::Beaver, GOOD), (Icon::Plus, GOOD)], format!("{} joined", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
             E::LeftHome { id, .. } => notices.push_at(vec![(Icon::Adult, INK), (Icon::Home, INK)], format!("{} moved out", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
             E::Epithet { id } => {
@@ -213,6 +193,9 @@ fn watch_collapse(mut sim: ResMut<Sim>, mut notices: ResMut<crate::hud::Notices>
                 let name = s.colony.family(*family).map(|f| f.name.clone()).unwrap_or_default();
                 notices.push_at(vec![(Icon::Home, GOOD)], format!("{name} family"), now, Some(NoticeAt::Beaver(*a)));
             }
+            E::PondSettled { dam, name } => {
+                notices.push_at(vec![(Icon::Pond, GOOD)], format!("{name} settled"), now, Some(NoticeAt::Pond(sim::ponds::PondId::of_dam(*dam))));
+            }
             _ => {}
         }
     }
@@ -222,24 +205,17 @@ fn watch_collapse(mut sim: ResMut<Sim>, mut notices: ResMut<crate::hud::Notices>
 }
 
 fn ease_camera(time: Res<Time>, mut flow: ResMut<Flow>, mut orbit: ResMut<OrbitCamera>) {
-    if flow.arrive_left > 0.0 {
-        flow.arrive_left = (flow.arrive_left - time.delta_secs().min(0.1)).max(0.0);
-    }
     let Some(f) = flow.focus else { return };
-    let arriving = flow.arrive_left > 0.0;
-    let (next, arrived) = ease_step(*orbit, f, (time.delta_secs() * 2.5).min(1.0), arriving);
+    let (next, arrived) = ease_step(*orbit, f, (time.delta_secs() * 2.5).min(1.0));
     if arrived {
         flow.focus = None;
     }
     *orbit = next;
 }
 
-pub fn ease_step(orbit: OrbitCamera, focus: Vec3, k: f32, settled: bool) -> (OrbitCamera, bool) {
+pub fn ease_step(orbit: OrbitCamera, focus: Vec3, k: f32) -> (OrbitCamera, bool) {
     let mut next = orbit;
     next.target = orbit.target.lerp(focus, k);
-    if settled {
-        next.distance += (38.0 - next.distance) * k;
-    }
     let arrived = next.target.distance(focus) < 0.05;
     if arrived {
         next.target = focus;

@@ -51,7 +51,7 @@ pub struct Record {
 
 fn waterworks_materials() -> Vec<Good> {
     let w = &crate::content::content().works;
-    let all = BuildingKind::dam().spec().cost.iter().chain(&BuildingKind::canal().spec().cost).chain(&w.gate).chain(&w.lock);
+    let all = BuildingKind::all().filter(|k| k.is_waterworks()).flat_map(|k| &k.spec().cost).chain(&w.gate).chain(&w.lock);
     Good::all().filter(|g| all.clone().any(|c| c.0 == *g)).collect()
 }
 
@@ -191,7 +191,9 @@ fn tier3_candidates(sim: &SimState, b: &Beaver, r: &Record) -> Vec<(f32, Epithet
     for (dam, w) in r.works.iter().filter(|(_, w)| w.kind == Some(BuildingKind::dam())) {
         let total = sim.deeds.dam_loads.get(dam).copied().unwrap_or(0).max(1);
         let pond = sim.buildings.building(*dam).and_then(|x| x.dam.as_deref()?.pond.as_ref()).map_or(0, |p| p.area);
-        if let Some(name) = crate::names::pond_name(sim, *dam).filter(|_| w.loads * 2 >= total && pond >= KEEPER_POND_CELLS as usize) {
+        let pname = crate::names::pond_name(sim, *dam)
+            .or_else(|| crate::ponds::pond_of_building(sim, *dam).dam().and_then(|d| crate::names::pond_name(sim, d)));
+        if let Some(name) = pname.filter(|_| w.loads * 2 >= total && pond >= KEEPER_POND_CELLS as usize) {
             add(w.loads as f32, KEEPER_LOADS_MARK, EpithetKind::Pondmaker, vec![format!("the Keeper of {name}")]);
         }
     }
@@ -208,7 +210,8 @@ fn tier3_candidates(sim: &SimState, b: &Beaver, r: &Record) -> Vec<(f32, Epithet
     if let Some((p, f)) = r.harvested.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
         add(*f, PLANT_FOOD_MARK, EpithetKind::Provider, pool_words(&format!("deed/plant/{p:?}")));
     }
-    add(r.carried_to(&waterworks_materials(), &[BuildingKind::dam(), BuildingKind::canal()]), TO_DAMS_MARK, EpithetKind::Provider, pool_words("deed/to_dams"));
+    let ww: Vec<BuildingKind> = BuildingKind::all().filter(|k| k.is_waterworks()).collect();
+    add(r.carried_to(&waterworks_materials(), &ww), TO_DAMS_MARK, EpithetKind::Provider, pool_words("deed/to_dams"));
     add(r.carried_to(&[Good::food()], &BuildingKind::all().filter(|k| crate::agents::accepts(*k, Good::food())).collect::<Vec<_>>()), TO_CACHE_MARK, EpithetKind::Provider, pool_words("deed/to_cache"));
     add(r.rafted_total(), RAFTED_MARK, EpithetKind::Rivermaster, pool_words("deed/rafted"));
     add(r.swum, SWUM_MARK, EpithetKind::Rivermaster, pool_words("deed/swum"));

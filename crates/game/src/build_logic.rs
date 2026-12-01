@@ -43,7 +43,7 @@ pub fn check_dam(sim: &SimState, cells: &[Cell]) -> Result<(), Option<(crate::ic
     use crate::icons::Icon;
     if cells.is_empty() { return Err(None); }
     if cells.iter().any(|&(x, y)| !sim.water.depth.in_bounds(x, y)) { return Err(Some((Icon::Cross, "Outside the map".into()))); }
-    if !sim.sandbox && !sim::dams::line_crosses_water(sim, cells) { return Err(Some((Icon::Drop, "Must cross water".into()))); }
+    if !sim::dams::line_crosses_water(sim, cells) { return Err(Some((Icon::Drop, "Must cross water".into()))); }
     sim::dams::check_line(sim, cells).map_err(|m| Some((Icon::Cross, sentence(&m))))
 }
 

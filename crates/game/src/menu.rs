@@ -5,7 +5,7 @@ use crate::flow::{Flow, Selection};
 use crate::hud::{self, MenuOpen, ACCENT, BAD, BARK, FAINT, GOOD, INK, MUTED, PANEL, WARN};
 use crate::icons::{icon_node, Icon, Icons};
 use crate::sim_driver::SimClock;
-use crate::state::{CurrentMap, MapChoice, Sim, StartCamp};
+use crate::state::{CurrentMap, MapChoice, Sim};
 use bevy::app::AppExit;
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
@@ -22,7 +22,6 @@ pub struct Menu {
     was_paused: bool,
     pub map: MapChoice,
     pub ui_scale: f32,
-    pub water: sim::water::EngineKind,
     pub fullscreen: bool,
     pub vsync: bool,
     pub edge_pan: bool,
@@ -37,7 +36,7 @@ pub struct Menu {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SaveNote { Saving, Saved, Failed(String) }
 
-type LoadedValley = Result<(sim::SimState, Option<sim::water::Cell>), String>;
+type LoadedValley = Result<sim::SimState, String>;
 
 #[derive(Resource)]
 struct PendingValley {
@@ -49,7 +48,7 @@ struct PendingValley {
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 enum MenuAction {
     NewGame, OpenLoad, LoadSave(usize), Save, MapPrev, MapNext, OpenSettings, Back,
-    Resume, Restart, ToTitle, Quit, Scale(f32), Water(sim::water::EngineKind),
+    Resume, Restart, ToTitle, Quit, Scale(f32),
     Fahrenheit(bool), DevSpeed(bool), Fullscreen(bool), Vsync(bool), EdgePan(bool), PanSpeed(f32),
     Volume(crate::audio::Channel, f32), Ask(Ask), Confirm(bool),
 }
@@ -69,19 +68,13 @@ const LEVELS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
         let cli = app.world().resource::<Cli>().clone();
-        let forced = std::env::var("BC_MENU").ok();
-        let benchmarking = std::env::var_os("BC_PERF").is_some() && (std::env::var_os("BC_SPEED").is_some() || std::env::var_os("BC_REPORT_BENCH").is_some());
-        let scripted = cli.colony_script.is_some() || cli.sandbox || cli.load.is_some() || (benchmarking && std::env::var_os("BC_SETTLE").is_some()) || (cli.screenshot.is_some() && forced.is_none());
-        let first = match forced.as_deref() { Some("pause") => Some(Screen::Pause), Some("settings") => Some(Screen::Settings), _ if scripted => None, _ => Some(Screen::Start) };
+        let first = if cli.load.is_some() { None } else { Some(Screen::Start) };
         let prefs = load_prefs();
-        if std::env::var_os("BC_WATER_ENGINE").is_none() {
-            sim::water::set_default_engine(prefs.water);
-        }
         let map = app.world().resource::<CurrentMap>().0.clone();
         app.insert_resource(crate::input::CameraSettings { edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed })
             .insert_resource(Menu {
                 screen: first, back_to: if first == Some(Screen::Pause) { Screen::Pause } else { Screen::Start }, was_paused: true,
-                map, ui_scale: prefs.ui_scale, water: sim::water::EngineKind::from_env(),
+                map, ui_scale: prefs.ui_scale,
                 fullscreen: prefs.fullscreen, vsync: prefs.vsync, edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed,
                 confirm: None, loading: false, load_error: None, saves: Vec::new(), saved: None,
             })
@@ -91,9 +84,9 @@ impl Plugin for MenuPlugin {
     }
 }
 
-fn apply_window_prefs(cli: Res<crate::cli::Cli>, menu: Res<Menu>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+fn apply_window_prefs(menu: Res<Menu>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
     let Ok(mut w) = windows.single_mut() else { return };
-    if !cli.is_automated() && std::env::var_os("BEAVER_WINDOW").is_none() && !menu.fullscreen {
+    if !menu.fullscreen {
         w.mode = WindowMode::Windowed;
     }
     w.present_mode = if menu.vsync { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync };
@@ -128,10 +121,9 @@ fn menu_keys(
 #[allow(clippy::too_many_arguments)]
 fn menu_actions(
     mut commands: Commands, q: Query<(&Interaction, &MenuAction), Changed<Interaction>>, mut menu: ResMut<Menu>,
-    mut sim: ResMut<Sim>, current: Res<CurrentMap>, start: Res<StartCamp>, mut flow: ResMut<Flow>,
+    sim: Res<Sim>, current: Res<CurrentMap>, mut flow: ResMut<Flow>,
     mut clock: ResMut<SimClock>, mut orbit: ResMut<OrbitCamera>, mut sel: ResMut<Selection>,
     mut exit: MessageWriter<AppExit>, mut save: ResMut<crate::savegame::SaveRequest>,
-    sim_thread: Option<Res<crate::sim_driver::SimulationThread>>,
     mut cam_cfg: ResMut<crate::input::CameraSettings>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
@@ -146,18 +138,14 @@ fn menu_actions(
         other => other,
     }).collect();
     for a in pressed {
-        if sim::trace::enabled() { sim::trace::event(format!("MENU_ACTION {a:?}")); }
         match a {
             MenuAction::NewGame | MenuAction::Restart => {
                 if current.0 == menu.map && sim.0.time_days == 0.0 && a == MenuAction::NewGame {
-                    if let Err(error) = crate::startflow::begin_play(&mut sim.0, &mut flow, &mut clock, &mut orbit, &mut sel, start.0) {
-                        menu.load_error = Some(error);
-                        continue;
-                    }
+                    crate::startflow::begin_play(&sim.0, &mut flow, &mut clock, &mut orbit, &mut sel);
                     (clock.paused, menu.load_error, menu.screen) = (true, None, None);
                 } else {
                     let map = if a == MenuAction::Restart { current.0.clone() } else { menu.map.clone() };
-                    spawn_valley_build(&mut commands, map, sim.0.sandbox, false);
+                    spawn_valley_build(&mut commands, map, false);
                     (menu.loading, menu.load_error, clock.paused) = (true, None, true);
                     continue;
                 }
@@ -173,7 +161,7 @@ fn menu_actions(
                 let options = MapChoice::menu();
                 let (i, n) = (options.iter().position(|o| *o == menu.map).unwrap_or(0), options.len());
                 menu.map = options[if a == MenuAction::MapNext { (i + 1) % n } else { (i + n - 1) % n }].clone();
-                if menu.screen == Some(Screen::Start) && menu.map != current.0 { spawn_valley_build(&mut commands, menu.map.clone(), sim.0.sandbox, true); }
+                if menu.screen == Some(Screen::Start) && menu.map != current.0 { spawn_valley_build(&mut commands, menu.map.clone(), true); }
             }
             MenuAction::OpenSettings => { menu.back_to = menu.screen.unwrap_or(Screen::Pause); menu.screen = Some(Screen::Settings); }
             MenuAction::Back => menu.screen = Some(menu.back_to),
@@ -196,13 +184,6 @@ fn menu_actions(
             MenuAction::EdgePan(on) => { menu.edge_pan = on; cam_cfg.edge_pan = on; save_prefs(&menu); }
             MenuAction::PanSpeed(s) => { menu.pan_speed = s; cam_cfg.pan_speed = s; save_prefs(&menu); }
             MenuAction::Volume(ch, v) => commands.queue(move |w: &mut World| { if let Some(mut vols) = w.get_resource_mut::<crate::audio::AudioVolumes>() { vols.set(ch, v); } }),
-            MenuAction::Water(kind) => {
-                menu.water = kind;
-                sim::water::set_default_engine(kind);
-                sim.0.water.set_engine(kind);
-                if let Some(t) = &sim_thread { t.set_water_engine(kind); }
-                save_prefs(&menu);
-            }
             MenuAction::Ask(_) => menu.confirm = Some(a),
             MenuAction::Confirm(_) => {}
         }
@@ -212,11 +193,11 @@ fn menu_actions(
     }
 }
 
-fn spawn_valley_build(commands: &mut Commands, map: MapChoice, sandbox: bool, preview: bool) {
+fn spawn_valley_build(commands: &mut Commands, map: MapChoice, preview: bool) {
     let (send, receive) = std::sync::mpsc::channel();
     let build_map = map.clone();
     std::thread::spawn(move || {
-        let _ = send.send(if sandbox { build_map.sandbox().map(|s| (s, None)) } else { build_map.build().map(|(s, d)| (s, Some(d))) });
+        let _ = send.send(build_map.build());
     });
     commands.insert_resource(PendingValley { map, preview, result: std::sync::Mutex::new(receive) });
 }
@@ -226,10 +207,7 @@ fn start_load(commands: &mut Commands, menu: &mut Menu, clock: &mut SimClock, pa
     let map = match sim::save::peek(&path) { Ok(h) => crate::savegame::map_from(&h.map), Err(e) => { menu.load_error = Some(e); return; } };
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = send.send(sim::save::load(&path).map(|(h, s)| {
-            sim::trace::event(format!("LOADED path={} day={:.2} map={} saved_by={}", path.display(), h.day, h.map, h.version));
-            (s, None)
-        }));
+        let _ = send.send(sim::save::load(&path).map(|(_, s)| s));
     });
     commands.insert_resource(PendingValley { map, preview: false, result: std::sync::Mutex::new(receive) });
     (menu.loading, menu.load_error, clock.paused) = (true, None, true);
@@ -244,7 +222,7 @@ fn load_keys(keys: Res<ButtonInput<KeyCode>>, mut commands: Commands, mut menu: 
 #[allow(clippy::too_many_arguments)]
 fn finish_loading(
     pending: Option<Res<PendingValley>>, mut commands: Commands, mut menu: ResMut<Menu>, mut sim: ResMut<Sim>,
-    mut start: ResMut<StartCamp>, mut current: ResMut<CurrentMap>, mut flow: ResMut<Flow>,
+    mut current: ResMut<CurrentMap>, mut flow: ResMut<Flow>,
     mut clock: ResMut<SimClock>, mut orbit: ResMut<OrbitCamera>, mut sel: ResMut<Selection>,
 ) {
     let Some(pending) = pending else { return };
@@ -256,8 +234,8 @@ fn finish_loading(
     if pending.preview {
         if pending.map == menu.map && menu.screen == Some(Screen::Start) {
             match result {
-                Ok((state, camp)) => {
-                    crate::startflow::install_preview(state, camp, &mut sim, &mut start, &mut flow, &mut clock, &mut orbit, &mut sel);
+                Ok(state) => {
+                    crate::startflow::install_valley(state, true, &mut sim, &mut flow, &mut clock, &mut orbit, &mut sel);
                     current.0 = pending.map.clone();
                     commands.queue(hud::reset_for_new_game);
                 }
@@ -266,8 +244,13 @@ fn finish_loading(
         }
     } else {
         menu.loading = false;
-        match result.and_then(|(state, camp)| crate::startflow::install_game(state, camp, &mut sim, &mut start, &mut flow, &mut clock, &mut orbit, &mut sel)) {
-            Ok(()) => { current.0 = pending.map.clone(); (menu.screen, clock.paused) = (None, true); commands.queue(hud::reset_for_new_game); }
+        match result {
+            Ok(state) => {
+                crate::startflow::install_valley(state, false, &mut sim, &mut flow, &mut clock, &mut orbit, &mut sel);
+                current.0 = pending.map.clone();
+                (menu.screen, clock.paused) = (None, true);
+                commands.queue(hud::reset_for_new_game);
+            }
             Err(error) => menu.load_error = Some(error),
         }
     }
@@ -352,9 +335,7 @@ fn start_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons) {
         button(r, "<", MenuAction::MapPrev, FAINT, false);
         r.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, flex_grow: 1.0, ..default() }).with_children(|c| {
             hud::bold(c, menu.map.label().split(',').next().unwrap_or(""), 14.0, INK);
-            if let MapChoice::Real(id) = &menu.map {
-                if let Some(m) = sim::maps::all().into_iter().find(|m| &m.id == id) { hud::text(c, m.place, 11.0, MUTED); }
-            }
+            if let Some(m) = sim::maps::all().into_iter().find(|m| m.id == menu.map.0) { hud::text(c, m.place, 11.0, MUTED); }
         });
         button(r, ">", MenuAction::MapNext, FAINT, false);
     });
@@ -365,15 +346,13 @@ fn start_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons) {
             hud::bold(r, d.label(), 13.0, col);
         });
     }
-    if let MapChoice::Real(id) = &menu.map {
-        if let Some(s) = sim::maps::stats(id) {
-            let share = |v: f32| if v > 0.0 && v < 0.01 { "<1%".into() } else { format!("{:.0}%", v * 100.0) };
-            let mut stats = vec![(Icon::Upstream, s.streams.to_string(), "Streams flowing in"), (Icon::ViewForest, share(s.forest), "Forest"), (Icon::ViewWater, share(s.water), "Open water at the start"), (Icon::ViewElevation, format!("{:.0} m", s.relief_m), "Lowest to highest ground")];
-            if let Some(c) = &s.climate { stats.extend([(Icon::Winter, format!("{:.0} mo", c.ice_months()), "Months under ice"), (Icon::Gauge, format!("{:.0} mm", c.runoff_year_mm()), "Water the streams carry in a year")]); }
-            p.spawn(Node { flex_wrap: FlexWrap::Wrap, justify_content: JustifyContent::Center, column_gap: Val::Px(12.0), row_gap: Val::Px(4.0), ..default() }).with_children(|r| {
-                for (icon, value, name) in stats { r.spawn((hud::row(3.0), hud::hover_tip(name))).with_children(|c| { c.spawn(icon_node(icons, icon, 14.0, MUTED)); hud::text(c, value, 11.0, MUTED); }); }
-            });
-        }
+    if let Some(s) = sim::maps::stats(&menu.map.0) {
+        let share = |v: f32| if v > 0.0 && v < 0.01 { "<1%".into() } else { format!("{:.0}%", v * 100.0) };
+        let mut stats = vec![(Icon::Upstream, s.streams.to_string(), "Streams flowing in"), (Icon::ViewForest, share(s.forest), "Forest"), (Icon::ViewWater, share(s.water), "Open water at the start"), (Icon::ViewElevation, format!("{:.0} m", s.relief_m), "Lowest to highest ground")];
+        if let Some(c) = &s.climate { stats.extend([(Icon::Winter, format!("{:.0} mo", c.ice_months()), "Months under ice"), (Icon::Gauge, format!("{:.0} mm", c.runoff_year_mm()), "Water the streams carry in a year")]); }
+        p.spawn(Node { flex_wrap: FlexWrap::Wrap, justify_content: JustifyContent::Center, column_gap: Val::Px(12.0), row_gap: Val::Px(4.0), ..default() }).with_children(|r| {
+            for (icon, value, name) in stats { r.spawn((hud::row(3.0), hud::hover_tip(name))).with_children(|c| { c.spawn(icon_node(icons, icon, 14.0, MUTED)); hud::text(c, value, 11.0, MUTED); }); }
+        });
     }
     if crate::savegame::latest_save().is_some() { wide(p, "Load", MenuAction::OpenLoad, FAINT); }
     wide(p, "Settings", MenuAction::OpenSettings, FAINT);
@@ -473,14 +452,12 @@ fn settings_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons, vol
     }
     hud::bold(p, "Advanced", 12.0, MUTED);
     toggle_row(p, "Dev speed", "Off", "On", crate::sim_driver::dev_speed(), MenuAction::DevSpeed);
-    p.spawn(hud::row(6.0)).with_children(|r| for kind in sim::water::EngineKind::ALL { button(r, water_label(kind), MenuAction::Water(kind), FAINT, menu.water == kind); });
     hud::bold(p, "About", 12.0, MUTED);
     hud::text(p, "Elevation: AWS Open Data Terrain Tiles (SRTM, USGS 3DEP, NRCan CDEM, EU-DEM)", 11.0, MUTED);
 }
 
 struct Prefs {
     ui_scale: f32,
-    water: sim::water::EngineKind,
     fullscreen: bool,
     vsync: bool,
     edge_pan: bool,
@@ -490,13 +467,12 @@ struct Prefs {
 fn prefs_path() -> std::path::PathBuf { crate::savegame::save_dir().join("settings.txt") }
 
 fn load_prefs() -> Prefs {
-    let mut p = Prefs { ui_scale: 1.0, water: sim::water::DEFAULT_ENGINE, fullscreen: true, vsync: true, edge_pan: true, pan_speed: 1.0 };
+    let mut p = Prefs { ui_scale: 1.0, fullscreen: true, vsync: true, edge_pan: true, pan_speed: 1.0 };
     let Ok(text) = std::fs::read_to_string(prefs_path()) else { return p };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         match k.trim() {
             "ui_scale" => if let Ok(x) = v.trim().parse::<f32>() && SCALES.iter().any(|&s| (s - x).abs() < 0.02) { p.ui_scale = x; }
-            "water" => if let Some(w) = sim::water::EngineKind::parse(v.trim()) { p.water = w; }
             "fullscreen" => p.fullscreen = v.trim() != "off",
             "vsync" => p.vsync = v.trim() != "off",
             "edge_pan" => p.edge_pan = v.trim() != "off",
@@ -510,8 +486,8 @@ fn load_prefs() -> Prefs {
 fn save_prefs(menu: &Menu) {
     let flag = |b: bool| if b { "on" } else { "off" };
     let text = format!(
-        "ui_scale={:.2}\nwater={}\nfullscreen={}\nvsync={}\nedge_pan={}\npan_speed={:.2}\n",
-        menu.ui_scale, menu.water.name(), flag(menu.fullscreen), flag(menu.vsync), flag(menu.edge_pan), menu.pan_speed
+        "ui_scale={:.2}\nfullscreen={}\nvsync={}\nedge_pan={}\npan_speed={:.2}\n",
+        menu.ui_scale, flag(menu.fullscreen), flag(menu.vsync), flag(menu.edge_pan), menu.pan_speed
     );
     let _ = std::fs::create_dir_all(crate::savegame::save_dir());
     let _ = std::fs::write(prefs_path(), text);
@@ -536,9 +512,4 @@ fn set_fahrenheit(on: bool) {
 pub fn degrees(celsius: f32) -> String {
     let (v, u) = if fahrenheit() { (celsius * 9.0 / 5.0 + 32.0, "F") } else { (celsius, "C") };
     format!("{:.0}°{u}", v.round() + 0.0)
-}
-
-fn water_label(kind: sim::water::EngineKind) -> &'static str {
-    use sim::water::EngineKind::*;
-    match kind { Routed => "Classic", Subgrid => "Detailed", Automaton => "Cellular", Equilibrium => "Steady" }
 }

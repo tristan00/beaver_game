@@ -93,17 +93,6 @@ pub fn assign_plants(sim: &mut SimState) {
     }
 }
 
-pub fn set_flora(sim: &mut SimState, map: &str) {
-    sim.resources.flora = map.to_string();
-    let ids: Vec<_> = sim.resources.items().iter().filter(|r| r.kind.is_food_plant()).map(|r| r.id).collect();
-    for id in ids {
-        if let Ok(r) = sim.resources.get_mut(id) {
-            r.plant = None;
-        }
-    }
-    assign_plants(sim);
-}
-
 pub(crate) fn add_sprout(sim: &mut SimState, c: Cell, p: Plant) -> crate::resources::ResourceId {
     add_plant(sim, c, p, sprout_share(p), true)
 }
@@ -157,7 +146,6 @@ fn sprout_share(p: Plant) -> f32 {
 fn taken_cells(sim: &SimState) -> HashSet<Cell> {
     sim.resources.taken_cells()
         .chain(sim.buildings.buildings.iter().flat_map(|b| b.cells()))
-        .chain(sim.work.supplies)
         .collect()
 }
 
@@ -234,8 +222,6 @@ pub fn step(sim: &mut SimState, day: u64) {
         .map(|(i, _)| i)
         .collect();
     for i in drowned.into_iter().rev() {
-        let depth = sim.water.depth.get(sim.resources.items()[i].cell.0, sim.resources.items()[i].cell.1).copied().unwrap_or(0.0);
-        crate::resources::note("DROWNED", &sim.resources.items()[i], format_args!("depth={depth:.2}"));
         sim.resources.remove_at(i);
     }
     let wet: Vec<bool> = sim.resources.items().iter().map(|r| match (r.kind, r.plant) {
@@ -266,7 +252,19 @@ pub fn step(sim: &mut SimState, day: u64) {
         }
         return;
     }
-    let mut taken = taken_cells(sim);
+    let mut taken = vec![false; n * n];
+    for c in sim.resources.taken_cells() {
+        if c.0 < n && c.1 < n {
+            taken[c.1 * n + c.0] = true;
+        }
+    }
+    for b in &sim.buildings.buildings {
+        for c in b.cells() {
+            if c.0 < n && c.1 < n {
+                taken[c.1 * n + c.0] = true;
+            }
+        }
+    }
     let mut crowding = Crowding::of(sim);
     let mut new: Vec<(Cell, Plant)> = Vec::new();
     let parents: Vec<(Cell, Plant, u64)> = sim.resources.items().iter()
@@ -289,11 +287,11 @@ pub fn step(sim: &mut SimState, day: u64) {
             targets.push(((c.0 as i64 + dx) as usize, (c.1 as i64 + dy) as usize));
         }
         for t in targets {
-            if t.0 >= n || t.1 >= n || taken.contains(&t) || !suits(sim, p, t) || crowding.crowded(p, t) {
+            if t.0 >= n || t.1 >= n || taken[t.1 * n + t.0] || !suits(sim, p, t) || crowding.crowded(p, t) {
                 continue;
             }
             if p.aquatic() { crowding.water[t.1 * n + t.0] = 1; } else { crowding.land[t.1 * n + t.0] = 1; }
-            taken.insert(t);
+            taken[t.1 * n + t.0] = true;
             new.push((t, p));
         }
     }
@@ -304,25 +302,31 @@ pub fn step(sim: &mut SimState, day: u64) {
         (c.1.saturating_sub(r)..(c.1 + r + 1).min(n)).all(|y| (c.0.saturating_sub(r)..(c.0 + r + 1).min(n)).all(|x| grid[y * n + x] == 0))
     };
     for y in 0..n {
+        let row = y * n;
         for x in 0..n {
-            let c = (x, y);
-            if taken.contains(&c) {
+            let idx = row + x;
+            if taken[idx] {
                 continue;
             }
-            if draw(sim.seed, day, y * n + x + (1 << 40)) < rooting && in_still_water(sim, c) && alone(&crowding.water, c, water_reach) {
-                if let Some(p) = crate::plants::choose(flora(sim), draw(sim.seed, day, y * n + x + (1 << 41)), |p| p.aquatic() && suits(sim, p, c)) {
-                    crowding.water[y * n + x] = 1;
-                    taken.insert(c);
-                    new.push((c, p));
+            if draw(sim.seed, day, idx + (1 << 40)) < rooting {
+                let c = (x, y);
+                if in_still_water(sim, c) && alone(&crowding.water, c, water_reach) {
+                    if let Some(p) = crate::plants::choose(flora(sim), draw(sim.seed, day, idx + (1 << 41)), |p| p.aquatic() && suits(sim, p, c)) {
+                        crowding.water[idx] = 1;
+                        taken[idx] = true;
+                        new.push((c, p));
+                    }
                 }
-            } else if draw(sim.seed, day, y * n + x + (1 << 42)) < shore_root
-                && (is_shore(sim, c) || crate::forestry::moisture_at(sim, c) >= WET_MOISTURE)
-                && alone(&crowding.land, c, SEED_REACH)
-            {
-                if let Some(p) = crate::plants::choose(flora(sim), draw(sim.seed, day, y * n + x + (1 << 43)), |p| !p.aquatic() && suits(sim, p, c)) {
-                    crowding.land[y * n + x] = 1;
-                    taken.insert(c);
-                    new.push((c, p));
+            } else if draw(sim.seed, day, idx + (1 << 42)) < shore_root {
+                let c = (x, y);
+                if (is_shore(sim, c) || crate::forestry::moisture_at(sim, c) >= WET_MOISTURE)
+                    && alone(&crowding.land, c, SEED_REACH)
+                {
+                    if let Some(p) = crate::plants::choose(flora(sim), draw(sim.seed, day, idx + (1 << 43)), |p| !p.aquatic() && suits(sim, p, c)) {
+                        crowding.land[idx] = 1;
+                        taken[idx] = true;
+                        new.push((c, p));
+                    }
                 }
             }
         }

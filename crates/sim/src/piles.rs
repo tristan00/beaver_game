@@ -1,7 +1,6 @@
 include!(concat!(env!("OUT_DIR"), "/piles_constants.rs"));
 use crate::buildings::Good;
 use crate::water::Cell;
-use crate::SimState;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Pile {
@@ -73,8 +72,4 @@ impl Piles {
     pub fn spoil(&mut self, now: f64) {
         self.items.retain(|p| p.days_left(now) > 0.0);
     }
-}
-
-pub fn lying(sim: &SimState, good: Good) -> f32 {
-    sim.work.piles.items.iter().filter(|p| p.good == good).map(|p| p.amount).sum()
 }

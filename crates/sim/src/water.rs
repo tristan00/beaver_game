@@ -9,106 +9,19 @@ pub use crate::tuning::water::*;
 pub type Cell = (usize, usize);
 
 const DAY_S: f64 = 86_400.0;
-mod climate;
-mod routed;
-mod subgrid;
-mod automaton;
 pub(crate) mod equilibrium;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum EngineKind {
-    Routed,
-    Subgrid,
-    Automaton,
-    Equilibrium,
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Forcing {
+    pub rain: f32,
+    pub evaporation: f32,
+    pub inflow: f32,
 }
 
-pub const DEFAULT_ENGINE: EngineKind = EngineKind::Equilibrium;
-static CHOSEN_ENGINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-
-pub fn set_default_engine(kind: EngineKind) {
-    CHOSEN_ENGINE.store(kind as u8, std::sync::atomic::Ordering::Relaxed);
+fn forcing_at(time: f64, sky: &crate::weather::Sky) -> Forcing {
+    Forcing { rain: sky.at(time).rain, evaporation: sky.evaporation(time), inflow: sky.inflow(time) }
 }
 
-impl EngineKind {
-    pub const ALL: [EngineKind; 4] = [EngineKind::Routed, EngineKind::Subgrid, EngineKind::Automaton, EngineKind::Equilibrium];
-    pub fn from_env() -> Self {
-        if let Some(k) = std::env::var("BC_WATER_ENGINE").ok().and_then(|v| Self::parse(&v)) {
-            return k;
-        }
-        Self::ALL.get(CHOSEN_ENGINE.load(std::sync::atomic::Ordering::Relaxed) as usize).copied().unwrap_or(DEFAULT_ENGINE)
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|e| e.name() == s)
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            EngineKind::Routed => "routed",
-            EngineKind::Subgrid => "subgrid",
-            EngineKind::Automaton => "automaton",
-            EngineKind::Equilibrium => "equilibrium",
-        }
-    }
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-enum Engine {
-    Routed(routed::Flow),
-    Subgrid(subgrid::Subgrid),
-    Automaton(automaton::Automaton),
-    Equilibrium(equilibrium::Equilibrium),
-}
-
-impl Clone for Engine {
-    fn clone(&self) -> Self {
-        match self {
-            Engine::Routed(e) => Engine::Routed(e.clone()),
-            Engine::Subgrid(e) => Engine::Subgrid(e.clone()),
-            Engine::Automaton(e) => Engine::Automaton(e.clone()),
-            Engine::Equilibrium(e) => Engine::Equilibrium(e.clone()),
-        }
-    }
-    fn clone_from(&mut self, src: &Self) {
-        match (self, src) {
-            (Engine::Routed(a), Engine::Routed(b)) => a.clone_from(b),
-            (Engine::Subgrid(a), Engine::Subgrid(b)) => a.clone_from(b),
-            (Engine::Automaton(a), Engine::Automaton(b)) => a.clone_from(b),
-            (Engine::Equilibrium(a), Engine::Equilibrium(b)) => a.clone_from(b),
-            (a, b) => *a = b.clone(),
-        }
-    }
-}
-
-impl Engine {
-    fn new(kind: EngineKind) -> Self {
-        match kind {
-            EngineKind::Routed => Engine::Routed(Default::default()),
-            EngineKind::Subgrid => Engine::Subgrid(Default::default()),
-            EngineKind::Automaton => Engine::Automaton(Default::default()),
-            EngineKind::Equilibrium => Engine::Equilibrium(Default::default()),
-        }
-    }
-    fn kind(&self) -> EngineKind {
-        match self {
-            Engine::Routed(_) => EngineKind::Routed,
-            Engine::Subgrid(_) => EngineKind::Subgrid,
-            Engine::Automaton(_) => EngineKind::Automaton,
-            Engine::Equilibrium(_) => EngineKind::Equilibrium,
-        }
-    }
-}
-
-macro_rules! each_engine {
-    ($engine:expr, $e:ident => $body:expr) => {
-        match $engine {
-            Engine::Routed($e) => $body,
-            Engine::Subgrid($e) => $body,
-            Engine::Automaton($e) => $body,
-            Engine::Equilibrium($e) => $body,
-        }
-    };
-}
-pub use climate::{Forcing, Weather};
 pub use crate::calendar::Season;
 const FACE_DRY: f32 = 1.0e-4;
 const RIVERBED_WET: f32 = 0.005;
@@ -172,7 +85,6 @@ struct Told {
 }
 
 const EDGE_SLOPE_MIN: f32 = 1.0e-3;
-const MOVING: f32 = 0.02;
 
 const ICE_EVERY_DAYS: f64 = 0.25;
 const BED_EVERY_DAYS: f64 = 1.0;
@@ -215,15 +127,6 @@ pub struct Source {
     pub seasonality: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Budget {
-    pub sources: f64,
-    pub rain: f64,
-    pub edges: f64,
-    pub evaporation: f64,
-    pub seepage: f64,
-}
-
 pub fn sources_for(world: &World) -> Vec<Source> {
     world.water_inputs.iter().map(|inp| Source { x: inp.cell.0, y: inp.cell.1, rate: inp.rate, seasonality: 1.0 }).collect()
 }
@@ -258,37 +161,9 @@ pub(crate) fn ordered_f32(v: f32) -> u32 {
     if b & 0x8000_0000 == 0 { b ^ 0x8000_0000 } else { !b }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct WaterTimings {
-    pub faces_s: f64,
-    pub publish_s: f64,
-    pub upkeep_s: f64,
-    pub substeps: u64,
-    pub cell_updates: u64,
-    pub physics_s: f64,
-}
-
-impl WaterTimings {
-    pub fn total_s(&self) -> f64 {
-        self.faces_s + self.publish_s + self.upkeep_s
-    }
-    pub fn report(&self, wall_s: f64) -> String {
-        let total = self.total_s().max(1e-12);
-        format!(
-            "water {:.1} ms ({:.0}% of wall): routing {:.0}%, publish {:.0}%, upkeep {:.0}% | {} steps, {:.0} cells/step, physics x{:.0} real time",
-            total * 1e3, 100.0 * total / wall_s.max(1e-12),
-            100.0 * self.faces_s / total, 100.0 * self.publish_s / total,
-            100.0 * self.upkeep_s / total, self.substeps,
-            self.cell_updates as f64 / self.substeps.max(1) as f64, self.physics_s / total,
-        )
-    }
-
-}
-
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Water {
-    engine: Engine,
-    routed_needs_sync: bool,
+    engine: equilibrium::Equilibrium,
     pub depth: WaterGrid,
     pub ice: Grid<f32>,
     pub dam_height: Grid<f32>,
@@ -298,17 +173,13 @@ pub struct Water {
     pub gate: Grid<bool>,
     pub closed_edge: Grid<bool>,
     pub width: Grid<f32>,
-    pub channel: Grid<bool>,
     pub riverbed: Grid<f32>,
     pub discharge: Grid<f32>,
     pub velocity: Grid<(f32, f32)>,
     pub lake_level: Grid<f32>,
     pub sources: Vec<Source>,
     pub config: WaterConfig,
-    pub weather: Weather,
     pub time_days: f64,
-    pub added_volume: f64,
-    pub lost_volume: f64,
     pub cell_m: f32,
     pub physics_seconds: f64,
     pub revision: u64,
@@ -316,9 +187,6 @@ pub struct Water {
     pub(crate) topology_revision: u64,
     pub(crate) nav_cells: Vec<usize>,
     nav_marked: Vec<bool>,
-    pub steps_taken: u64,
-    pub timings: WaterTimings,
-    books: Budget,
     n: usize,
     h: Vec<f32>,
     z: Vec<f32>,
@@ -353,9 +221,121 @@ pub struct Water {
     ground_now: bool,
     #[serde(skip)]
     pub sky: crate::weather::Sky,
+    #[serde(skip)]
+    cached_forcing: Option<(u64, Forcing)>,
 }
 
-crate::grid::clone_fields!(Water { engine, routed_needs_sync, depth, ice, dam_height, dam_integrity, dam_durability, canal, gate, closed_edge, width, channel, riverbed, discharge, velocity, lake_level, sources, config, weather, time_days, added_volume, lost_volume, cell_m, physics_seconds, revision, nav_revision, topology_revision, nav_cells, nav_marked, steps_taken, timings, books, n, h, z, bed_version, qx, qy, src, source_key, source_cells, rows, topology_dirty, pub_rows, full_publish, dam_cells, ice_any, since_environment, bed_live, bed_marked, h_published, shore, told, current_cells, current_marked, ground_now, sky });
+impl Clone for Water {
+    fn clone(&self) -> Self {
+        Self {
+            engine: self.engine.clone(),
+            depth: self.depth.clone(),
+            ice: self.ice.clone(),
+            dam_height: self.dam_height.clone(),
+            dam_integrity: self.dam_integrity.clone(),
+            dam_durability: self.dam_durability.clone(),
+            canal: self.canal.clone(),
+            gate: self.gate.clone(),
+            closed_edge: self.closed_edge.clone(),
+            width: self.width.clone(),
+            riverbed: self.riverbed.clone(),
+            discharge: self.discharge.clone(),
+            velocity: self.velocity.clone(),
+            lake_level: self.lake_level.clone(),
+            sources: self.sources.clone(),
+            config: self.config.clone(),
+            time_days: self.time_days,
+            cell_m: self.cell_m,
+            physics_seconds: self.physics_seconds,
+            revision: self.revision,
+            nav_revision: self.nav_revision,
+            topology_revision: self.topology_revision,
+            nav_cells: self.nav_cells.clone(),
+            nav_marked: self.nav_marked.clone(),
+            n: self.n,
+            h: self.h.clone(),
+            z: self.z.clone(),
+            bed_version: self.bed_version,
+            qx: self.qx.clone(),
+            qy: self.qy.clone(),
+            src: self.src.clone(),
+            source_key: self.source_key,
+            source_cells: self.source_cells.clone(),
+            rows: self.rows.clone(),
+            topology_dirty: self.topology_dirty,
+            pub_rows: self.pub_rows.clone(),
+            full_publish: self.full_publish,
+            dam_cells: self.dam_cells.clone(),
+            ice_any: self.ice_any,
+            since_environment: self.since_environment,
+            bed_live: None,
+            bed_marked: Vec::new(),
+            h_published: self.h_published,
+            shore: self.shore.clone(),
+            told: Default::default(),
+            current_cells: Vec::new(),
+            current_marked: Vec::new(),
+            ground_now: self.ground_now,
+            sky: self.sky,
+            cached_forcing: self.cached_forcing,
+        }
+    }
+
+    fn clone_from(&mut self, src: &Self) {
+        self.engine.clone_from(&src.engine);
+        self.depth.clone_from(&src.depth);
+        self.ice.clone_from(&src.ice);
+        self.dam_height.clone_from(&src.dam_height);
+        self.dam_integrity.clone_from(&src.dam_integrity);
+        self.dam_durability.clone_from(&src.dam_durability);
+        self.canal.clone_from(&src.canal);
+        self.gate.clone_from(&src.gate);
+        self.closed_edge.clone_from(&src.closed_edge);
+        self.width.clone_from(&src.width);
+        self.riverbed.clone_from(&src.riverbed);
+        self.discharge.clone_from(&src.discharge);
+        self.velocity.clone_from(&src.velocity);
+        self.lake_level.clone_from(&src.lake_level);
+        self.sources.clone_from(&src.sources);
+        self.config.clone_from(&src.config);
+        self.time_days = src.time_days;
+        self.cell_m = src.cell_m;
+        self.physics_seconds = src.physics_seconds;
+        self.revision = src.revision;
+        self.nav_revision = src.nav_revision;
+        self.topology_revision = src.topology_revision;
+        self.nav_cells.clone_from(&src.nav_cells);
+        if self.nav_marked.len() != src.nav_marked.len() || !src.nav_cells.is_empty() {
+            self.nav_marked.clone_from(&src.nav_marked);
+        }
+        self.n = src.n;
+        self.h.clone_from(&src.h);
+        if self.bed_version != src.bed_version || self.z.len() != src.z.len() {
+            self.z.clone_from(&src.z);
+            self.bed_version = src.bed_version;
+        }
+        self.qx.clone_from(&src.qx);
+        self.qy.clone_from(&src.qy);
+        if self.source_key != src.source_key || self.src.len() != src.src.len() {
+            self.src.clone_from(&src.src);
+            self.source_key = src.source_key;
+        }
+        self.source_cells.clone_from(&src.source_cells);
+        self.rows.clone_from(&src.rows);
+        self.topology_dirty = src.topology_dirty;
+        self.pub_rows.clone_from(&src.pub_rows);
+        self.full_publish = src.full_publish;
+        self.dam_cells.clone_from(&src.dam_cells);
+        self.ice_any = src.ice_any;
+        self.since_environment = src.since_environment;
+        self.bed_live = None;
+        self.h_published = src.h_published;
+        self.shore.clone_from(&src.shore);
+        self.ground_now = src.ground_now;
+        self.sky = src.sky;
+        self.cached_forcing = src.cached_forcing;
+    }
+}
 
 const FORCING_EVERY_S: f64 = 300.0;
 
@@ -391,8 +371,7 @@ impl Water {
     pub fn new(size: usize) -> Self {
         let n = size;
         Self {
-            engine: Engine::new(EngineKind::from_env()),
-            routed_needs_sync: true,
+            engine: equilibrium::Equilibrium::default(),
             depth: Grid::new(size, size, 0.0),
             ice: Grid::new(size, size, 0.0),
             dam_height: Grid::new(size, size, 0.0),
@@ -402,17 +381,13 @@ impl Water {
             gate: Grid::new(size, size, false),
             closed_edge: Grid::new(size, size, false),
             width: Grid::new(size, size, 0.0),
-            channel: Grid::new(size, size, false),
             riverbed: Grid::new(size, size, 0.0),
             discharge: Grid::new(size, size, 0.0),
             velocity: Grid::new(size, size, (0.0, 0.0)),
             lake_level: Grid::new(size, size, f32::NAN),
             sources: Vec::new(),
             config: WaterConfig::default(),
-            weather: Weather::default(),
             time_days: 0.0,
-            added_volume: 0.0,
-            lost_volume: 0.0,
             cell_m: 1.0,
             physics_seconds: 0.0,
             revision: 0,
@@ -420,9 +395,6 @@ impl Water {
             topology_revision: 0,
             nav_cells: Vec::new(),
             nav_marked: vec![false;n*n],
-            steps_taken: 0,
-            timings: WaterTimings::default(),
-            books: Budget::default(),
             n,
             h: vec![0.0; n * n],
             z: vec![0.0; n * n],
@@ -448,6 +420,7 @@ impl Water {
             current_marked: Vec::new(),
             ground_now: false,
             sky: Default::default(),
+            cached_forcing: None,
         }
     }
 
@@ -482,7 +455,6 @@ impl Water {
             }
         }
         w.publish();
-        w.reset_books();
         w
     }
 
@@ -516,56 +488,25 @@ impl Water {
         }
     }
 
-    pub fn reset_books(&mut self) {
-        (self.added_volume, self.lost_volume) = (0.0, 0.0);
-        self.books = Budget::default();
-    }
-
     pub fn canonical(&mut self) {
-        if let Engine::Equilibrium(e) = &mut self.engine {
-            e.canonical();
-        }
-    }
-
-    pub fn reset_timings(&mut self) {
-        self.timings = WaterTimings::default();
+        self.engine.canonical();
     }
 
     pub fn season(&self) -> Season { Season::at(self.time_days) }
 
-    pub fn forcing(&self) -> Forcing { climate::forcing(self.time_days, self.weather, &self.sky) }
+    pub fn forcing(&self) -> Forcing { forcing_at(self.time_days, &self.sky) }
 
-    pub fn total_volume(&self) -> f64 {
-        each_engine!(&self.engine, e => e.total_volume()).unwrap_or_else(|| self.h.iter().map(|&h| h as f64).sum())
-    }
-
-    pub fn set_engine(&mut self, kind: EngineKind) {
-        if kind == self.engine.kind() {
-            return;
+    pub(crate) fn forcing_cached(&mut self) -> Forcing {
+        let bucket = (self.time_days * DAY_S / FORCING_EVERY_S).floor() as u64;
+        if let Some((b, f)) = self.cached_forcing {
+            if b == bucket {
+                return f;
+            }
         }
-        let area = (self.cell_m * self.cell_m) as f64;
-        let stored = self.total_volume();
-        let shown_m: f64 = self.h.iter().map(|&h| h as f64).sum();
-        let shown = if matches!(self.engine, Engine::Equilibrium(_)) { shown_m * area } else { shown_m };
-        let change = shown - stored;
-        if change >= 0.0 {
-            self.books.sources += change;
-            self.added_volume += change;
-        } else {
-            self.books.edges -= change;
-            self.lost_volume -= change;
-        }
-        self.engine = Engine::new(kind);
-        self.routed_needs_sync = true;
-        self.full_publish = true;
-    }
-
-    pub fn active_segments(&self) -> usize {
-        self.rows.iter().map(|r| r.len()).sum()
-    }
-
-    pub fn active_cells(&self) -> usize {
-        self.rows.iter().flatten().map(|&(a, b)| (b - a) as usize).sum()
+        let t = bucket as f64 * FORCING_EVERY_S / DAY_S;
+        let f = forcing_at(t, &self.sky);
+        self.cached_forcing = Some((bucket, f));
+        f
     }
 
     pub fn downstream(&self, x: usize, y: usize) -> Option<Cell> {
@@ -584,31 +525,6 @@ impl Water {
 
     pub fn has_dam(&self, x: usize, y: usize) -> bool {
         self.dam_height.get(x, y).is_some_and(|&h| h > 0.0)
-    }
-
-    pub fn dam_line_at(&self, seed: Cell) -> Vec<Cell> {
-        if !self.has_dam(seed.0, seed.1) {
-            return Vec::new();
-        }
-        let mut out = vec![seed];
-        let mut seen = std::collections::HashSet::from([seed]);
-        let mut i = 0;
-        while i < out.len() {
-            let (x, y) = out[i];
-            for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
-                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-                if nx < 0 || ny < 0 {
-                    continue;
-                }
-                let c = (nx as usize, ny as usize);
-                if self.has_dam(c.0, c.1) && seen.insert(c) {
-                    out.push(c);
-                }
-            }
-            i += 1;
-        }
-        out.sort();
-        out
     }
 
     pub(crate) fn check(&self, x: usize, y: usize) -> Result<usize, WaterError> {
@@ -651,33 +567,6 @@ impl Water {
             self.nav_revision = self.nav_revision.wrapping_add(1);
             self.topology_revision = self.topology_revision.wrapping_add(1);
         }
-        Ok(())
-    }
-
-    pub fn build_dam(&mut self, cells: &[Cell], height: f32) -> Result<(), WaterError> {
-        let idx = self.check_cells(cells)?;
-        Self::check_positive("dam height", height)?;
-        self.revision = self.revision.wrapping_add(1);
-        self.nav_revision = self.nav_revision.wrapping_add(1);
-        self.topology_revision = self.topology_revision.wrapping_add(1);
-        for i in idx {
-            self.dam_height[i] = height;
-            self.dam_integrity[i] = 1.0;
-        }
-        Ok(())
-    }
-
-    pub fn breach(&mut self, x: usize, y: usize) -> Result<(), WaterError> {
-        let i = self.check(x, y)?;
-        if self.dam_height.as_slice()[i] <= 0.0 {
-            return Err(WaterError::NoDam { x, y });
-        }
-        self.dam_height[i] = 0.0;
-        self.dam_integrity[i] = 0.0;
-        self.ground_now = true;
-        self.revision = self.revision.wrapping_add(1);
-        self.nav_revision = self.nav_revision.wrapping_add(1);
-        self.topology_revision = self.topology_revision.wrapping_add(1);
         Ok(())
     }
 
@@ -731,13 +620,17 @@ impl Water {
         Ok(())
     }
 
-    pub fn silt_canal(&mut self, height: &mut HeightGrid, cell: Cell, amount: f32, ground: f32) -> Result<(), WaterError> {
+    pub fn silt_canal(&mut self, height: &mut HeightGrid, cell: Cell, amount: f32, ground: f32, mark_canal: bool) -> Result<(), WaterError> {
         let i = self.check(cell.0, cell.1)?;
         Self::check_positive("silt", amount)?;
         let h = &mut height[i];
         *h = (*h + amount).min(ground);
-        if *h >= ground - 0.05 {
-            self.canal[i] = false;
+        if mark_canal {
+            if *h >= ground - 0.05 {
+                self.canal[i] = false;
+                self.bed_live = None;
+            }
+        } else {
             self.bed_live = None;
         }
         self.revision = self.revision.wrapping_add(1);
@@ -746,46 +639,21 @@ impl Water {
         Ok(())
     }
 
-    pub fn dig_canal(&mut self, height: &mut HeightGrid, cells: &[Cell], depth: f32) -> Result<(), WaterError> {
+    pub fn dig_canal(&mut self, height: &mut HeightGrid, cells: &[Cell], depth: f32, mark_canal: bool) -> Result<(), WaterError> {
         assert_eq!(height.width(), self.depth.width(), "terrain size must match water size");
         let idx = self.check_cells(cells)?;
-        Self::check_positive("canal depth", depth)?;
+        Self::check_positive("excavation depth", depth)?;
         self.revision = self.revision.wrapping_add(1);
         self.nav_revision = self.nav_revision.wrapping_add(1);
         self.topology_revision = self.topology_revision.wrapping_add(1);
         for i in idx {
             height[i] -= depth;
-            self.canal[i] = true;
+            if mark_canal {
+                self.canal[i] = true;
+            }
             self.bed_live = None;
             self.riverbed[i] = 1.0;
         }
-        Ok(())
-    }
-
-    pub fn dig_basin(&mut self, height: &mut HeightGrid, cells: &[Cell], depth: f32) -> Result<(), WaterError> {
-        assert_eq!(height.width(), self.depth.width(), "terrain size must match water size");
-        let idx = self.check_cells(cells)?;
-        Self::check_positive("basin depth", depth)?;
-        self.revision = self.revision.wrapping_add(1);
-        self.nav_revision = self.nav_revision.wrapping_add(1);
-        self.topology_revision = self.topology_revision.wrapping_add(1);
-        for i in idx {
-            height[i] -= depth;
-            self.bed_live = None;
-            self.riverbed[i] = 1.0;
-        }
-        Ok(())
-    }
-
-    pub fn silt_basin(&mut self, height: &mut HeightGrid, cell: Cell, amount: f32, ground: f32) -> Result<(), WaterError> {
-        let i = self.check(cell.0, cell.1)?;
-        Self::check_positive("silt", amount)?;
-        let h = &mut height[i];
-        *h = (*h + amount).min(ground);
-        self.bed_live = None;
-        self.revision = self.revision.wrapping_add(1);
-        self.nav_revision = self.nav_revision.wrapping_add(1);
-        self.topology_revision = self.topology_revision.wrapping_add(1);
         Ok(())
     }
 
@@ -803,10 +671,6 @@ impl Water {
     pub fn refresh(&mut self, height: &HeightGrid) {
         self.load_bed(height);
         self.publish();
-    }
-
-    pub(crate) fn take_ground(&mut self, height: &HeightGrid) {
-        self.load_bed(height);
     }
 
     fn load_bed(&mut self, height: &HeightGrid) {
@@ -829,8 +693,7 @@ impl Water {
     }
 
     fn refresh_sources(&mut self) {
-        let forcing_time = (self.time_days * DAY_S / FORCING_EVERY_S).floor() * FORCING_EVERY_S / DAY_S;
-        let inflow = climate::forcing(forcing_time, self.weather, &self.sky).inflow;
+        let inflow = self.forcing_cached().inflow;
         let mut key = inflow.to_bits() as u64;
         for s in &self.sources {
             for v in [s.x as u32, s.y as u32, s.rate.to_bits(), s.seasonality.to_bits()] {
@@ -861,78 +724,50 @@ impl Water {
     }
 
     fn step_physics(&mut self, height: &HeightGrid, dt_days: f32) {
-        let t0 = std::time::Instant::now();
         let due = self.bed_version.is_none() || self.ground_now || !dt_days.is_finite()
             || ((self.time_days + dt_days as f64) / BED_EVERY_DAYS).floor() > (self.time_days / BED_EVERY_DAYS).floor();
         if due {
-            let _p = crate::prof::scope("step/water/load bed");
             self.load_bed(height);
             self.ground_now = false;
         }
-        self.timings.upkeep_s += t0.elapsed().as_secs_f64();
         if !dt_days.is_finite() || dt_days <= 0.0 {
             self.publish();
             return;
         }
         self.run_engine(dt_days as f64 * DAY_S, true);
-        let t0 = std::time::Instant::now();
-        { let _p = crate::prof::scope("step/water/dam wear"); self.update_dams(height, dt_days); }
+        self.update_dams(height, dt_days);
         let turns = ((self.time_days / ICE_EVERY_DAYS).floor() - ((self.time_days - dt_days as f64) / ICE_EVERY_DAYS).floor()).max(0.0);
-        if turns > 0.0 {
-            let _p = crate::prof::scope("step/water/ice");
-            self.update_ice((turns * ICE_EVERY_DAYS) as f32);
-        }
-        self.timings.upkeep_s += t0.elapsed().as_secs_f64();
-        let _p = crate::prof::scope("step/water/publish grids");
+        if turns > 0.0 { self.update_ice((turns * ICE_EVERY_DAYS) as f32); }
         self.publish();
     }
 
-    fn run_engine(&mut self, seconds:f64, losses:bool) {
+    fn run_engine(&mut self, seconds: f64, losses: bool) {
         if self.topology_dirty {
             self.dam_cells = (0..self.n * self.n).filter(|&i| self.dam_height.as_slice()[i] > 0.0).map(|i| i as u32).collect();
             self.topology_dirty = false;
             self.full_publish = true;
         }
-        let kind = self.engine.kind();
-        let mut engine = std::mem::replace(&mut self.engine, Engine::new(kind));
-        each_engine!(&mut engine, flow => self.run_with(flow, seconds, losses));
-        self.engine = engine;
-    }
-}
-
-pub(crate) trait WaterEngine {
-    fn prepare(&mut self, w: &mut Water, sync: bool);
-    fn advance(&mut self, w: &mut Water, seconds: f64);
-    fn environment(&mut self, w: &mut Water, days: f64);
-    fn publish(&mut self, w: &mut Water);
-    fn total_volume(&self) -> Option<f64>;
-}
-
-impl Water {
-    fn run_with<E: WaterEngine>(&mut self, flow: &mut E, seconds: f64, losses: bool) {
-        let mut left=seconds;
-        while left>1.0e-6 {
-            let limit=if losses {900.0-self.since_environment} else {seconds};
-            let dt=if left<=limit+1.0e-3 {left} else {limit};
+        let mut flow = std::mem::take(&mut self.engine);
+        let mut left = seconds;
+        while left > 1.0e-6 {
+            let limit = if losses { 900.0 - self.since_environment } else { seconds };
+            let dt = if left <= limit + 1.0e-3 { left } else { limit };
             self.refresh_sources();
-            let started=std::time::Instant::now();
-            let sync=std::mem::take(&mut self.routed_needs_sync);
-            { let _p=crate::prof::scope("step/water/engine prepare"); flow.prepare(self,sync); }
-            { let _p=crate::prof::scope("step/water/engine advance"); flow.advance(self,dt); }
+            flow.prepare(self, false);
+            flow.advance(self, dt);
             if losses {
-                self.time_days+=dt/DAY_S;
-                self.since_environment+=dt;
-                if self.since_environment>=900.0-1.0e-3 {
-                    let _p=crate::prof::scope("step/water/engine weather");
-                    flow.environment(self,self.since_environment/DAY_S);
-                    self.since_environment=0.0;
+                self.time_days += dt / DAY_S;
+                self.since_environment += dt;
+                if self.since_environment >= 900.0 - 1.0e-3 {
+                    flow.environment(self, self.since_environment / DAY_S);
+                    self.since_environment = 0.0;
                 }
             }
-            { let _p=crate::prof::scope("step/water/engine publish"); flow.publish(self); }
-            self.h_published=false;
-            self.timings.faces_s+=started.elapsed().as_secs_f64();
-            left-=dt;
+            flow.publish(self);
+            self.h_published = false;
+            left -= dt;
         }
+        self.engine = flow;
     }
 
     fn update_riverbed(&mut self, dt: f32) {
@@ -957,7 +792,7 @@ impl Water {
             self.bed_marked.clear();
             self.bed_marked.resize(self.n * self.n, false);
             due.all();
-            for (i, bed) in self.riverbed.cells_and_marks().0.iter_mut().enumerate() {
+            for (i, bed) in self.riverbed.cells_unmarked().iter_mut().enumerate() {
                 *bed = next(*bed, canal[i], self.h[i]);
                 if !resting(*bed, canal[i], self.h[i]) {
                     live.push(i as u32);
@@ -969,11 +804,13 @@ impl Water {
         };
         if !live.is_empty() {
             let n = self.n;
-            let beds = self.riverbed.cells_and_marks().0;
+            let mut moved = false;
+            let beds = self.riverbed.cells_raw();
             live.retain(|&i| {
                 let i = i as usize;
                 let bed = next(beds[i], canal[i], self.h[i]);
                 if bed != beds[i] {
+                    moved = true;
                     due.row(i / n, crate::grid::Due::across(i % n, i % n + 1));
                 }
                 beds[i] = bed;
@@ -981,13 +818,15 @@ impl Water {
                 self.bed_marked[i] = keep;
                 keep
             });
+            if moved {
+                self.riverbed.bump_data();
+            }
         }
         self.bed_live = Some(live);
     }
 
     fn publish(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        let t0 = std::time::Instant::now();
         let n = self.n;
         if self.shore.width() != n {
             self.shore = Grid::new(n, n, 0);
@@ -1002,7 +841,7 @@ impl Water {
         }
         {
             let Self {
-                cell_m, h, qx, qy, lake_level, depth, width, discharge, velocity, channel, rows, pub_rows,
+                cell_m, h, qx, qy, depth, width, discharge, velocity, rows, pub_rows,
                 nav_revision, nav_marked, nav_cells, bed_live, bed_marked, shore, told, current_cells, current_marked, ..
             } = self;
             if current_marked.len() != n * n {
@@ -1017,79 +856,99 @@ impl Water {
             };
             let w1 = n + 1;
             let dx = *cell_m;
-            let lake = lake_level.as_slice();
             let wet = &mut told.0.wet;
-            let (depth, velocity) = (depth.cells_and_marks().0, velocity.cells_and_marks().0);
-            let (shore, shore_marks) = shore.cells_and_marks();
-            let mut edge = Edge { nav_revision, nav_marked, nav_cells, bed_live, bed_marked, shore, shore_marks };
-            let (width, discharge, channel) = (width.as_mut_slice(), discharge.as_mut_slice(), channel.as_mut_slice());
-            let whole = [(0u32, n as u32)];
-            for y in 0..n {
-                let (now, before): (&[(u32, u32)], &[(u32, u32)]) = if full {
-                    (&whole, &[])
-                } else if rows[y] == pub_rows[y] {
-                    (&rows[y], &[])
-                } else {
-                    (&rows[y], &pub_rows[y])
-                };
-                let mut across = 0u64;
-                for &(a, b) in now.iter().chain(before) {
-                    let (a, b) = (a as usize, b as usize);
-                    if a >= b {
-                        continue;
-                    }
-                    if full {
-                        across |= crate::grid::Due::across(a, b);
-                    }
-                    for x in a..b {
-                        let i = y * n + x;
-                        let h = h[i];
-                        let was = depth[i];
-                        let qxc = 0.5 * (qx[y * w1 + x] + qx[y * w1 + x + 1]);
-                        let qyc = 0.5 * (qy[y * n + x] + qy[(y + 1) * n + x]);
-                        let still = qxc.to_bits() == 0 && qyc.to_bits() == 0;
-                        if !full && was.to_bits() == h.to_bits() && still && velocity[i].0.to_bits() == 0 && velocity[i].1.to_bits() == 0 && discharge[i].to_bits() == 0 && !channel[i] {
+            let mut depth_dirty = false;
+            let mut vel_dirty = false;
+            let mut width_dirty = false;
+            let mut dis_dirty = false;
+            {
+                let (depth_s, velocity_s) = (depth.cells_raw(), velocity.cells_raw());
+                let (shore, shore_marks) = shore.cells_and_marks();
+                let mut edge = Edge { nav_revision, nav_marked, nav_cells, bed_live, bed_marked, shore, shore_marks };
+                let (width_s, discharge_s) = (width.cells_raw(), discharge.cells_raw());
+                let whole = [(0u32, n as u32)];
+                for y in 0..n {
+                    let (now, before): (&[(u32, u32)], &[(u32, u32)]) = if full {
+                        (&whole, &[])
+                    } else if rows[y] == pub_rows[y] {
+                        (&rows[y], &[])
+                    } else {
+                        (&rows[y], &pub_rows[y])
+                    };
+                    let mut across = 0u64;
+                    for &(a, b) in now.iter().chain(before) {
+                        let (a, b) = (a as usize, b as usize);
+                        if a >= b {
                             continue;
                         }
-                        if was.to_bits() != h.to_bits() {
-                            if (was <= SHALLOW) | (h <= SHALLOW) {
-                                edge.moved(i, x, y, was, h);
+                        if full {
+                            across |= crate::grid::Due::across(a, b);
+                        }
+                        for x in a..b {
+                            let i = y * n + x;
+                            let h = h[i];
+                            let was = depth_s[i];
+                            let qxc = 0.5 * (qx[y * w1 + x] + qx[y * w1 + x + 1]);
+                            let qyc = 0.5 * (qy[y * n + x] + qy[(y + 1) * n + x]);
+                            let still = qxc.to_bits() == 0 && qyc.to_bits() == 0;
+                            if !full && was.to_bits() == h.to_bits() && still && velocity_s[i].0.to_bits() == 0 && velocity_s[i].1.to_bits() == 0 && discharge_s[i].to_bits() == 0 {
+                                continue;
                             }
-                            across |= crate::grid::Due::across(x, x + 1);
-                        }
-                        depth[i] = h;
-                        if full || (was > 0.0) != (h > 0.0) {
-                            width[i] = if h > 0.0 { dx } else { 0.0 };
-                        }
-                        if still {
-                            discharge[i] = 0.0;
-                            if velocity[i].0.to_bits() != 0 || velocity[i].1.to_bits() != 0 {
-                                flowed(i, velocity[i], (0.0, 0.0));
-                                velocity[i] = (0.0, 0.0);
+                            if was.to_bits() != h.to_bits() {
+                                if (was <= SHALLOW) | (h <= SHALLOW) {
+                                    edge.moved(i, x, y, was, h);
+                                }
+                                across |= crate::grid::Due::across(x, x + 1);
+                                depth_s[i] = h;
+                                depth_dirty = true;
+                            }
+                            if full || (was > 0.0) != (h > 0.0) {
+                                let nw = if h > 0.0 { dx } else { 0.0 };
+                                if width_s[i].to_bits() != nw.to_bits() {
+                                    width_s[i] = nw;
+                                    width_dirty = true;
+                                }
+                            }
+                            if still {
+                                if discharge_s[i].to_bits() != 0 {
+                                    discharge_s[i] = 0.0;
+                                    dis_dirty = true;
+                                }
+                                if velocity_s[i].0.to_bits() != 0 || velocity_s[i].1.to_bits() != 0 {
+                                    flowed(i, velocity_s[i], (0.0, 0.0));
+                                    velocity_s[i] = (0.0, 0.0);
+                                    vel_dirty = true;
+                                    across |= crate::grid::Due::across(x, x + 1);
+                                }
+                                continue;
+                            }
+                            let q = (qxc * qxc + qyc * qyc).sqrt();
+                            let (vx, vy) = if h > FACE_DRY { (qxc / h, qyc / h) } else { (0.0, 0.0) };
+                            let nd = q * dx;
+                            if discharge_s[i].to_bits() != nd.to_bits() {
+                                discharge_s[i] = nd;
+                                dis_dirty = true;
+                            }
+                            if velocity_s[i].0.to_bits() != vx.to_bits() || velocity_s[i].1.to_bits() != vy.to_bits() {
+                                flowed(i, velocity_s[i], (vx, vy));
+                                velocity_s[i] = (vx, vy);
+                                vel_dirty = true;
                                 across |= crate::grid::Due::across(x, x + 1);
                             }
-                            channel[i] = false;
-                            continue;
                         }
-                        let q = (qxc * qxc + qyc * qyc).sqrt();
-                        let (vx, vy) = if h > FACE_DRY { (qxc / h, qyc / h) } else { (0.0, 0.0) };
-                        discharge[i] = q * dx;
-                        if velocity[i].0.to_bits() != vx.to_bits() || velocity[i].1.to_bits() != vy.to_bits() {
-                            flowed(i, velocity[i], (vx, vy));
-                            velocity[i] = (vx, vy);
-                            across |= crate::grid::Due::across(x, x + 1);
-                        }
-                        channel[i] = h > 0.0 && (vx * vx + vy * vy) > MOVING * MOVING && lake[i].is_nan();
+                    }
+                    if across != 0 {
+                        wet.row(y, across);
                     }
                 }
-                if across != 0 {
-                    wet.row(y, across);
-                }
             }
+            if depth_dirty { depth.bump_data(); }
+            if vel_dirty { velocity.bump_data(); }
+            if width_dirty { width.bump_data(); }
+            if dis_dirty { discharge.bump_data(); }
         }
         self.pub_rows.clone_from(&self.rows);
         self.h_published = true;
-        self.timings.publish_s += t0.elapsed().as_secs_f64();
         if !self.told.0.on_request {
             self.note_changes();
         }
@@ -1100,7 +959,6 @@ impl Water {
     }
 
     pub fn note_changes(&mut self) {
-        let _p = crate::prof::scope("note changes");
         let told = &mut self.told.0;
         told.wet.sized(self.n);
         told.bed.sized(self.n);
@@ -1125,6 +983,9 @@ impl Water {
         let velocity = self.velocity.as_slice();
         let (cells, mut marks) = self.ice.cells_and_marks();
         for (i, ((ice, &d), v)) in cells.iter_mut().zip(&self.h).zip(velocity).enumerate() {
+            if d <= WET_EPS && *ice == 0.0 {
+                continue;
+            }
             let still = (1.0 - v.0.hypot(v.1) / ICE_OPEN_SPEED).clamp(0.0, 1.0);
             let now = if d <= WET_EPS {
                 0.0
@@ -1175,6 +1036,9 @@ impl Water {
     }
 
     fn update_dams(&mut self, height: &HeightGrid, dt: f32) {
+        if self.dam_cells.is_empty() {
+            return;
+        }
         let mut broken = Vec::new();
         let cells: Vec<usize> = self.dam_cells.iter().map(|&i| i as usize).filter(|&i| self.dam_height.as_slice()[i] > 0.0 && !self.gate.as_slice()[i]).collect();
         for i in cells {
@@ -1302,7 +1166,6 @@ impl StillPond {
         }
         let terrain = state.height.as_slice();
         let n = state.height.width();
-        let _p = crate::prof::scope("+still pond/setup");
         let mut bed: Vec<f32> = terrain.iter().zip(water.dam_height.as_slice()).map(|(t, d)| t + d).collect();
         let mut is_new = vec![false; n * n];
         for (&i, &hh) in idx.iter().zip(heights) {
@@ -1343,8 +1206,6 @@ impl StillPond {
             }
         }
         let (mut spill_level, mut spill_at) = (f32::INFINITY, None);
-        drop(_p);
-        let _p = crate::prof::scope("+still pond/find spill");
         if !seeds.is_empty() && any_below {
             let mut best = vec![f32::INFINITY; n * n];
             let mut saddle = vec![usize::MAX; n * n];
@@ -1374,8 +1235,6 @@ impl StillPond {
             }
         }
         let level = crest.min(spill_level);
-        drop(_p);
-        let _p = crate::prof::scope("+still pond/flood");
         let spill_at = spill_at.filter(|_| spill_level < crest).map(|i| (i % n, i / n));
         let mut seen = vec![false; n * n];
         let mut stack: Vec<usize> = seeds.iter().copied().filter(|&m| bed[m] < level).collect();
@@ -1390,29 +1249,7 @@ impl StillPond {
                 }
             }
         }
-        crate::prof::count("+still pond/flood/cells", flooded.len() as u64);
         flooded.sort_unstable();
-        drop(_p);
         Ok(StillPond { n, flooded, level, crest, spill_at })
-    }
-}
-
-impl Water {
-    pub(crate) fn redact_hidden(&mut self, seen: impl Fn(Cell) -> bool) {
-        self.sources.retain(|s| seen((s.x, s.y)));
-        self.engine = Engine::new(self.engine.kind());
-        let n = self.n;
-        for i in 0..n * n {
-            if !seen((i % n, i / n)) {
-                if let Some(v) = self.h.get_mut(i) { *v = 0.0; }
-                if let Some(v) = self.z.get_mut(i) { *v = 0.0; }
-                if let Some(v) = self.src.get_mut(i) { *v = 0.0; }
-            }
-        }
-        self.qx.fill(0.0);
-        self.qy.fill(0.0);
-        self.source_cells.retain(|&i| seen((i % n, i / n)));
-        self.rows.clear();
-        self.pub_rows.clear();
     }
 }

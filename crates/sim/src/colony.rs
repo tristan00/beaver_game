@@ -38,18 +38,24 @@ impl Stage {
 pub enum DeathCause { Starvation, Cold, Injury, Exhaustion, OldAge, Predator }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum ColonyError { InvalidDt(f32), Invalid(String), AlreadyFounded }
+pub enum ColonyError { InvalidDt(f32), Invalid(String) }
 
 impl fmt::Display for ColonyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidDt(d) => write!(f, "invalid dt_days: {d} (must be finite and >= 0)"),
             Self::Invalid(m) => write!(f, "invalid argument: {m}"),
-            Self::AlreadyFounded => write!(f, "colony already founded"),
         }
     }
 }
 impl std::error::Error for ColonyError {}
+
+const DIRS16: [(f32, f32); 16] = [
+    (1.0, 0.0), (0.9238795, 0.38268343), (0.70710677, 0.70710677), (0.38268343, 0.9238795),
+    (0.0, 1.0), (-0.38268343, 0.9238795), (-0.70710677, 0.70710677), (-0.9238795, 0.38268343),
+    (-1.0, 0.0), (-0.9238795, -0.38268343), (-0.70710677, -0.70710677), (-0.38268343, -0.9238795),
+    (0.0, -1.0), (0.38268343, -0.9238795), (0.70710677, -0.70710677), (0.9238795, -0.38268343),
+];
 
 pub trait Landscape {
     fn is_water(&self, x: f32, y: f32) -> bool;
@@ -57,9 +63,8 @@ pub trait Landscape {
         if self.is_water(x, y) { return 0.0; }
         let mut r = 1.0;
         while r <= MAX_WATER_SCAN {
-            for k in 0..16 {
-                let a = k as f32 * std::f32::consts::TAU / 16.0;
-                if self.is_water(x + r * a.cos(), y + r * a.sin()) { return r; }
+            for &(dx, dy) in &DIRS16 {
+                if self.is_water(x + r * dx, y + r * dy) { return r; }
             }
             r += 1.0;
         }
@@ -119,11 +124,13 @@ pub enum Event {
     Matured { id: BeaverId, stage: Stage },
     Died { id: BeaverId, cause: DeathCause, at: (f32, f32) },
     Departed { id: BeaverId },
+    Dispersed { id: BeaverId },
     Immigrated { id: BeaverId },
     NewFamily { family: FamilyId, lodge: BuildingId, a: BeaverId, b: BeaverId },
     Collapsed(CollapseReport),
     LeftHome { id: BeaverId, lodge: BuildingId },
     Epithet { id: BeaverId },
+    PondSettled { dam: BuildingId, name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -158,7 +165,6 @@ pub struct Colony {
     pub events: VecDeque<LoggedEvent>,
     pub events_dropped: u64,
     collapse: Option<CollapseReport>,
-    founded: bool,
     pub looks: BTreeMap<BeaverId, crate::looks::Looks>,
     #[serde(default)] pub genetics: BTreeMap<BeaverId, Vec<crate::traits::GeneticTrait>>,
     #[serde(skip)] pub sky: crate::weather::Sky,
@@ -198,7 +204,7 @@ impl Colony {
             rng: Pcg32::seed_from_u64(seed ^ 0xC0_10_4E), time_days: 0.0, next_id: 1,
             beavers: Vec::new(), families: Vec::new(), stats: Stats::default(),
             immigration_by_year: Default::default(), ancestry: HashMap::new(), events: VecDeque::new(),
-            events_dropped: 0, collapse: None, founded: false,
+            events_dropped: 0, collapse: None,
             looks: Default::default(), genetics: Default::default(), sky: Default::default(), holed_up: false,
         }
     }
@@ -211,11 +217,10 @@ impl Colony {
     }
     pub fn family(&self, id: FamilyId) -> Option<&Family> { self.families.iter().find(|f| f.id == id) }
     pub fn lodge_family(&self, id: BuildingId) -> Option<FamilyId> { self.beavers.iter().find(|b| b.lodge == Some(id)).map(|b| b.family) }
-    pub fn is_founded(&self) -> bool { self.founded }
     pub fn is_collapsed(&self) -> bool { self.collapse.is_some() }
     pub fn take_events(&mut self) -> Vec<LoggedEvent> { self.events.drain(..).collect() }
     pub(crate) fn lives_with_parent(&self, b: &Beaver) -> bool {
-        b.lodge.is_some() && [b.mother, b.father].into_iter().flatten().any(|p| self.beaver(p).is_some_and(|p| p.lodge == b.lodge))
+        [b.mother, b.father].into_iter().flatten().any(|p| self.beaver(p).is_some_and(|p| p.lodge == b.lodge))
     }
 
     fn lodge_occupancy(&self) -> HashMap<BuildingId, (usize, FamilyId)> {
@@ -228,23 +233,23 @@ impl Colony {
         occ
     }
 
-    pub fn arrive(&mut self, pos: (f32, f32), land: &dyn Landscape) -> Result<FamilyId, ColonyError> {
-        if self.founded { return Err(ColonyError::AlreadyFounded); }
-        if !(pos.0.is_finite() && pos.1.is_finite()) { return Err(ColonyError::Invalid("founding position must be finite".into())); }
-        if land.is_water(pos.0, pos.1) { return Err(ColonyError::Invalid("founding position is in water".into())); }
+    pub fn spawn_founders(&mut self, cells: &[(usize, usize)]) -> FamilyId {
+        let at = |i: usize| {
+            let c = cells[i % cells.len()];
+            (c.0 as f32 + 0.5, c.1 as f32 + 0.5)
+        };
         let (year, fam) = (DAYS_PER_YEAR as f32, self.new_family());
-        let father = self.spawn(Sex::Male, FOUNDER_ADULT_AGE_YEARS * year, fam, None, pos, None, None);
-        let mother = self.spawn(Sex::Female, FOUNDER_ADULT_AGE_YEARS * year, fam, None, pos, None, None);
+        let father = self.spawn(Sex::Male, FOUNDER_ADULT_AGE_YEARS * year, fam, None, at(0), None, None);
+        let mother = self.spawn(Sex::Female, FOUNDER_ADULT_AGE_YEARS * year, fam, None, at(1), None, None);
         self.set_mates(father, mother);
         let litter = MIN_LITTER + self.range(LITTER_SPREAD);
         if let Some(m) = self.beavers.iter_mut().find(|b| b.id == mother) {
             m.pregnancy = Some(Pregnancy { father, conceived_day: -FOUNDER_PREGNANCY_DAYS, due_day: GESTATION_DAYS - FOUNDER_PREGNANCY_DAYS, litter });
         }
-        for sex in [Sex::Male, Sex::Female] {
-            self.spawn(sex, FOUNDER_YEARLING_AGE_YEARS * year, fam, None, pos, Some(father), Some(mother));
-        }
-        (self.founded, self.stats.peak_population) = (true, self.beavers.len());
-        Ok(fam)
+        self.spawn(Sex::Male, FOUNDER_YEARLING_AGE_YEARS * year, fam, None, at(2), Some(father), Some(mother));
+        self.spawn(Sex::Female, FOUNDER_YEARLING_AGE_YEARS * year, fam, None, at(3), Some(father), Some(mother));
+        self.stats.peak_population = self.beavers.len();
+        fam
     }
 
     pub fn house_homeless(&mut self, buildings: &[Building]) {
@@ -293,7 +298,7 @@ impl Colony {
         slot_jobs: &HashMap<BeaverId, (Job, bool)>,
     ) {
         self.time_days += dt as f64;
-        if !self.founded { return; }
+        if self.beavers.is_empty() { return; }
         let sky = self.sky.at(self.time_days);
         let cold = crate::weather::cold(sky.feels_c);
         let has_lodge = buildings.buildings.iter().any(|b| b.kind.is_home() && b.is_complete());
@@ -312,15 +317,14 @@ impl Colony {
             }
         }
         self.teach_young(dt);
-        self.update_needs(dt, cold, buildings, depth, piles, ponds);
+        self.update_needs(dt, cold, sky.ground_frozen(), buildings, depth, piles, ponds);
         self.age_and_stage(dt);
-        self.remove_dead(dt, buildings.stores.amount(Good::food()));
+        self.remove_dead(dt);
         self.pair_and_disperse(&buildings.buildings);
         self.leave_home(&buildings.buildings);
         self.births(dt, buildings, depth, ponds);
-        self.depart_unhappy(buildings.stores.amount(Good::food()));
-        let live: HashSet<FamilyId> = self.beavers.iter().map(|b| b.family).collect();
-        self.families.retain(|f| live.contains(&f.id));
+        self.depart_unhappy();
+        self.families.retain(|f| self.beavers.iter().any(|b| b.family == f.id));
         self.check_collapse();
     }
 
@@ -364,14 +368,11 @@ impl Colony {
         })
     }
 
-    fn update_needs(&mut self, dt: f32, cold: f32, buildings: &mut Buildings, depth: &Grid<f32>, piles: &mut crate::piles::Piles, ponds: &crate::ponds::Ponds) {
+    fn update_needs(&mut self, dt: f32, cold: f32, ground_frozen: bool, buildings: &mut Buildings, depth: &Grid<f32>, piles: &mut crate::piles::Piles, ponds: &crate::ponds::Ponds) {
         let occ = self.lodge_occupancy();
         let (blds, stores) = (&buildings.buildings, &mut buildings.stores);
         let food = Good::food();
         let mut food_stores: BTreeMap<crate::ponds::PondId, Vec<BuildingId>> = BTreeMap::new();
-        if stores.stock_of(crate::agents::SUPPLIES, food) > 0.0 {
-            food_stores.entry(ponds.building_pond_of(crate::agents::SUPPLIES)).or_default().push(crate::agents::SUPPLIES);
-        }
         for docks in [false, true] {
             for b in blds {
                 if b.is_complete() && b.kind.docks_rafts() == docks && crate::agents::accepts(b.kind, food) && stores.stock_of(b.id, food) > 0.0 {
@@ -423,7 +424,7 @@ impl Colony {
             b.mood += (mood_target(b) - b.mood) * (MOOD_RATE * dt).min(1.0);
             b.low_mood_days = if b.mood < LOW_MOOD_BELOW { b.low_mood_days + dt } else { 0.0 };
         }
-        if !self.sky.at(self.time_days).ground_frozen() {
+        if !ground_frozen {
             for (owner, amt) in stores.inventory.owners_of(food) {
                 let spoiled = (amt * FOOD_SPOILAGE * dt).min(amt);
                 if spoiled > 0.0 {
@@ -444,49 +445,40 @@ impl Colony {
         for (id, stage) in matured { self.log(Event::Matured { id, stage }); }
     }
 
-    fn remove_dead(&mut self, dt: f32, food: f32) {
-        let worn: Vec<bool> = self.beavers.iter().map(|b| b.age_years()).collect::<Vec<_>>().into_iter().map(|y| {
+    fn remove_dead(&mut self, dt: f32) {
+        let mut dead: Vec<(BeaverId, DeathCause, (f32, f32))> = Vec::new();
+        for i in 0..self.beavers.len() {
+            let y = self.beavers[i].age_years();
             let h = old_age_hazard(y);
-            h > 0.0 && self.unit() < 1.0 - (-h * dt / DAYS_PER_YEAR as f32).exp()
-        }).collect();
-        let dead: Vec<_> = self.beavers.iter().zip(worn).filter_map(|(b, w)| {
-            if w { Some((b.id, DeathCause::OldAge, b.pos)) }
-            else if b.health <= 0.0 {
+            let worn = h > 0.0 && self.unit() < 1.0 - (-h * dt / DAYS_PER_YEAR as f32).exp();
+            let b = &self.beavers[i];
+            if worn {
+                dead.push((b.id, DeathCause::OldAge, b.pos));
+            } else if b.health <= 0.0 {
                 let (k, _) = b.harm.iter().enumerate().max_by(|a, c| a.1.total_cmp(c.1)).expect("non-empty");
-                Some((b.id, HARM_CAUSES[k], b.pos))
-            } else { None }
-        }).collect();
-        self.trace_last_state("DYING", &dead.iter().map(|d| (d.0, format!("{:?}", d.1))).collect::<Vec<_>>(), food);
+                dead.push((b.id, HARM_CAUSES[k], b.pos));
+            }
+        }
+        if dead.is_empty() { return; }
         self.stats.deaths += dead.len() as u32;
-        self.remove_beavers(&dead.iter().map(|d| d.0).collect::<Vec<_>>());
+        let ids: Vec<BeaverId> = dead.iter().map(|d| d.0).collect();
+        self.remove_beavers(&ids);
         for (id, cause, at) in dead { self.log(Event::Died { id, cause, at }); }
     }
 
     pub fn kill(&mut self, id: BeaverId, cause: DeathCause) -> bool {
         let Some(at) = self.beaver(id).map(|b| b.pos) else { return false };
-        self.trace_last_state("DYING", &[(id, format!("{cause:?}"))], 0.0);
         self.stats.deaths += 1;
         self.remove_beavers(&[id]);
         self.log(Event::Died { id, cause, at });
         true
     }
 
-    fn depart_unhappy(&mut self, food: f32) {
+    fn depart_unhappy(&mut self) {
         let leaving: Vec<BeaverId> = self.beavers.iter().filter(|b| b.stage != Stage::Kit && b.low_mood_days >= DEPARTURE_BAD_MOOD_DAYS).map(|b| b.id).collect();
-        self.trace_last_state("DEPARTING", &leaving.iter().map(|&id| (id, "low mood".into())).collect::<Vec<_>>(), food);
         self.stats.departures += leaving.len() as u32;
         self.remove_beavers(&leaving);
         for id in leaving { self.log(Event::Departed { id }); }
-    }
-
-    fn trace_last_state(&self, what: &str, who: &[(BeaverId, String)], food: f32) {
-        if !crate::trace::enabled() { return; }
-        let temp = self.sky.at(self.time_days).temp_c;
-        for (id, why) in who {
-            if let Some(b) = self.beaver(*id) {
-                crate::trace::event(format!("{what} day={:.4} why={why} temperature={temp:.2} food_cache={food:.1} | {}", self.time_days, crate::journal::describe(b)));
-            }
-        }
     }
 
     fn remove_beavers(&mut self, ids: &[BeaverId]) {
@@ -580,8 +572,6 @@ impl Colony {
             let crowd = (1.0 - crate::ponds::CROWD_BIRTH_PENALTY * pond_crowd.min(1.0)).max(0.2);
             if !self.chance(CONCEPTION_CHANCE_PER_DAY * crowd * dt) { continue; }
             let litter = (MIN_LITTER + self.range(LITTER_SPREAD)).min(room as u32);
-            let food = Self::pond_stored_food(buildings, ponds, ponds.beaver_pond_of(id));
-            crate::trace::event(format!("CONCEIVED day={:.4} mother={} father={father:?} litter={litter} due_day={:.2} lodge_room={room} food={food:.1}", self.time_days, id.0, self.time_days + GESTATION_DAYS));
             self.beavers.iter_mut().find(|b| b.id == id).unwrap().pregnancy = Some(Pregnancy { father, conceived_day: self.time_days, due_day: self.time_days + GESTATION_DAYS, litter });
         }
     }
@@ -590,18 +580,28 @@ impl Colony {
         let mut empty: Vec<(BuildingId, (f32, f32))> = buildings.iter()
             .filter(|l| l.is_home_ready() && !self.beavers.iter().any(|b| b.lodge == Some(l.id)))
             .map(|l| (l.id, l.centre())).collect();
-        if empty.is_empty() { return; }
         let mut leaving: Vec<_> = self.beavers.iter()
             .filter(|b| b.stage == Stage::Adult && b.mate.is_none() && b.age_years() >= LEAVE_HOME_AGE_YEARS && self.lives_with_parent(b))
             .map(|b| (b.age_days, b.id)).collect();
         leaving.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         empty.reverse();
+        let mut dispersed = Vec::new();
         for (_, id) in leaving {
-            let Some((home, site)) = empty.pop() else { break };
-            let fam = self.new_family();
-            let b = self.beavers.iter_mut().find(|b| b.id == id).unwrap();
-            (b.family, b.lodge, b.pos) = (fam, Some(home), site);
-            self.log(Event::LeftHome { id, lodge: home });
+            if let Some((home, site)) = empty.pop() {
+                let fam = self.new_family();
+                let b = self.beavers.iter_mut().find(|b| b.id == id).unwrap();
+                (b.family, b.lodge, b.pos) = (fam, Some(home), site);
+                self.log(Event::LeftHome { id, lodge: home });
+            } else {
+                dispersed.push(id);
+            }
+        }
+        if !dispersed.is_empty() {
+            self.stats.departures += dispersed.len() as u32;
+            self.remove_beavers(&dispersed);
+            for id in dispersed {
+                self.log(Event::Dispersed { id });
+            }
         }
     }
 
@@ -781,7 +781,6 @@ impl Colony {
     }
 
     fn set_mates(&mut self, a: BeaverId, b: BeaverId) {
-        crate::trace::event(format!("PAIRED day={:.4} a={} b={}", self.time_days, a.0, b.0));
         for (x, y) in [(a, b), (b, a)] { if let Some(v) = self.beavers.iter_mut().find(|v| v.id == x) { v.mate = Some(y); } }
     }
 
@@ -826,7 +825,6 @@ impl Colony {
     }
 
     pub fn admit_candidate(&mut self, mut cand: Beaver, buildings: &[Building], preferred: Option<&[BuildingId]>) -> Result<BeaverId, ColonyError> {
-        if !self.founded { return Err(ColonyError::Invalid("colony is not founded".into())); }
         if self.migration_remaining() == 0 { return Err(ColonyError::Invalid(format!("annual migration limit reached ({MAX_IMMIGRANTS_PER_YEAR} a year)"))); }
         let adult = cand.stage == Stage::Adult;
         let allowed = |id: BuildingId| preferred.is_none_or(|ps| ps.contains(&id));
@@ -857,10 +855,5 @@ impl Colony {
         self.stats.immigrants += 1;
         self.log(Event::Immigrated { id });
         Ok(id)
-    }
-
-    pub fn admit_wanderer(&mut self, adult: bool, buildings: &[Building]) -> Result<BeaverId, ColonyError> {
-        let cand = self.roll_candidate(adult, String::new());
-        self.admit_candidate(cand, buildings, None)
     }
 }

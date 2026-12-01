@@ -68,7 +68,12 @@ pub(super) fn empty_lodges(s: &sim::SimState) -> Vec<(BuildingId, PondId, String
         .filter(|b| b.is_home_ready() && !s.colony.beavers.iter().any(|bv| bv.lodge == Some(b.id)))
         .map(|b| {
             let pid = sim::ponds::pond_of_building(s, b.id);
-            let label = if pid.dam().is_some() { sim::ponds::pond_name(s, pid) } else { format!("Lodge #{}", b.id.0) };
+            let label = if pid.dam().is_some() {
+                let name = sim::ponds::pond_name(s, pid);
+                if sim::ponds::is_settled(s, pid) { name } else { format!("{name} (unsettled)") }
+            } else {
+                format!("Lodge #{}", b.id.0)
+            };
             (b.id, pid, label)
         }).collect()
 }
@@ -115,7 +120,7 @@ fn pond_chip(r: &mut Ui, label: &str, on: bool, hc: sim::jobs::Headcount, a: Hud
 fn work_tab(c: &Ctx, u: &mut Ui) {
     let s = c.s;
     let ponds = sim::ponds::list(s);
-    let has_home = s.colony.beavers.iter().any(|b| sim::ponds::pond_of_beaver(s, b.id) == PondId::HOME);
+    let has_home = s.colony.beavers.iter().any(|b| sim::ponds::pond_of_beaver(s, b.id) == PondId::NONE);
     let pid = if !has_home && !ponds.iter().any(|p| p.id == c.hud.selected_pond) {
         ponds.first().map_or(c.hud.selected_pond, |p| p.id)
     } else {
@@ -123,7 +128,7 @@ fn work_tab(c: &Ctx, u: &mut Ui) {
     };
 
     if !ponds.is_empty() {
-        let mut choices: Vec<PondId> = if has_home { vec![PondId::HOME] } else { Vec::new() };
+        let mut choices: Vec<PondId> = if has_home { vec![PondId::NONE] } else { Vec::new() };
         choices.extend(ponds.iter().map(|p| p.id));
         if choices.len() <= 4 {
             u.row(4.0, |r| {
@@ -249,9 +254,14 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
             format!("{}/{:.0}", p.population, p.capacity)
         };
         let row = u.row(8.0, |r| {
+            let icon_col = if on { ACCENT } else if p.settled { WATER } else { MUTED };
+            let name_col = if on { ACCENT } else if p.settled { INK } else { MUTED };
             r.row(6.0, |x| {
-                x.icon(Icon::Pond, 14.0, if on { ACCENT } else { WATER });
-                x.bold(p.name.clone(), 12.0, if on { ACCENT } else { INK });
+                x.icon(Icon::Pond, 14.0, icon_col);
+                x.bold(p.name.clone(), 12.0, name_col);
+                if !p.settled {
+                    x.text("unsettled", 10.0, MUTED);
+                }
             }).style(|n| n.width = Val::Px(156.0));
             for &g in &goods {
                 let (have, cap) = sim::ponds::pond_stock(s, p.id, g);
@@ -272,7 +282,12 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
     let pid = pond.id;
     u.rule();
     u.row(8.0, |r| {
-        r.bold(pond.name.clone(), 14.0, INK);
+        r.bold(pond.name.clone(), 14.0, if pond.settled { INK } else { MUTED });
+        if let Some(f) = &pond.founder {
+            r.text(format!("Founded by {} clan", f.name), 11.0, MUTED);
+        } else if !pond.settled {
+            r.text("Unsettled · build a lodge to claim", 11.0, MUTED);
+        }
         r.spacer();
         r.text(format!("{} water cells", pond.water_cells), 11.0, MUTED);
     });
@@ -406,7 +421,7 @@ fn families_tab(c: &Ctx, u: &mut Ui) {
     for p in &ponds {
         let fams: Vec<_> = s.colony.families.iter().filter(|f| {
             let mems: Vec<_> = s.colony.beavers.iter().filter(|b| b.family == f.id).collect();
-            !mems.is_empty() && mems.iter().find_map(|b| b.lodge).map_or(PondId::HOME, |l| sim::ponds::pond_of_building(s, l)) == p.id
+            !mems.is_empty() && mems.iter().find_map(|b| b.lodge).map_or(PondId::NONE, |l| sim::ponds::pond_of_building(s, l)) == p.id
         }).collect();
         if fams.is_empty() { continue; }
         if ponds.len() > 1 {

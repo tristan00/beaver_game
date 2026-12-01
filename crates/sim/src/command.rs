@@ -1,4 +1,4 @@
-use crate::{SimError, SimState, agents, buildings, canals, colony, dams, gates, invalid, jobs, maintenance, ponds, sandbox, society, starts, water};
+use crate::{SimError, SimState, agents, buildings, canals, colony, dams, gates, jobs, maintenance, ponds, society, water};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DamGrowth {
@@ -9,19 +9,12 @@ pub enum DamGrowth {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Command {
-    Regenerate { seed: u64 },
-    BuildDam { cells: Vec<water::Cell>, height: f32 },
-    PlaceDam { cells: Vec<water::Cell> },
+    PlaceLine { kind: buildings::BuildingKind, cells: Vec<water::Cell> },
     GrowDam { dam: buildings::BuildingId, growth: DamGrowth, cells: Vec<water::Cell> },
     SetUpkeep { building: buildings::BuildingId, on: bool },
     Refit { building: buildings::BuildingId, refit: Option<maintenance::Refit> },
-    Settle { cell: water::Cell },
-    BreachDam { x: usize, y: usize },
-    DigCanal { cells: Vec<water::Cell>, depth: f32 },
-    PlaceCanal { cells: Vec<water::Cell> },
     GrowCanal { canal: buildings::BuildingId, growth: canals::CanalGrowth, cells: Vec<water::Cell> },
-    PlaceBasin { area: crate::work::Area },
-    DeepenBasin { basin: buildings::BuildingId },
+    PlaceArea { kind: buildings::BuildingKind, area: crate::work::Area },
     AddDamGate { dam: buildings::BuildingId, cell: water::Cell },
     SetGate { building: buildings::BuildingId, cell: water::Cell, setting: gates::GateSetting },
     UpgradeLock { building: buildings::BuildingId, cell: water::Cell },
@@ -46,30 +39,13 @@ pub enum Command {
     SetFieldHarvest { field: crate::fields::FieldId, harvest: crate::fields::HarvestAt },
 }
 
-impl Command {
-    pub fn is_player_command(&self) -> bool {
-        !matches!(self, Command::Regenerate { .. } | Command::BuildDam { .. } | Command::BreachDam { .. } | Command::DigCanal { .. })
-    }
-}
-
 impl SimState {
     pub fn apply(&mut self, cmd: Command) -> Result<(), SimError> {
         let predicted = self.client_commands.is_some().then(|| cmd.clone());
         let events = predicted.as_ref().map(|_| self.colony.events.clone());
 
-        let diagnostic = crate::trace::enabled().then(|| format!("{cmd:?}"));
-        let logged = self.recorder.is_some().then(|| cmd.clone());
         let res = self.apply_inner(cmd);
         crate::names::step(self);
-        if let Some(command) = diagnostic {
-            crate::trace::event(format!("COMMAND step={} day={:.4} {command} RESULT={res:?}", self.steps, self.time_days));
-        }
-        if let (Ok(()), Some(c)) = (&res, logged) {
-            let step = self.steps;
-            if let Some(r) = self.recorder.as_mut() {
-                r.push((step, c));
-            }
-        }
         if let Some(events) = events { self.colony.events = events; }
         if let (Ok(()), Some(command)) = (&res, predicted) {
             self.client_commands.get_or_insert_with(Vec::new).push(command);
@@ -78,16 +54,14 @@ impl SimState {
     }
 
     fn apply_inner(&mut self, cmd: Command) -> Result<(), SimError> {
-        if self.sandbox {
-            return sandbox::apply(self, cmd);
-        }
         let res = match cmd {
-            Command::Regenerate { seed } => {
-                *self = SimState::new(seed);
-                Ok(())
-            }
-            Command::BuildDam { cells, height } => self.water.build_dam(&cells, height).map_err(invalid),
-            Command::PlaceDam { cells } => dams::place(self, &cells).map(|_| ()),
+            Command::PlaceLine { kind, cells } => if kind.is_dam() {
+                dams::place(self, &cells).map(|_| ())
+            } else if kind.placement() == crate::content::Placement::Line {
+                canals::place(self, &cells).map(|_| ())
+            } else {
+                Err(SimError::InvalidCommand(format!("{} cannot be placed as a line", kind.name())))
+            },
             Command::GrowDam { dam, growth, cells } => {
                 let plan = match growth {
                     DamGrowth::Raise => dams::plan_raise(self, dam, &cells),
@@ -102,24 +76,12 @@ impl SimState {
                     .ok_or_else(|| SimError::InvalidCommand("no such building".into()))?;
                 if let Some(d) = b.dam.as_deref_mut() { d.upkeep = on; Ok(()) }
                 else if let Some(k) = b.canal.as_deref_mut() { k.upkeep = on; Ok(()) }
-                else if let Some(k) = b.basin.as_deref_mut() { k.upkeep = on; Ok(()) }
-                else { Err(SimError::InvalidCommand("not a dam, canal, or dug pond".into())) }
+                else { Err(SimError::InvalidCommand("not a waterwork".into())) }
             }
             Command::Refit { building, refit: Some(refit) } => maintenance::order(self, building, refit),
             Command::Refit { building, refit: None } => maintenance::cancel(self, building).map(|_| ()),
-            Command::Settle { cell } => {
-                let r = starts::settle(self, cell);
-                if r.is_ok() { ponds::invalidate(self); ponds::step(self); }
-                r
-            }
-            Command::BreachDam { x, y } => self.water.breach(x, y).map_err(invalid),
-            Command::DigCanal { cells, depth } => {
-                self.water.dig_canal(&mut self.height, &cells, depth).map_err(invalid)
-            }
-            Command::PlaceCanal { cells } => canals::place(self, &cells).map(|_| ()),
             Command::GrowCanal { canal, growth, cells } => canals::grow(self, canal, growth, &cells),
-            Command::PlaceBasin { area } => crate::basins::place(self, area).map(|_| ()),
-            Command::DeepenBasin { basin } => crate::basins::deepen(self, basin),
+            Command::PlaceArea { kind, area } => canals::place_area(self, kind, area).map(|_| ()),
             Command::AddDamGate { dam, cell } => {
                 if canals::canal(self, dam).is_some() {
                     canals::add_gate(self, dam, cell)

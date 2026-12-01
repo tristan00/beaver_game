@@ -23,8 +23,7 @@ pub(crate) fn cell_taken(sim: &SimState, c: Cell, except: Option<BuildingId>, re
 }
 pub(crate) fn check_cell_open(sim: &SimState, c: Cell, except: Option<BuildingId>, reject_dam: bool) -> Result<(), String> {
     if !sim.water.depth.in_bounds(c.0, c.1) { return Err("off the map".into()); }
-    if !sim.sandbox && !sim.fog.explored(c) { return Err("Unexplored".into()); }
-    if sim.work.supplies == Some(c) { return Err("the supply pile is there".into()); }
+    if !sim.fog.explored(c) { return Err("Unexplored".into()); }
     if sim.resources.boulder_at(c) { return Err("a boulder is in the way".into()); }
     if cell_taken(sim, c, except, reject_dam) { return Err("something is already built there".into()); }
     Ok(())
@@ -133,14 +132,14 @@ fn labour_room(sim: &SimState, spot: crate::supply::Spot, p: Piece) -> f32 {
 }
 
 pub fn visit_ready(sim: &SimState, building: BuildingId, g: &Gate) -> bool {
-    let spot = crate::supply::Spot { building, cell: g.cell };
+    let spot = crate::supply::Spot::cell(building, g.cell);
     piece(sim, building, g).is_some_and(|p| crate::supply::labour(sim, spot) < labour_room(sim, spot, p) - 1e-3 || crate::supply::has(sim, spot, cost(p).0))
 }
 
 pub fn work(sim: &mut SimState, building: BuildingId, cell: Cell, amount: f32) -> Result<Option<Piece>, SimError> {
     let g = gate_of(sim, building, cell).ok_or_else(|| invalid("no gate there"))?;
     let p = piece(sim, building, &g).ok_or_else(|| invalid("nothing to do at the gate"))?;
-    let spot = crate::supply::Spot { building, cell };
+    let spot = crate::supply::Spot::cell(building, cell);
     let done = (crate::supply::labour(sim, spot) + amount).min(labour_room(sim, spot, p));
     crate::supply::set_labour(sim, spot, done);
     let (mats, labour) = cost(p);

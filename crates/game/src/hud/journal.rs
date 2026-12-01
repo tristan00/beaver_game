@@ -15,9 +15,6 @@ fn shown(c: &Ctx) -> usize {
 }
 
 pub fn height(c: &Ctx) -> f32 {
-    if !c.s.is_running() {
-        return 0.0;
-    }
     let n = shown(c);
     if n == 0 { 36.0 } else { 16.0 + 24.0 + n as f32 * (ROW + 2.0) }
 }

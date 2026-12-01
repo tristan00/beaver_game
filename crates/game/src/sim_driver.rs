@@ -3,9 +3,6 @@ use bevy::prelude::*;
 
 pub const FIXED_DT_DAYS: f32 = sim::STEP_DAYS;
 pub const BASE_DAYS_PER_SECOND: f32 = 1.0 / 5.0;
-pub const MAX_STEPS_PER_FRAME: u32 = 64;
-const FRAME_SIM_BUDGET_S: f32 = 0.012;
-const FAST_FRAME_SIM_BUDGET_S: f32 = 0.030;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Speed {
@@ -43,12 +40,13 @@ pub struct SimClock {
     pub paused: bool,
     pub speed: Speed,
     acc_days: f64,
+    last_latest: Option<f64>,
     presentation_days: Option<f64>,
 }
 
 impl Default for SimClock {
     fn default() -> Self {
-        SimClock { paused: false, speed: Speed::X1, acc_days: 0.0, presentation_days: None }
+        SimClock { paused: false, speed: Speed::X1, acc_days: 0.0, last_latest: None, presentation_days: None }
     }
 }
 
@@ -103,16 +101,21 @@ impl SimClock {
         self.paused = false;
     }
     pub fn pending_days(&self) -> f32 {
-        self.acc_days.min(FIXED_DT_DAYS as f64) as f32
+        self.acc_days.clamp(0.0, FIXED_DT_DAYS as f64) as f32
     }
     pub fn render_days(&self, latest: f64) -> f64 {
         self.presentation_days.unwrap_or(latest + self.pending_days() as f64 - FIXED_DT_DAYS as f64)
     }
     fn advance_presentation(&mut self, real_dt: f64, latest: f64) {
         let shown = self.presentation_days.get_or_insert(latest);
+        if self.last_latest != Some(latest) {
+            self.last_latest = Some(latest);
+            self.acc_days = 0.0;
+        }
         if !self.paused && real_dt.is_finite() && real_dt > 0.0 {
             let dt = real_dt.min(0.25);
             let rate = BASE_DAYS_PER_SECOND as f64 * self.speed.multiplier() as f64;
+            self.acc_days = (self.acc_days + dt * rate).min(FIXED_DT_DAYS as f64);
             let lag = (FIXED_DT_DAYS as f64 + rate * 0.075).min(latest);
             let error = latest - *shown - lag;
             let step = if error >= 0.0 {
@@ -122,25 +125,7 @@ impl SimClock {
             };
             *shown = (*shown + step).min(latest);
         }
-        self.acc_days = (*shown - latest + FIXED_DT_DAYS as f64).clamp(0.0, FIXED_DT_DAYS as f64);
     }
-    fn queue(&mut self, real_dt: f64, step: f32) -> u32 {
-        if self.paused || !real_dt.is_finite() || real_dt <= 0.0 {
-            return 0;
-        }
-        self.acc_days += real_dt.min(0.25) * BASE_DAYS_PER_SECOND as f64 * self.speed.multiplier() as f64;
-        self.acc_days = self.acc_days.min(step as f64 * MAX_STEPS_PER_FRAME as f64);
-        ((self.acc_days / step as f64) as u32).min(MAX_STEPS_PER_FRAME)
-    }
-
-    fn complete(&mut self, step: f32) {
-        self.acc_days = (self.acc_days - step as f64).max(0.0);
-    }
-
-    fn discard_backlog(&mut self, step: f32) {
-        self.acc_days %= step as f64;
-    }
-
 }
 
 pub struct SimDriverPlugin;
@@ -189,16 +174,7 @@ pub(crate) struct SimulationThread {
     clock: Option<(bool, Speed)>,
 }
 
-impl SimulationThread {
-    pub(crate) fn set_water_engine(&self, kind: sim::water::EngineKind) {
-        if let Some(owner) = &self.sim_thread {
-            let _ = owner.set_water_engine(kind);
-        }
-    }
-}
-
 fn receive_sim(mut sim_thread: ResMut<SimulationThread>, mut sim: ResMut<Sim>) {
-    let _p = ::sim::prof::scope("game/receive sim");
     if sim_thread.instance != sim.0.instance { return; }
     let Some(snapshot) = sim_thread.sim_thread.as_ref().and_then(|w| w.poll()) else { return; };
     sim_thread.pending.retain(|(sequence, _)| *sequence > snapshot.acknowledged);
@@ -236,13 +212,9 @@ fn send_commands(mut sim_thread: ResMut<SimulationThread>, mut sim: ResMut<Sim>,
     }
 }
 
-pub(crate) fn step_sim(time: Res<Time<Real>>, cli: Res<crate::cli::Cli>, mut clock: ResMut<SimClock>, mut sim: ResMut<Sim>, mut sim_thread: ResMut<SimulationThread>) {
+pub(crate) fn step_sim(time: Res<Time<Real>>, mut clock: ResMut<SimClock>, mut sim: ResMut<Sim>, mut sim_thread: ResMut<SimulationThread>) {
     if sim.0.colony.is_collapsed() {
         clock.paused = true;
-    }
-    if sim.0.sandbox || cli.screenshot.is_some() {
-        synchronous_step(&time, &mut clock, &mut sim);
-        return;
     }
     if sim_thread.instance != sim.0.instance || sim_thread.sim_thread.is_none() {
         sim_thread.sim_thread = Some(sim::runtime::SimThread::spawn(sim.0.clone()));
@@ -251,6 +223,8 @@ pub(crate) fn step_sim(time: Res<Time<Real>>, cli: Res<crate::cli::Cli>, mut clo
         sim_thread.pending.clear();
         sim_thread.clock = None;
         clock.presentation_days = Some(sim.0.time_days);
+        clock.last_latest = Some(sim.0.time_days);
+        clock.acc_days = 0.0;
         sim.0.client_commands = Some(Vec::new());
     }
     let setting = (clock.paused, clock.speed);
@@ -260,26 +234,4 @@ pub(crate) fn step_sim(time: Res<Time<Real>>, cli: Res<crate::cli::Cli>, mut clo
         sim_thread.clock = Some(setting);
     }
     clock.advance_presentation(time.delta_secs_f64(), sim.0.time_days);
-}
-
-fn synchronous_step(time: &Time<Real>, clock: &mut SimClock, sim: &mut Sim) {
-    if !sim.0.is_running() {
-        return;
-    }
-    let started = std::time::Instant::now();
-    let budget = if clock.speed != Speed::X1 { FAST_FRAME_SIM_BUDGET_S } else { FRAME_SIM_BUDGET_S };
-    let dt = FIXED_DT_DAYS;
-    let count = clock.queue(time.delta_secs_f64(), dt);
-    for _ in 0..count {
-        if let Err(e) = sim.0.step(dt) {
-            error!("sim step failed: {e}");
-            clock.paused = true;
-            return;
-        }
-        clock.complete(dt);
-        if started.elapsed().as_secs_f32() > budget {
-            clock.discard_backlog(dt);
-            break;
-        }
-    }
 }

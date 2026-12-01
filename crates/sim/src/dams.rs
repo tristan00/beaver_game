@@ -43,10 +43,6 @@ pub struct Dam {
 impl Dam {
     pub fn cap(&self) -> f32 { (self.rows as f32 * HEIGHT_PER_ROW).min(crate::dam_preview::MAX_DAM_HEIGHT) }
     pub fn line(&self) -> impl Iterator<Item = &DamCell> { in_order(self.cells.iter().filter(|c| c.row == 0)) }
-    #[cfg(test)]
-    pub(crate) fn for_test(cell: Cell, pond: Pond) -> Self {
-        Self { cells: vec![DamCell { cell, target: 1.0, row: 0 }], rows: 1, downstream: (0, -1), gates: Vec::new(), upkeep: true, pond: Some(pond), pond_day: 0.0, history: VecDeque::new() }
-    }
 }
 
 pub fn material() -> Good { BuildingKind::dam().spec().cost.first().map(|c| c.0).expect("dam material") }
@@ -58,7 +54,6 @@ pub fn dam(sim: &SimState, id: BuildingId) -> Option<&Dam> { sim.buildings.build
 fn dam_mut(sim: &mut SimState, id: BuildingId) -> Result<&mut Dam, SimError> {
     sim.buildings.buildings.iter_mut().find(|b| b.id == id).and_then(|b| b.dam.as_deref_mut()).ok_or_else(|| invalid("no such dam"))
 }
-pub fn water_for_dam(sim: &SimState, c: Cell) -> bool { is_water(sim, c) }
 
 pub fn drop(sim: &SimState, d: &Dam) -> Option<f32> {
     let level = d.pond.as_ref()?.level;
@@ -200,7 +195,6 @@ pub(crate) fn pack(sim: &mut SimState, id: BuildingId, cell: Cell, sticks: f32, 
     if next <= 0.0 || sim.water.raise_dam(&[(cell, next)]).is_err() { return 0.0; }
     for t in sim.resources.at(cell).filter(|r| r.kind.is_tree()).map(|r| r.id).collect::<Vec<_>>() {
         if sim.resources.fell(t, f32::MAX / 4.0).is_err() {
-            if let Some(r) = sim.resources.get(t) { crate::resources::note("GONE", r, format_args!("why=cleared for a dam")); }
             sim.resources.keep(|r| r.id != t);
         }
     }
@@ -266,13 +260,47 @@ pub fn line_crosses_water(sim: &SimState, cells: &[Cell]) -> bool {
         }))
 }
 
+pub fn line(points: &[Cell]) -> Vec<Cell> {
+    let mut out: Vec<Cell> = Vec::new();
+    let mut seen: HashSet<Cell> = HashSet::new();
+    for w in points.windows(2) {
+        let (mut x, mut y) = (w[0].0 as i64, w[0].1 as i64);
+        let (x1, y1) = (w[1].0 as i64, w[1].1 as i64);
+        let (dx, dy) = ((x1 - x).abs(), -(y1 - y).abs());
+        let (sx, sy) = ((x1 - x).signum(), (y1 - y).signum());
+        let mut err = dx + dy;
+        loop {
+            let c = (x as usize, y as usize);
+            if seen.insert(c) {
+                out.push(c);
+            }
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+    if points.len() == 1 {
+        out.push(points[0]);
+    }
+    out
+}
+
 pub fn check_line(sim: &SimState, cells: &[Cell]) -> Result<(), String> {
     if cells.is_empty() { return Err("draw a line across water".into()); }
     let mut seen = HashSet::new();
     let conn = cells.windows(2).all(|w| w[0].0.abs_diff(w[1].0).max(w[0].1.abs_diff(w[1].1)) == 1);
     if !cells.iter().all(|c| seen.insert(*c)) || !conn { return Err("the line must be one unbroken run of cells".into()); }
     for &c in cells { check_cell_open(sim, c, None, false)?; }
-    if !sim.sandbox && !line_crosses_water(sim, cells) { return Err("a dam must cross water".into()); }
+    if !line_crosses_water(sim, cells) { return Err("a dam must cross water".into()); }
     Ok(())
 }
 
@@ -442,8 +470,8 @@ fn measure(sim: &SimState, d: &Dam) -> Option<Pond> {
         .map(|c| (c.0, c.1.max(0.01)))
         .unzip();
     if cells.is_empty() { return None; }
-    let p = { let _p = crate::prof::scope("step/dams/measure pond/still-pond estimate"); crate::dam_preview::preview_heights_kept(sim, &cells, &heights)? };
-    let live = { let _p = crate::prof::scope("step/dams/measure pond/live pond"); live_pond(sim, d) };
+    let p = crate::dam_preview::preview_heights_kept(sim, &cells, &heights)?;
+    let live = live_pond(sim, d);
     let wet: Vec<(Cell, f32)> = match &live {
         Some((_, cs)) => cs.iter().map(|&c| (c, depth(sim, c))).collect(),
         None => p.flooded.iter().filter_map(|&c| { let dp = depth(sim, c); (dp > crate::buildings::WET_DEPTH).then_some((c, dp)) }).collect(),
@@ -503,7 +531,7 @@ pub fn step(sim: &mut SimState) {
         }
         let Some(d) = dam(sim, id) else { continue };
         let new_day = (d.pond_day.is_finite() && d.pond_day < today) || d.history.is_empty();
-        let pond = { let _p = crate::prof::scope("step/dams/measure pond"); measure(sim, d) };
+        let pond = measure(sim, d);
         let Ok(d) = dam_mut(sim, id) else { continue };
         if new_day && let Some(p) = &pond { push_history(&mut d.history, HISTORY_DAYS, DamDay { level: p.level, inflow: p.inflow, outflow: p.outflow }); }
         (d.pond, d.pond_day) = (pond, today);

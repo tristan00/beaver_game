@@ -78,13 +78,19 @@ pub struct Forestry {
     told: crate::grid::Own<crate::grid::Told<f32>>,
     #[serde(skip)]
     moisture: std::sync::Arc<Vec<f32>>,
+    #[serde(skip)]
+    moisture_nav: Option<u64>,
+    #[serde(skip)]
+    ecology_nav: Option<u64>,
+    #[serde(skip)]
+    surface_span: Option<(f32, f32)>,
     day: Option<i64>,
     rng: Pcg32,
 }
 
 crate::grid::clone_fields!(Forestry {
     history, vegetation, flood_days, flood_pending_days, told,
-    moisture, day, rng
+    moisture, moisture_nav, ecology_nav, surface_span, day, rng
 });
 
 impl Forestry {
@@ -96,6 +102,9 @@ impl Forestry {
             flood_pending_days: 0.0,
             told: Default::default(),
             moisture: Default::default(),
+            moisture_nav: None,
+            ecology_nav: None,
+            surface_span: None,
             day: None,
             rng: Pcg32::seed_from_u64(seed ^ 0xF0E5_7E1D),
         }
@@ -104,7 +113,7 @@ impl Forestry {
     pub fn set_forest(&mut self, density: &Grid<f32>) {
         let n = self.vegetation.width();
         if density.width() != n || density.height() != n { return; }
-        for (cell, &d) in self.vegetation.cells_and_marks().0.iter_mut().zip(density.as_slice()) {
+        for (cell, &d) in self.vegetation.cells_unmarked().iter_mut().zip(density.as_slice()) {
             *cell = d.clamp(0.0, 1.0);
         }
         self.told.0.note(&mut self.vegetation, None, |a, b| (a - b).abs() > 1.0 / COVER_STEPS);
@@ -123,8 +132,16 @@ impl Forestry {
         self.flood_pending_days += dt_days;
         if self.flood_pending_days < FLOOD_GRID_EVERY_DAYS { return Ok(()); }
         let due = std::mem::take(&mut self.flood_pending_days);
-        for (fd, &depth) in self.flood_days.as_mut_slice().iter_mut().zip(water.as_slice()) {
-            *fd = if depth > crate::tuning::ecology::FLOOD_DEPTH { *fd + due } else { (*fd - crate::tuning::ecology::FLOOD_DAYS_DRAIN_RATE * due).max(0.0) };
+        let mut changed = false;
+        for (fd, &depth) in self.flood_days.cells_raw().iter_mut().zip(water.as_slice()) {
+            let next = if depth > crate::tuning::ecology::FLOOD_DEPTH { *fd + due } else if *fd > 0.0 { (*fd - crate::tuning::ecology::FLOOD_DAYS_DRAIN_RATE * due).max(0.0) } else { 0.0 };
+            if next.to_bits() != fd.to_bits() {
+                *fd = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.flood_days.bump_data();
         }
         Ok(())
     }
@@ -292,21 +309,14 @@ fn canopy_counts(sim: &SimState) -> Vec<u8> {
     out
 }
 
-fn building_cells(sim: &SimState) -> HashSet<Cell> {
-    sim.buildings.buildings.iter().flat_map(|b| b.cells().collect::<Vec<_>>()).collect()
-}
-
 fn daily(sim: &mut SimState, day: i64) {
-    let _p = crate::prof::scope("step/forestry/daily");
-    { let _p = crate::prof::scope("step/forestry/daily/moist ground"); refresh_moisture(sim); }
-    let _trees = crate::prof::scope("step/forestry/daily/trees");
+    refresh_moisture(sim);
     let growth = sim.water.sky.vegetation_growth(day as f64 - 0.5);
     let n = sim.world.size;
-    let mut occupied: HashSet<Cell> = sim.resources.taken_cells().collect();
-    let built = building_cells(sim);
     let canopy = canopy_counts(sim);
     let mut gone: HashSet<ResourceId> = HashSet::new();
     let mut seeds: Vec<(Cell, Tree)> = Vec::new();
+    let mut grown_changed = false;
     let depth = &sim.water.depth;
     let fields = &sim.fields;
     {
@@ -331,12 +341,11 @@ fn daily(sim: &mut SimState, day: i64) {
             if dp > sp.spec().max_depth && fd >= drown_days(stage, sp) {
                 if matches!(stage, TreeStage::Seedling | TreeStage::Young) {
                     gone.insert(r.id);
-                    crate::resources::note("DROWNED", r, format_args!("depth={dp:.2} flood_days={fd:.1}"));
                 } else {
-                    crate::resources::note("DIED_STANDING", r, format_args!("why=drowned depth={dp:.2} flood_days={fd:.1}"));
                     r.snag = true;
                     r.age_days = 0.0;
                 }
+                if stage.is_grown() { grown_changed = true; }
                 return;
             }
             let nearby = if x < n && y < n { canopy[y * n + x] } else { 0 };
@@ -350,19 +359,22 @@ fn daily(sim: &mut SimState, day: i64) {
                 let mult = field_boost.unwrap_or_else(|| growth_for_moisture(m));
                 r.age_days += growth * mult * sp.spec().growth;
             }
-            let stage = TreeStage::of_age(r.age_days);
-            let death = match stage {
+            let new_stage = TreeStage::of_age(r.age_days);
+            if stage.is_grown() != new_stage.is_grown() {
+                grown_changed = true;
+            }
+            let death = match new_stage {
                 TreeStage::Old => OLD_DEATH_CHANCE,
                 TreeStage::Mature => MATURE_DEATH_CHANCE,
                 _ => 0.0,
             };
             if death > 0.0 && chance(&mut f.rng, death) {
-                crate::resources::note("DIED_STANDING", r, format_args!("why=old age"));
                 r.snag = true;
                 r.age_days = 0.0;
+                grown_changed = true;
                 return;
             }
-            if growth > 0.0 && matches!(stage, TreeStage::Mature | TreeStage::Old) && chance(&mut f.rng, SPREAD_CHANCE * growth) {
+            if growth > 0.0 && matches!(new_stage, TreeStage::Mature | TreeStage::Old) && chance(&mut f.rng, SPREAD_CHANCE * growth) {
                 let range = if chance(&mut f.rng, 0.45) { SPREAD_WIND_RANGE as i64 } else { 4 };
                 let span = (2 * range + 1) as u32;
                 let dx = (f.rng.next_u32() % span) as i64 - range;
@@ -374,35 +386,57 @@ fn daily(sim: &mut SimState, day: i64) {
             }
         });
     }
-    sim.resources.keep(|r| !gone.contains(&r.id));
-    let flora = if sim.resources.flora.is_empty() { "default" } else { sim.resources.flora.as_str() };
-    let mix = crate::trees::flora(flora);
-    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
-    for &h in sim.world.surface.as_slice() {
-        low = low.min(h);
-        high = high.max(h);
+    if grown_changed {
+        sim.resources.bump_nav();
     }
-    let span_h = (high - low).max(1.0);
-    for (c, sp) in seeds {
-        let free = !occupied.contains(&c) && !built.contains(&c) && sim.work.supplies != Some(c);
-        if free && is_dry(sim, c) {
-            let k = canopy[c.1 * n + c.0];
-            let light = match k { 0 => 1.0, 1 => 0.30, 2 => 0.06, 3 => 0.015, _ => 0.003 };
-            let m = moisture_at(sim, c);
-            let slope = sim.world.slope.get(c.0, c.1).copied().unwrap_or(0.0);
-            let height = ((sim.world.surface.get(c.0, c.1).copied().unwrap_or(low) - low) / span_h).clamp(0.0, 1.0);
-            let h = crate::trees::Habitat { moisture: m, slope, height, cover: if k == 0 { 30 } else { 10 } };
-            let fit = crate::trees::affinity(mix, sp, h);
-            let germ = (light * fit * growth_for_moisture(m)).min(1.0);
-            if chance(&mut sim.forestry.rng, germ) {
-                sim.resources.add_tree(c, 0.0, sp);
-                occupied.insert(c);
+    if !gone.is_empty() {
+        sim.resources.keep(|r| !gone.contains(&r.id));
+    }
+    if !seeds.is_empty() {
+        let mut occupied = vec![false; n * n];
+        for c in sim.resources.taken_cells() {
+            if c.0 < n && c.1 < n { occupied[c.1 * n + c.0] = true; }
+        }
+        for b in &sim.buildings.buildings {
+            for c in b.cells() {
+                if c.0 < n && c.1 < n { occupied[c.1 * n + c.0] = true; }
+            }
+        }
+        let flora = if sim.resources.flora.is_empty() { "default" } else { sim.resources.flora.as_str() };
+        let mix = crate::trees::flora(flora);
+        let (low, high) = *sim.forestry.surface_span.get_or_insert_with(|| {
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &h in sim.world.surface.as_slice() {
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+            (lo, hi)
+        });
+        let span_h = (high - low).max(1.0);
+        for (c, sp) in seeds {
+            let idx = c.1 * n + c.0;
+            if !occupied[idx] && is_dry(sim, c) {
+                let k = canopy[idx];
+                let light = match k { 0 => 1.0, 1 => 0.30, 2 => 0.06, 3 => 0.015, _ => 0.003 };
+                let m = moisture_at(sim, c);
+                let slope = sim.world.slope.get(c.0, c.1).copied().unwrap_or(0.0);
+                let height = ((sim.world.surface.get(c.0, c.1).copied().unwrap_or(low) - low) / span_h).clamp(0.0, 1.0);
+                let h = crate::trees::Habitat { moisture: m, slope, height, cover: if k == 0 { 30 } else { 10 } };
+                let fit = crate::trees::affinity(mix, sp, h);
+                let germ = (light * fit * growth_for_moisture(m)).min(1.0);
+                if chance(&mut sim.forestry.rng, germ) {
+                    sim.resources.add_tree(c, 0.0, sp);
+                    occupied[idx] = true;
+                }
             }
         }
     }
     let today = day as f64;
-    drop(_trees);
-    { let _p = crate::prof::scope("step/forestry/daily/forest cover"); derive_ecology(sim); }
+    let nav_rev = sim.resources.nav_revision();
+    if grown_changed || sim.forestry.ecology_nav != Some(nav_rev) {
+        derive_ecology(sim);
+        sim.forestry.ecology_nav = Some(nav_rev);
+    }
     record_history(sim, today);
 }
 
@@ -411,6 +445,11 @@ pub(crate) fn refresh_moisture(sim: &mut SimState) {
     if n == 0 {
         return;
     }
+    let nav_rev = sim.water.nav_revision;
+    if sim.forestry.moisture_nav == Some(nav_rev) && sim.forestry.moisture.len() == n * n {
+        return;
+    }
+    sim.forestry.moisture_nav = Some(nav_rev);
     let (depth, river, lake) = (sim.water.depth.as_slice(), sim.world.river.as_slice(), sim.world.lake.as_slice());
     let cap = (MOIST_RANGE * 2) as u16;
     let mut dist = vec![cap; n * n];
@@ -503,9 +542,6 @@ pub fn colony_mature_trees(sim: &SimState) -> Option<usize> {
 }
 
 fn record_history(sim: &mut SimState, today: f64) {
-    if !sim.colony.is_founded() {
-        return;
-    }
     let Some(count) = colony_mature_trees(sim) else { return };
     let h = &mut sim.forestry.history;
     h.push_back((today, count));

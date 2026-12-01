@@ -13,8 +13,11 @@ struct PlumShadow {
     plum: vec4<f32>,
     edge: vec4<f32>,
     env: vec4<f32>,
+    lens: vec4<f32>,
 }
 @group(3) @binding(100) var<uniform> plum_shadow: PlumShadow;
+@group(3) @binding(101) var lens_tex: texture_2d<f32>;
+@group(3) @binding(102) var lens_sampler: sampler;
 
 fn sun_visibility(p: ptr<function, bevy_pbr::render::pbr_types::PbrInput>) -> f32 {
     if ((*p).flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) == 0u || view_bindings::lights.n_directional_lights == 0u {
@@ -49,8 +52,8 @@ fn display_transform(col: vec3<f32>) -> vec3<f32> {
 
 fn undo_display_transform(d: vec3<f32>) -> vec3<f32> {
     let goal = clamp(d, vec3(1e-4), vec3(0.95));
-    var x = goal;
-    for (var i = 0; i < 8; i++) {
+    var x = -log(max(vec3(1.0) - goal / 0.97, vec3(0.02)));
+    for (var i = 0; i < 2; i++) {
         x = x * goal / max(display_transform(x), vec3(1e-5));
     }
     return x;
@@ -114,9 +117,12 @@ fn river_surface(base: vec3<f32>, p: vec2<f32>, world_y: f32, normal_y: f32, uv0
     let pr = rot * p;
     let n1 = gnoise(pr * 0.85);
     let n2 = gnoise(p * 2.1 + vec2(4.1, 7.3));
-    let n3 = gnoise(pr * 5.5 + vec2(11.2, 3.7));
     let winter = plum_shadow.env.x;
     let rock = smoothstep(0.78, 0.52, normal_y);
+    var n3 = 0.5;
+    if fine_fade > 0.01 || rock > 0.01 {
+        n3 = gnoise(pr * 5.5 + vec2(11.2, 3.7));
+    }
 
     var land = base;
     let macro_n = gnoise(p * 0.14 + vec2(3.1, 8.7)) - 0.5;
@@ -140,13 +146,17 @@ fn river_surface(base: vec3<f32>, p: vec2<f32>, world_y: f32, normal_y: f32, uv0
     }
     let warp = (n1 - 0.5) * 0.38 + (n2 - 0.5) * 0.16;
 
-    let pw = p + vec2(n1 - 0.5, n2 - 0.5) * 0.22;
-    let cob = pebbles(pw * 2.5);
-    let cob_small = pebbles(pw * 4.8 + vec2(5.7, 2.1));
-    let stone_mask = smoothstep(0.02, 0.14, cob.y) * smoothstep(0.48, 0.16, cob.x);
-    let small_mask = smoothstep(0.02, 0.14, cob_small.y) * smoothstep(0.46, 0.15, cob_small.x);
-    let pebble_h = max(stone_mask, small_mask * 0.65) * fine_fade;
-    let pebble_id = mix(cob.z, cob_small.z, step(stone_mask, small_mask * 0.65));
+    var pebble_h = 0.0;
+    var pebble_id = 0.5;
+    if fine_fade > 0.01 {
+        let pw = p + vec2(n1 - 0.5, n2 - 0.5) * 0.22;
+        let cob = pebbles(pw * 2.5);
+        let cob_small = pebbles(pw * 4.8 + vec2(5.7, 2.1));
+        let stone_mask = smoothstep(0.02, 0.14, cob.y) * smoothstep(0.48, 0.16, cob.x);
+        let small_mask = smoothstep(0.02, 0.14, cob_small.y) * smoothstep(0.46, 0.15, cob_small.x);
+        pebble_h = max(stone_mask, small_mask * 0.65) * fine_fade;
+        pebble_id = mix(cob.z, cob_small.z, step(stone_mask, small_mask * 0.65));
+    }
 
     let shore_k = smoothstep(0.18, 0.60, shore + warp * 0.95) * (1.0 - rock * 0.85);
     let wet_rim = smoothstep(0.18, 0.62, wet + warp * 0.45);
@@ -195,10 +205,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     @if(VERTEX_UVS_B) {
         uv1 = in.uv_b;
     }
-    pbr_input.material.base_color = vec4(
-        river_surface(pbr_input.material.base_color.rgb, in.world_position.xz, in.world_position.y, in.world_normal.y, uv0, uv1),
-        pbr_input.material.base_color.a
-    );
+    let luv = clamp(in.world_position.xz / max(plum_shadow.lens.yz, vec2(1.0)) + vec2(0.5), vec2(0.0), vec2(1.0));
+    let lcol = textureSample(lens_tex, lens_sampler, luv);
+    if plum_shadow.lens.x > 0.5 {
+        pbr_input.material.base_color = vec4(lcol.rgb, pbr_input.material.base_color.a);
+    } else {
+        pbr_input.material.base_color = vec4(
+            river_surface(pbr_input.material.base_color.rgb, in.world_position.xz, in.world_position.y, in.world_normal.y, uv0, uv1),
+            pbr_input.material.base_color.a
+        );
+    }
 
     let vis = smoothstep(plum_shadow.edge.x, plum_shadow.edge.y, sun_visibility(&pbr_input));
     pbr_input.flags = pbr_input.flags & ~MESH_FLAGS_SHADOW_RECEIVER_BIT;
@@ -217,8 +233,5 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var out: FragmentOutput;
     let shown = undo_display_transform(mix(shade, lit.rgb, vis));
     out.color = main_pass_post_lighting_processing(pbr_input, vec4(shown, lit.a));
-    if plum_shadow.edge.z > 0.5 {
-        out.color = select(select(vec4(0.0, 1.0, 1.0, 1.0), vec4(1.0, 0.0, 1.0, 1.0), vis <= 0.0), vec4(1.0, 1.0, 0.0, 1.0), vis >= 1.0);
-    }
     return out;
 }

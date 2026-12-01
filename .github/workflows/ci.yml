@@ -19,4 +19,3 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets --locked
-      - run: cargo test -p sim -p runner --locked

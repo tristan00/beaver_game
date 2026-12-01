@@ -64,7 +64,7 @@ pub struct Lives {
 }
 
 pub fn step(sim: &mut SimState) {
-    if !sim.colony.is_founded() || sim.time_days < sim.lives.next_look {
+    if sim.colony.beavers.is_empty() || sim.time_days < sim.lives.next_look {
         return;
     }
     let now = sim.time_days;

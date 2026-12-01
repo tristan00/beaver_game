@@ -27,8 +27,8 @@ impl Plugin for WolfPlugin {
         app.init_resource::<AlarmSlaps>()
             .init_resource::<WolfDrawn>()
             .add_systems(Startup, init_wolf_meshes)
-            .add_systems(Update, (force_wolf, sync_wolf, animate_wolf, follow_wolf).chain())
-            .add_systems(Update, (tail_slaps, force_lookout, select_wolf));
+            .add_systems(Update, (sync_wolf, animate_wolf).chain())
+            .add_systems(Update, tail_slaps);
     }
 }
 
@@ -62,15 +62,6 @@ pub(super) fn coat(p: Vec3, n: Vec3, top: [f32; 3], side: [f32; 3], under: [f32;
     let c = if n.y > 0.0 { mix(side, top, smooth01(0.28, 0.92, n.y)) } else { mix(side, under, smooth01(0.02, 0.52, -n.y)) };
     let g = 1.0 + (p.x * f.0).sin() * (p.y * f.1).sin() * (p.z * f.2).sin() * grain;
     [c[0] * g, c[1] * g, c[2] * g]
-}
-
-pub(super) fn env_floats(name: &str) -> Vec<f32> {
-    std::env::var(name).map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect()).unwrap_or_default()
-}
-
-pub(super) fn gallery_env() -> (f32, Option<usize>) {
-    (std::env::var("BC_GALLERY_YAW").ok().and_then(|v| v.parse().ok()).unwrap_or(std::f32::consts::FRAC_PI_2),
-     std::env::var("BC_GALLERY_POSE").ok().and_then(|v| v.parse().ok()))
 }
 
 pub(super) fn gait_mix(table: &GaitTable, w: Vec3, f: impl Fn(&([f32; 4], f32, f32, f32)) -> f32) -> f32 {
@@ -149,8 +140,6 @@ struct WolfRig {
 #[derive(Component)]
 struct SimWolf(u32);
 
-#[derive(Component)]
-struct GalleryWolf { pace: f32, kill: bool }
 
 fn fur(p: Vec3, n: Vec3) -> [f32; 3] {
     coat(p, n, hex(0x46433f), hex(0x8e8981), hex(0xd9d3c7), (41.0, 37.0, 29.0), 0.05)
@@ -329,89 +318,6 @@ pub(super) fn slap_spot(s: &sim::SimState, id: sim::buildings::BuildingId) -> Op
     Some(Vec3::new(xz.x, height_at_world(&s.height, xz.x, xz.y) + s.water.depth.get(c.0, c.1).copied().unwrap_or(0.0), xz.y))
 }
 
-fn ring_spot(s: &sim::SimState, centre: (f32, f32), ring: f32, steps: usize) -> Option<(f32, f32)> {
-    (0..steps).map(|k| k as f32 / steps as f32 * TAU).find_map(|a| {
-        let cell = ((centre.0 + ring * a.cos()).max(0.0) as usize, (centre.1 + ring * a.sin()).max(0.0) as usize);
-        sim::predators::walkable(s, cell).then_some((cell.0 as f32 + 0.5, cell.1 as f32 + 0.5))
-    })
-}
-
-fn force_wolf(mut sim: ResMut<Sim>, mut done: Local<bool>) {
-    if *done || !sim.0.colony.is_founded() || sim.0.agents.by_id.is_empty() { return; }
-    let Ok(how) = std::env::var("BC_WOLF") else { *done = true; return; };
-    let s = &mut sim.0;
-    let close = how.starts_with("close");
-    let near = close || how.starts_with("near");
-    if s.time_days < how.split_once(':').and_then(|(_, d)| d.parse().ok()).unwrap_or(0.0) { return; }
-    let outdoor: Vec<_> = s.agents.by_id.values().filter(|a| !a.inside && matches!(s.nav.surface_at(a.cell), Some(sim::nav::Surface::Land))).map(|a| a.cell).collect();
-    let dry_round = |c: (usize, usize)| (-8i32..=8).all(|dy| (-8i32..=8).all(|dx| {
-        !matches!(s.nav.surface_at(((c.0 as i32 + dx).max(0) as usize, (c.1 as i32 + dy).max(0) as usize)), Some(sim::nav::Surface::Water | sim::nav::Surface::Canal))
-    }));
-    let prey = outdoor.iter().copied().find(|&c| dry_round(c)).or(outdoor.first().copied());
-    if near && prey.is_none() { return; }
-    *done = true;
-    if !sim::predators::summon(s) { warn!("BC_WOLF: no edge of the map a wolf could walk in from"); return; }
-    if let (true, Some(home)) = (near, prey) {
-        let ring = if close { 20.0 } else { sim::predators::WOLF_SIGHT - 2.0 };
-        if let (Some(p), Some(w)) = (ring_spot(s, (home.0 as f32, home.1 as f32), ring, 32), s.predators.wolves.last_mut()) { w.pos = p; }
-    }
-    info!("BC_WOLF: a wolf is on the map");
-}
-
-fn force_lookout(mut sim: ResMut<Sim>, mut orbit: ResMut<crate::camera::OrbitCamera>, mut stage: Local<u8>) {
-    use sim::buildings::BuildingKind;
-    if *stage >= 3 || std::env::var_os("BC_LOOKOUT").is_none() || !sim.0.colony.is_founded() { return; }
-    let s = &mut sim.0;
-    let Some(near) = s.agents.by_id.values().next().map(|a| a.cell) else { return };
-    let build = |s: &mut sim::SimState, kind: BuildingKind| -> Option<sim::buildings::BuildingId> {
-        let pos = (3..40usize).flat_map(|r| (0..=2 * r).flat_map(move |i| [(near.0 + i - r, near.1 - r), (near.0 + i - r, near.1 + r), (near.0 - r, near.1 + i - r), (near.0 + r, near.1 + i - r)])).find(|&p| s.check_site(kind, p).is_ok())?;
-        let id = s.place_site(kind, pos).ok()?;
-        for &(g, a) in &kind.spec().cost { let _ = s.work.deliver(id, g, a); }
-        let _ = s.work.add_labour(id, kind.spec().work);
-        Some(id)
-    };
-    match *stage {
-        0 => { if !s.has_building(BuildingKind::home()) { build(s, BuildingKind::home()); } *stage = 1; }
-        1 if s.has_building(BuildingKind::home()) => {
-            *stage = if BuildingKind::all().find(|k| k.watches()).and_then(|k| build(s, k)).is_some() { 2 } else { warn!("BC_LOOKOUT: no site for a lookout"); 3 };
-        }
-        2 => {
-            let Some(b) = s.buildings.buildings.iter().find(|b| b.kind.watches() && b.is_complete()).map(|b| (b.id, sim::predators::lookout_centre(b))) else { return };
-            let _ = s.apply(sim::Command::StaffBuilding { building: b.0, delta: 1 });
-            orbit.target = ground_pt(s, cell_xz(s, b.1));
-            let cam = env_floats("BC_LOOKOUT");
-            orbit.distance = cam.first().copied().unwrap_or(90.0);
-            if let Some(&p) = cam.get(1) { orbit.pitch = p; }
-            if let Some(&y) = cam.get(2) { orbit.yaw = y; }
-            info!("BC_LOOKOUT: a manned lookout at {:?}", b.1);
-            *stage = 3;
-            if let (Some(p), Some(w)) = (ring_spot(s, b.1, sim::predators::LOOKOUT_SIGHT - 8.0, 64), s.predators.wolves.first_mut()) { w.pos = p; }
-        }
-        _ => {}
-    }
-}
-
-fn select_wolf(sim: Res<Sim>, sel: Option<ResMut<crate::flow::Selection>>) {
-    let Some(first) = sim.0.predators.wolves.first() else { return };
-    if std::env::var_os("BC_SELECT_WOLF").is_none() { return; }
-    if let Some(mut sel) = sel {
-        if !matches!(*sel, crate::flow::Selection::Wolf(k) if sim.0.predators.wolf(k).is_some()) {
-            *sel = crate::flow::Selection::Wolf(first.id);
-        }
-    }
-}
-
-fn follow_wolf(sim: Res<Sim>, mut orbit: ResMut<crate::camera::OrbitCamera>, rigs: Query<&Transform, With<SimWolf>>, mut spec: Local<Option<Vec<f32>>>) {
-    let p = spec.get_or_insert_with(|| env_floats("BC_WOLF_CAM"));
-    if p.is_empty() || sim.0.predators.wolves.is_empty() { return; }
-    if let Some(tr) = rigs.iter().next() {
-        orbit.target = tr.translation;
-        orbit.distance = p[0];
-        if let Some(&y) = p.get(1) { orbit.yaw = y; }
-        if let Some(&pt) = p.get(2) { orbit.pitch = pt; }
-    }
-}
-
 #[derive(Component, Default)]
 pub(super) struct WolfTrack {
     samples: VecDeque<(f64, Vec2)>,
@@ -462,8 +368,7 @@ fn sync_wolf(
     mut epoch: Local<Option<u64>>,
     mut q: Query<(Entity, &SimWolf, &mut Transform, &mut WolfTrack, &mut Visibility), With<WolfRig>>,
 ) {
-    let _p = ::sim::prof::scope("game/sync wolf");
-    let (Some(wm), Some(m)) = (meshes, models) else { return };
+    let (Some(wm), Some(m)) = (meshes, models) else { return; };
     let (s, dt) = (&sim.0, time.delta_secs());
     let fresh = *epoch != Some(s.instance);
     *epoch = Some(s.instance);
@@ -511,17 +416,6 @@ fn spawn_rig(commands: &mut Commands, wm: &WolfMeshes, m: &Models, at: Transform
     }
     commands.entity(root).insert(WolfRig { body, neck, head, jaw, ears, tail, upper, lower, phase: 0.0, moving: 0.0, gait: Vec3::Y, last: at.translation, kill_t: 0.0, kill_w: 0.0, pursue_w: 0.0, howl_w: 0.0 });
     root
-}
-
-pub(super) fn spawn_gallery_wolves(commands: &mut Commands, wm: &WolfMeshes, m: &Models, centre: Vec3, ground: impl Fn(f32, f32) -> f32) {
-    let (yaw, only) = gallery_env();
-    let (roam, charge) = (sim::predators::WOLF_ROAM_PER_DAY, sim::predators::WOLF_CHARGE_PER_DAY);
-    for (i, (pace, kill)) in [(0.0, false), (roam * 0.4, false), (roam, false), (charge, false), (0.0, true)].into_iter().enumerate() {
-        if only.is_some_and(|o| o != i) { continue; }
-        let x = if only.is_some() { centre.x } else { centre.x + (i as f32 - 2.0) * 2.2 };
-        let root = spawn_rig(commands, wm, m, Transform::from_xyz(x, ground(x, centre.z), centre.z).with_rotation(Quat::from_rotation_y(yaw)));
-        commands.entity(root).insert(GalleryWolf { pace, kill });
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -596,34 +490,29 @@ fn kill_pose(k: f32, loop_recover: bool) -> Pose {
 }
 
 fn animate_wolf(
-    time: Res<Time>, render: Res<super::RenderClock>, sim: Res<Sim>,
-    mut rigs: Query<(&mut WolfRig, &Transform, Option<&GalleryWolf>, Option<&SimWolf>)>,
+    render: Res<super::RenderClock>, sim: Res<Sim>,
+    mut rigs: Query<(&mut WolfRig, &Transform, &SimWolf)>,
     mut parts: Query<&mut Transform, Without<WolfRig>>,
 ) {
-    let raw_dt = time.delta_secs().clamp(1e-4, 0.1);
-    for (mut rig, root, gallery, id) in &mut rigs {
-        let (t, dt) = if gallery.is_some() { (time.elapsed_secs(), raw_dt) } else { (render.0, render.1) };
-        let (pace, killing, pursuing, howling) = match (gallery, id.and_then(|id| sim.0.predators.wolf(id.0))) {
-            (Some(g), _) => (g.pace, g.kill, g.pace > sim::predators::WOLF_ROAM_PER_DAY * 1.2, false),
-            (None, Some(w)) => (
-                w.pace,
-                matches!(w.state, WolfState::Attack { .. }),
-                matches!(w.state, WolfState::Pursue { .. }),
-                matches!(w.state, WolfState::Roam) && (sim.0.time_days - w.arrived < 0.04 || sim.0.time_days < w.rest_until()),
-            ),
-            (None, None) => continue,
-        };
+    for (mut rig, root, id) in &mut rigs {
+        let (t, dt) = (render.0, render.1);
+        let Some(w) = sim.0.predators.wolf(id.0) else { continue };
+        let (pace, killing, pursuing, howling) = (
+            w.pace,
+            matches!(w.state, WolfState::Attack { .. }),
+            matches!(w.state, WolfState::Pursue { .. }),
+            matches!(w.state, WolfState::Roam) && (sim.0.time_days - w.arrived < 0.04 || sim.0.time_days < w.rest_until()),
+        );
         let speed = pace * BASE_DAYS_PER_SECOND / WOLF_SIZE;
         if dt > 0.0 {
             let moved = root.translation.xz().distance(rig.last.xz()) / dt;
             rig.last = root.translation;
-            ease_toward(&mut rig.moving, speed > 0.1 && (gallery.is_some() || moved > 0.05), 5.0, dt);
+            ease_toward(&mut rig.moving, speed > 0.1 && moved > 0.05, 5.0, dt);
             let (walk, gallop) = (1.0 - smooth01(1.2, 2.4, speed), smooth01(6.0, 8.5, speed));
             rig.gait = rig.gait.lerp(Vec3::new(walk, 1.0 - walk - gallop, gallop), 1.0 - (-dt * 5.0).exp());
             rig.phase = (rig.phase + dt * gait_mix(&GAITS, rig.gait, |g| g.2) * rig.moving).rem_euclid(1.0);
             if killing {
                 rig.kill_t = if rig.kill_w < 0.01 { 0.0 } else { rig.kill_t + dt };
-                if gallery.is_some() { rig.kill_t %= 2.2; }
             }
             ease_toward(&mut rig.kill_w, killing, if killing { 14.0 } else { 4.0 }, dt);
             ease_toward(&mut rig.pursue_w, pursuing, 6.0, dt);
@@ -632,7 +521,7 @@ fn animate_wolf(
         }
         let mut pose = gait_pose(&rig, speed, t);
         if rig.howl_w > 0.001 { pose = pose.lerp(howl_pose(t), rig.howl_w); }
-        if rig.kill_w > 0.001 { pose = pose.lerp(kill_pose(rig.kill_t, gallery.is_some()), rig.kill_w); }
+        if rig.kill_w > 0.001 { pose = pose.lerp(kill_pose(rig.kill_t, false), rig.kill_w); }
         if let Ok(mut tr) = parts.get_mut(rig.body) { *tr = pose.body; }
         let mut set_rot = |e: Entity, rot: Quat| if let Ok(mut tr) = parts.get_mut(e) { tr.rotation = rot; };
         set_rot(rig.neck, pose.neck);

@@ -74,7 +74,7 @@ impl Society {
         if colony.migration_remaining() == 0 {
             return Err("This year's newcomers have joined");
         }
-        if !colony.is_founded() || colony.is_collapsed() {
+        if colony.beavers.is_empty() || colony.is_collapsed() {
             return Err("No colony");
         }
         if self.requests.len() >= JOIN_MAX_PENDING {
@@ -94,29 +94,40 @@ impl Society {
         (JOIN_EXPIRES_DAYS - (sim_time - r.arrived_day)).max(0.0)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, seed: u64, flora: &str, dt_days: f32, sim_time: f64, colony: &mut Colony, buildings: &crate::buildings::Buildings, food_per_head: f32) {
-        let (due, waiting): (Vec<JoinRequest>, Vec<JoinRequest>) = std::mem::take(&mut self.requests).into_iter().partition(|r| sim_time - r.arrived_day >= JOIN_EXPIRES_DAYS);
-        self.requests = waiting;
-        for r in due {
-            if let Err(e) = colony.admit_candidate(r.candidate, &buildings.buildings, None) {
-                crate::trace::event(format!("JOIN_LAPSED {} name={:?} why={e}", crate::trace::sim_stamp(), r.name));
+    pub fn step_expired(&mut self, sim_time: f64, colony: &mut Colony, buildings: &crate::buildings::Buildings) {
+        if !self.requests.is_empty() {
+            let (due, waiting): (Vec<JoinRequest>, Vec<JoinRequest>) = std::mem::take(&mut self.requests).into_iter().partition(|r| sim_time - r.arrived_day >= JOIN_EXPIRES_DAYS);
+            self.requests = waiting;
+            for r in due {
+                let _ = colony.admit_candidate(r.candidate, &buildings.buildings, None);
             }
         }
         if colony.migration_remaining() == 0 {
             self.requests.clear();
-            return;
         }
-        if self.newcomers(sim_time, colony, food_per_head).is_err() {
+    }
+
+    pub fn should_ask(&mut self, dt_days: f32, sim_time: f64, colony: &Colony) -> bool {
+        if colony.migration_remaining() == 0 || colony.beavers.is_empty() || colony.is_collapsed() || self.requests.len() >= JOIN_MAX_PENDING {
+            return false;
+        }
+        let year = (sim_time / crate::calendar::YEAR_DAYS).floor() as i64;
+        if self.asked.is_some_and(|(y, n)| y == year && n >= crate::colony::MAX_IMMIGRANTS_PER_YEAR) {
+            return false;
+        }
+        self.unit() < JOIN_REQUESTS_PER_YEAR / crate::calendar::YEAR_DAYS as f32 * dt_days
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_raise(&mut self, seed: u64, flora: &str, sim_time: f64, colony: &mut Colony, buildings: &crate::buildings::Buildings, food_per_head: f32) {
+        if food_per_head < JOIN_MIN_FOOD_PER_HEAD {
             return;
         }
         let year = (sim_time / crate::calendar::YEAR_DAYS).floor() as i64;
-        if self.unit() < JOIN_REQUESTS_PER_YEAR / crate::calendar::YEAR_DAYS as f32 * dt_days {
-            let adult = self.unit() < JOIN_ADULT_SHARE;
-            if self.raise(seed, flora, colony, &buildings.buildings, adult, sim_time).is_ok() {
-                let before = self.asked.filter(|a| a.0 == year).map_or(0, |a| a.1);
-                self.asked = Some((year, before + 1));
-            }
+        let adult = self.unit() < JOIN_ADULT_SHARE;
+        if self.raise(seed, flora, colony, &buildings.buildings, adult, sim_time).is_ok() {
+            let before = self.asked.filter(|a| a.0 == year).map_or(0, |a| a.1);
+            self.asked = Some((year, before + 1));
         }
     }
 
