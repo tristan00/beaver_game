@@ -68,16 +68,18 @@ fn explored_view(s: &sim::SimState) -> Option<(f32, f32, f32)> {
     Some((left, top, span))
 }
 
-pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, mut turn_next: Local<f32>, mut cached_maxh: Local<(u64, f32)>, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, orbit: Res<crate::camera::OrbitCamera>, img: Option<ResMut<MinimapImage>>, mut images: ResMut<Assets<Image>>) {
+pub(super) fn update_minimap(time: Res<Time>, mut next: Local<f32>, mut turn_next: Local<f32>, mut last_fog: Local<u64>, mut cached_maxh: Local<(u64, f32)>, sim: Res<Sim>, season: Res<crate::terrain_render::Season>, orbit: Res<crate::camera::OrbitCamera>, img: Option<ResMut<MinimapImage>>, mut images: ResMut<Assets<Image>>) {
     let Some(mut img) = img else { return; };
     let now = time.elapsed_secs();
+    let fog_changed = *last_fog != sim.0.fog.revision;
     let turned = (orbit.yaw - img.yaw).abs() > 0.01 && now >= *turn_next;
-    if now < *next && !turned {
+    if now < *next && !turned && !fog_changed {
         return;
     }
     let s = &sim.0;
-    if now >= *next {
+    if now >= *next || fog_changed {
         *next = now + 1.0;
+        *last_fog = s.fog.revision;
         let Some(view) = explored_view(s) else { return };
         img.view = view;
     }

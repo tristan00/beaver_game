@@ -1,0 +1,227 @@
+repair_fallback = [["Sticks", 1.0]]
+works = { gate = [["Sticks", 6.0]], lock = [["Sticks", 12.0], ["Mud", 4.0]], gate_needs = "HaulMound", lock_needs = "RaftLanding" }
+
+[[building]]
+key = "Dam"
+name = "Dam"
+summary = "Holds back water"
+footprint = [1, 1]
+work = 0.2
+cost = [["Sticks", 4.0]]
+built_as = "Dam"
+wear = 0.00065
+model = "dam"
+icon = "Dam"
+hotkey = "Z"
+menu = 0
+category = "Waterworks"
+refits.Facing = { per_cell = [["Pebbles", 2.0]], labour_per_cell = 0.5, min_labour = 1.0, lasts = 2.5 }
+
+[[building]]
+key = "Lodge"
+name = "Lodge"
+summary = "Houses a family"
+footprint = [3, 3]
+work = 10.0
+area = [201, 201]
+round_area = true
+cost = [["Sticks", 18.0], ["Mud", 8.0]]
+home = true
+wear = 0.001
+model = "lodge"
+footing = "mound"
+footing_size = [3.3, 3.3]
+icon = "Lodge"
+hotkey = "X"
+menu = 2
+category = "Colony"
+refits.Facing = { per_cell = [["Pebbles", 1.5]], labour_per_cell = 0.6, lasts = 2.0 }
+refits.Reinforce = { cost = [["Sticks", 18.0], ["Mud", 8.0]], labour = 8.0, lasts = 1.75 }
+reinforced_repair = [["Mud", 0.6]]
+
+[[building]]
+key = "StickPile"
+name = "Stick pile"
+summary = "Stores sticks and mud"
+footprint = [3, 3]
+work = 8.0
+capacity = 300.0
+requires = "Lodge"
+cost = [["Sticks", 16.0], ["Mud", 5.0]]
+stores = ["Sticks", "Mud"]
+wear = 0.00065
+model = "cache_island"
+footing = "mound"
+footing_size = [2.6, 1.9]
+icon = "StickPile"
+hotkey = "C"
+menu = 3
+category = "Stores"
+refits.Facing = { per_cell = [["Pebbles", 1.5]], labour_per_cell = 0.6, lasts = 2.0 }
+refits.Reinforce = { per_cell = [["Sticks", 2.0], ["Mud", 0.25]], labour = 4.0, labour_per_cell = 0.4, lasts = 1.5 }
+reinforced_repair = [["Mud", 0.6]]
+
+[[building]]
+key = "Canal"
+name = "Canal"
+summary = "Digs a waterway"
+footprint = [1, 1]
+work = 0.15
+built_as = "Canal"
+excavation = { shape = "Line", default_depth = 0.4, silt_per_day = 0.0003, silt_running = 2.0, mark_canal = true, gates = true, grow = ["Deepen", "Raftable", "Widen", "Extend"] }
+wear = 0.00065
+model = "canal"
+icon = "Canal"
+hotkey = "V"
+menu = 1
+category = "Waterworks"
+
+[[building]]
+key = "Pond"
+name = "Dug pond"
+summary = "Excavates a canal-fed pond basin"
+footprint = [1, 1]
+work = 0.3
+built_as = "Canal"
+excavation = { shape = "Rect", min_cells = 25, min_side = 3, default_depth = 1.0, silt_per_day = 0.0002, silt_running = 2.5, pond = true, allow_buildings = true, grow = ["Deepen"] }
+requires_all = ["PebbleHeap", "RaftLanding", "Canal"]
+requires_pop = 200
+wear = 0.00065
+model = "canal"
+icon = "Pond"
+hotkey = "G"
+menu = 2
+category = "Waterworks"
+refits.Facing = { per_cell = [["Pebbles", 1.5]], labour_per_cell = 0.5, min_labour = 2.0, lasts = 2.5 }
+
+[[building]]
+key = "FoodCache"
+name = "Food cache"
+summary = "Stores pond food"
+footprint = [3, 3]
+work = 8.0
+capacity = 300.0
+requires = "Lodge"
+cost = [["Sticks", 14.0], ["Mud", 4.0]]
+stores = ["Food"]
+wear = 0.00065
+model = "feed_pile"
+footing = "mound"
+footing_size = [1.6, 1.3]
+icon = "FoodCache"
+hotkey = "B"
+menu = 4
+category = "Stores"
+refits.Facing = { per_cell = [["Pebbles", 1.5]], labour_per_cell = 0.6, lasts = 2.0 }
+refits.Reinforce = { per_cell = [["Sticks", 2.0], ["Mud", 0.25]], labour = 4.0, labour_per_cell = 0.4, lasts = 1.5 }
+reinforced_repair = [["Mud", 0.6]]
+
+[[building]]
+key = "PebbleHeap"
+name = "Pebble heap"
+summary = "Gathers and stores pebbles"
+footprint = [2, 2]
+work = 6.0
+capacity = 120.0
+requires = "StickPile"
+cost = [["Sticks", 12.0], ["Mud", 3.0]]
+slots = ["Pebbler"]
+stores = ["Pebbles"]
+wear = 0.00065
+model = "stone_cache"
+footing = "mound"
+footing_size = [1.6, 1.4]
+icon = "PebbleHeap"
+hotkey = "N"
+menu = 5
+category = "Stores"
+
+[[building]]
+key = "Seedbed"
+name = "Seedbed"
+summary = "Tends species planting fields"
+footprint = [3, 3]
+work = 7.0
+requires = "Lodge"
+cost = [["Sticks", 14.0], ["Mud", 6.0]]
+seedbed = true
+wear = 0.00065
+model = "seedbed"
+footing = "mound"
+footing_size = [2.7, 2.3]
+icon = "Seedbed"
+hotkey = "F"
+menu = 6
+category = "Colony"
+
+[[building]]
+key = "Field"
+name = "Field"
+summary = "Plants and tends a chosen species"
+footprint = [1, 1]
+work = 0.0
+built_as = "Field"
+requires = "Seedbed"
+wear = 0.0
+model = "seedbed"
+icon = "Field"
+hotkey = "T"
+menu = 7
+category = "Colony"
+
+[[building]]
+key = "HaulMound"
+name = "Haul mound"
+summary = "Hauls goods between stores"
+footprint = [2, 2]
+work = 6.0
+requires = "StickPile"
+cost = [["Sticks", 10.0], ["Mud", 3.0]]
+slots = ["Hauler"]
+wear = 0.00065
+model = "haul_island"
+footing = "mound"
+footing_size = [1.7, 1.5]
+icon = "HaulMound"
+hotkey = "H"
+menu = 7
+category = "Logistics"
+
+[[building]]
+key = "Lookout"
+name = "Lookout"
+summary = "Watches for danger"
+footprint = [2, 2]
+work = 6.0
+requires = "Lodge"
+cost = [["Sticks", 12.0], ["Mud", 2.0]]
+slots = ["Sentry"]
+wear = 0.00065
+model = "watch_mound"
+footing = "mound"
+footing_size = [1.5, 1.5]
+icon = "Lookout"
+hotkey = "O"
+menu = 8
+category = "Colony"
+
+[[building]]
+key = "RaftLanding"
+name = "Raft landing"
+summary = "Stores and rafts goods between ponds"
+footprint = [3, 3]
+work = 10.0
+capacity = 120.0
+requires = "HaulMound"
+cost = [["Sticks", 22.0], ["Mud", 6.0]]
+slots = ["Rafter"]
+stores_all = true
+docks_rafts = true
+wear = 0.00065
+model = "raft_landing"
+footing = "piles"
+footing_size = [2.9, 2.5]
+icon = "RaftLanding"
+hotkey = "P"
+menu = 9
+category = "Logistics"

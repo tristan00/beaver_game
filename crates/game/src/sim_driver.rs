@@ -172,6 +172,7 @@ pub(crate) struct SimulationThread {
     next_sequence: u64,
     pending: Vec<(u64, sim::Command)>,
     clock: Option<(bool, Speed)>,
+    fog_disabled: Option<bool>,
 }
 
 fn receive_sim(mut sim_thread: ResMut<SimulationThread>, mut sim: ResMut<Sim>) {
@@ -187,6 +188,7 @@ fn receive_sim(mut sim_thread: ResMut<SimulationThread>, mut sim: ResMut<Sim>) {
     let old = std::mem::replace(&mut sim.0, snapshot.state);
     if let Some(owner) = &sim_thread.sim_thread { owner.recycle(old); }
     for event in events.into_iter().rev() { sim.0.colony.events.push_front(event); }
+    sim.0.fog.set_disabled(crate::fog_render::fog_removed());
     if !sim_thread.pending.is_empty() {
         sim.0.guess_ahead();
     }
@@ -216,16 +218,25 @@ pub(crate) fn step_sim(time: Res<Time<Real>>, mut clock: ResMut<SimClock>, mut s
     if sim.0.colony.is_collapsed() {
         clock.paused = true;
     }
+    let no_fog = crate::fog_render::fog_removed();
+    if sim.0.fog.disabled != no_fog {
+        sim.0.fog.set_disabled(no_fog);
+    }
     if sim_thread.instance != sim.0.instance || sim_thread.sim_thread.is_none() {
         sim_thread.sim_thread = Some(sim::runtime::SimThread::spawn(sim.0.clone()));
         sim_thread.instance = sim.0.instance;
         sim_thread.next_sequence = 0;
         sim_thread.pending.clear();
         sim_thread.clock = None;
+        sim_thread.fog_disabled = Some(no_fog);
         clock.presentation_days = Some(sim.0.time_days);
         clock.last_latest = Some(sim.0.time_days);
         clock.acc_days = 0.0;
         sim.0.client_commands = Some(Vec::new());
+    }
+    if sim_thread.fog_disabled != Some(no_fog) {
+        if let Err(error) = sim_thread.sim_thread.as_ref().unwrap().fog(no_fog) { error!("{error}"); clock.paused = true; }
+        sim_thread.fog_disabled = Some(no_fog);
     }
     let setting = (clock.paused, clock.speed);
     if sim_thread.clock != Some(setting) {

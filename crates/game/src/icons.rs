@@ -35,7 +35,7 @@ icons! {
     Expand, Colony, Jobs, Follow, Area, Haul, Back,
     Beaver, Adult, Yearling, Kit, MoodGood, MoodOk, MoodBad, Health,
     Spring, Summer, Autumn, Winter, DrySummer,
-    Hourglass, Walk, Tree, Plant, MudBank, Hammer, Crest, Rise, Flood, Push, Drop, Site,
+    Hourglass, Walk, Tree, Plant, Hammer, Crest, Rise, Flood, Push, Drop, Site,
     Building, Home, Upstream, Gauge,
     Widen, Extend,
     Pebbles, Seedling, FoodCache, PebbleHeap, WaterPlant, RoleMender, HaulMound,
@@ -944,12 +944,6 @@ fn draw(icon: Icon, c: &mut Canvas) {
             });
         }
         Plant => sprout(c),
-        MudBank => {
-            c.add(ellipse(12.0, 52.0, 26.0, 37.0).above(52.0));
-            c.add(ellipse(26.0, 52.0, 18.0, 18.0).above(52.0));
-            c.knock(wave(33.0, 60.0, 36.0, 3.4, 1.0, 7.2));
-            c.knock(wave(28.0, 60.0, 50.0, 3.4, 1.0, 7.2));
-        }
         Hammer => mallet(c),
         Crest => {
             c.add(polyline(&[(17.0, 24.0), (32.0, 10.0), (47.0, 24.0)], 7.8));

@@ -1,0 +1,119 @@
+use std::collections::BTreeMap;
+
+use crate::buildings::BuildingId;
+use crate::colony::{BeaverId, DeathCause, Sex, Stage};
+use crate::jobs::Job;
+use crate::SimState;
+
+const LOOK_DAYS: f64 = 0.25;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum What {
+    Known,
+    Born { mother: Option<BeaverId>, father: Option<BeaverId> },
+    Joined,
+    Grew(Stage),
+    Job(Option<Job>),
+    Partner(Option<BeaverId>),
+    Moved(Option<BuildingId>),
+    Died(DeathCause),
+    Left,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Entry {
+    pub day: f64,
+    pub what: What,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Seen {
+    job: Option<Job>,
+    lodge: Option<BuildingId>,
+    partner: Option<BeaverId>,
+    stage: Stage,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Life {
+    pub name: String,
+    pub sex: Sex,
+    pub mother: Option<BeaverId>,
+    pub father: Option<BeaverId>,
+    pub entries: Vec<Entry>,
+    pub here: bool,
+    seen: Seen,
+}
+
+impl Life {
+    pub fn arrived(&self) -> Option<f64> {
+        self.entries.iter().find(|e| matches!(e.what, What::Born { .. } | What::Joined)).map(|e| e.day)
+    }
+    pub fn partnered_since(&self) -> Option<f64> {
+        self.entries.iter().rev().find(|e| matches!(e.what, What::Partner(Some(_)))).map(|e| e.day)
+    }
+    pub fn home_since(&self) -> Option<f64> {
+        self.entries.iter().rev().find(|e| matches!(e.what, What::Moved(_) | What::Born { .. } | What::Joined | What::Known)).map(|e| e.day)
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Lives {
+    pub of: BTreeMap<BeaverId, Life>,
+    next_look: f64,
+}
+
+pub fn step(sim: &mut SimState) {
+    if sim.colony.beavers.is_empty() || sim.time_days < sim.lives.next_look {
+        return;
+    }
+    let now = sim.time_days;
+    let first = sim.lives.of.is_empty();
+    sim.lives.next_look = now + LOOK_DAYS;
+    let mut lives = std::mem::take(&mut sim.lives);
+    for b in &sim.colony.beavers {
+        let seen = Seen { job: crate::jobs::role_of(sim, b.id), lodge: b.lodge, partner: b.mate, stage: b.stage };
+        let Some(life) = lives.of.get_mut(&b.id) else {
+            let what = if first {
+                What::Known
+            } else if b.mother.is_some() && (b.age_days as f64) <= LOOK_DAYS + 1.0 {
+                What::Born { mother: b.mother, father: b.father }
+            } else {
+                What::Joined
+            };
+            let mut entries = vec![Entry { day: now, what }];
+            if seen.job.is_some() {
+                entries.push(Entry { day: now, what: What::Job(seen.job) });
+            }
+            if seen.partner.is_some() {
+                entries.push(Entry { day: now, what: What::Partner(seen.partner) });
+            }
+            lives.of.insert(b.id, Life { name: b.name.clone(), sex: b.sex, mother: b.mother, father: b.father, entries, here: true, seen });
+            continue;
+        };
+        let was = life.seen;
+        if seen.stage != was.stage {
+            life.entries.push(Entry { day: now, what: What::Grew(seen.stage) });
+        }
+        if seen.job != was.job {
+            life.entries.push(Entry { day: now, what: What::Job(seen.job) });
+        }
+        if seen.partner != was.partner {
+            life.entries.push(Entry { day: now, what: What::Partner(seen.partner) });
+        }
+        if seen.lodge != was.lodge {
+            life.entries.push(Entry { day: now, what: What::Moved(seen.lodge) });
+        }
+        life.seen = seen;
+        life.name.clone_from(&b.name);
+    }
+    for (id, life) in lives.of.iter_mut().filter(|(_, l)| l.here) {
+        if sim.colony.beaver(*id).is_some() {
+            continue;
+        }
+        life.here = false;
+        let body = sim.agents.remains.bodies.iter().find(|b| b.id == *id).map(|b| b.cause);
+        life.entries.push(Entry { day: now, what: body.map_or(What::Left, What::Died) });
+    }
+    sim.lives = lives;
+}

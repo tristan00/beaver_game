@@ -97,7 +97,7 @@ pub fn pick(s: &sim::SimState, drawn: Option<&BeaverDrawn>, cell: Cell, p: (f32,
     if let Some(b) = s.buildings.buildings.iter().find(|b| !b.kind.allows_buildings_inside() && b.cells().any(|c| c == cell)) { return Selection::Site(b.id); }
     if let Some(fid) = s.fields.field_at(cell) { return Selection::Field(fid); }
     if let Some(b) = s.buildings.buildings.iter().find(|b| b.kind.allows_buildings_inside() && b.cells().any(|c| c == cell)) { return Selection::Site(b.id); }
-    if let Some(r) = s.resources.at(cell).find(|r| r.amount > 0.0 || r.kind.flowing()) { return Selection::Tree(r.id); }
+    if let Some(r) = s.resources.at(cell).find(|r| r.amount > 0.0) { return Selection::Tree(r.id); }
     Selection::Cell(cell)
 }
 
@@ -1322,10 +1322,11 @@ pub fn mood_icon(m: f32) -> (Icon, Color) {
 
 pub fn cell_rows(s: &sim::SimState, (x, y): Cell) -> Vec<(Icon, Color, &'static str, String)> {
     let (h, d) = (s.height.get(x, y).copied().unwrap_or(0.0), s.water.depth.get(x, y).copied().unwrap_or(0.0));
-    let mut rows = vec![(Icon::ViewElevation, MUTED, "Elevation", num(h))];
+    let asl = s.world.sea_level_m;
+    let mut rows = vec![(Icon::ViewElevation, MUTED, "Elevation", format!("{:.1} m", h + asl))];
     if d > 0.01 {
         rows.push((Icon::Drop, WATER, "Depth", format!("{d:.2} m")));
-        rows.push((Icon::Crest, WATER, "Level", format!("{:.2} m", h + d)));
+        rows.push((Icon::Crest, WATER, "Level", format!("{:.2} m", h + d + asl)));
     }
     rows
 }

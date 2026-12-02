@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sim", "crates/game"]
+members = ["crates/env", "crates/world", "crates/rules", "crates/agents", "crates/sim", "crates/game"]
 
 [workspace.package]
 edition = "2024"
@@ -12,6 +12,18 @@ opt-level = 0
 [profile.dev.package."*"]
 opt-level = 3
 
+[profile.dev.package.env]
+opt-level = 2
+
+[profile.dev.package.world]
+opt-level = 2
+
+[profile.dev.package.rules]
+opt-level = 2
+
+[profile.dev.package.agents]
+opt-level = 2
+
 [profile.dev.package.sim]
 opt-level = 2
 
@@ -20,6 +32,18 @@ debug = false
 strip = "symbols"
 opt-level = 2
 panic = "abort"
+
+[profile.release.package.env]
+opt-level = 3
+
+[profile.release.package.world]
+opt-level = 3
+
+[profile.release.package.rules]
+opt-level = 3
+
+[profile.release.package.agents]
+opt-level = 3
 
 [profile.release.package.sim]
 opt-level = 3

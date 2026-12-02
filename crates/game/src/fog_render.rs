@@ -5,6 +5,17 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::Indices;
 use bevy::render::render_resource::PrimitiveTopology;
 use bevy::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+static FOG_REMOVED: AtomicBool = AtomicBool::new(false);
+
+pub fn fog_removed() -> bool {
+    FOG_REMOVED.load(Relaxed)
+}
+
+pub fn set_fog_removed(removed: bool) {
+    FOG_REMOVED.store(removed, Relaxed);
+}
 
 const LIFT: f32 = 1.0;
 const DENSITY: f32 = 1.0;
@@ -19,6 +30,7 @@ struct FogState {
     instance: Option<u64>,
     revision: u64,
     next: f32,
+    disabled: bool,
 }
 
 pub fn unexplored(s: &sim::SimState, cell: (usize, usize)) -> bool {
@@ -41,12 +53,22 @@ fn update_fog(
     mut state: ResMut<FogState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    sheets: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>), With<FogSheet>>,
+    mut sheets: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>, &mut Visibility), With<FogSheet>>,
 ) {
+    if sim.0.fog.disabled {
+        for (_, _, _, mut vis) in &mut sheets {
+            vis.set_if_neq(Visibility::Hidden);
+        }
+        state.disabled = true;
+        return;
+    }
+    let toggled = state.disabled;
+    state.disabled = false;
     let winter = crate::seasonal::snow(season.phase);
     let tint = Color::srgb(1.0 + 0.28 * winter, 1.0 + 0.22 * winter, 1.0 + 0.55 * winter);
-    if season.is_changed() {
-        for (_, _, mat) in &sheets {
+    for (_, _, mat, mut vis) in &mut sheets {
+        vis.set_if_neq(Visibility::Inherited);
+        if season.is_changed() || toggled {
             if let Some(mut m) = materials.get_mut(&mat.0) {
                 m.base_color = tint;
             }
@@ -54,20 +76,20 @@ fn update_fog(
     }
     let now = time.elapsed_secs();
     let fresh = state.instance != Some(sim.0.instance);
-    if !fresh && (state.revision == sim.0.fog.revision || now < state.next) {
+    if !fresh && !toggled && (state.revision == sim.0.fog.revision || now < state.next) {
         return;
     }
     state.next = now + REBUILD_SECS;
     state.revision = sim.0.fog.revision;
     let mesh = fog_mesh(&sim.0);
     if fresh {
-        for (e, _, _) in &sheets {
+        for (e, _, _, _) in &sheets {
             commands.entity(e).despawn();
         }
         let material = materials.add(StandardMaterial { base_color: tint, unlit: true, alpha_mode: AlphaMode::Blend, double_sided: true, cull_mode: None, ..default() });
-        commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material), Transform::IDENTITY, FogSheet, bevy::light::NotShadowCaster));
+        commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material), Transform::IDENTITY, Visibility::Inherited, FogSheet, bevy::light::NotShadowCaster));
         state.instance = Some(sim.0.instance);
-    } else if let Some((_, m, _)) = sheets.iter().next() {
+    } else if let Some((_, m, _, _)) = sheets.iter().next() {
         if let Some(mut old) = meshes.get_mut(&m.0) {
             *old = mesh;
         }

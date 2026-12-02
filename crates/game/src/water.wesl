@@ -181,13 +181,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     var edge_d = depth;
     if depth < 0.14 {
-        let edge_n = (noise(p * 1.9 + vec2(3.1, 7.4)) * 0.65 + noise(p * 4.2 - vec2(5.2, 1.7)) * 0.35) * 0.045;
+        let edge_n = (noise(p * 1.9 + vec2(3.1, 7.4)) * 0.65 + noise(p * 4.2 - vec2(5.2, 1.7)) * 0.35) * 0.036;
         edge_d = max(depth + edge_n * smoothstep(0.0, 0.08, depth), 0.0);
     }
     var shore = 0.0;
-    if edge_d < 0.045 {
-        let lace = noise(p * 2.3 + vec2(t * 0.15, -t * 0.11)) * 0.5 + 0.5;
-        shore = (1.0 - smoothstep(0.0, 0.045, edge_d)) * smoothstep(0.45, 0.85, lace) * (0.14 + 0.2 * smoothstep(0.05, 0.4, speed));
+    if edge_d < 0.038 {
+        let lace = noise(p * 2.5 + vec2(t * 0.15, -t * 0.11)) * 0.5 + 0.5;
+        shore = (1.0 - smoothstep(0.0, 0.038, edge_d)) * smoothstep(0.48, 0.86, lace) * (0.10 + 0.22 * smoothstep(0.05, 0.4, speed));
     }
     var rapids = 0.0;
     if white > 0.001 {

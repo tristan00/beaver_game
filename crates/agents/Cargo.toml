@@ -1,0 +1,13 @@
+[package]
+name = "agents"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+rules = { path = "../rules" }
+world = { path = "../world" }
+rand_core = "0.10"
+rand_pcg = { version = "0.10", features = ["serde"] }
+
+[dev-dependencies]
+env = { path = "../env" }

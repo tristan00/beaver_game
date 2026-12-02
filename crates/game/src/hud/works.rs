@@ -99,8 +99,9 @@ pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::G
         _ => pond.unwrap_or(g.sill()),
     };
     let lock = sim::locks::is_lock(s, g.cell);
+    let asl = s.world.sea_level_m;
     let (col, tip) = if g.built && g.pending.is_none() {
-        (WOOD, Tip::name(setting_name(g.setting)).line("Sill", format!("{} m", num(g.sill()))))
+        (WOOD, Tip::name(setting_name(g.setting)).line("Sill", format!("{:.2} m", g.sill() + asl)))
     } else if g.built {
         (WARN, Tip::name(format!("To be {}", setting_name(wanted))).line("A builder will set it", ""))
     } else {
@@ -115,8 +116,8 @@ pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::G
             let on = std::mem::discriminant(&wanted) == std::mem::discriminant(&setting);
             let tip = match setting {
                 GateSetting::Shut => Tip::name("Shut").line("No water gets through", ""),
-                GateSetting::Level(_) => Tip::name("Level").line("Holds the pond at the sill", "").line("Sill", format!("{} m", num(g.sill_of(setting)))),
-                GateSetting::Open => Tip::name("Open").line("Lets the pond down", "").line("Floor", format!("{} m", num(g.floor))),
+                GateSetting::Level(_) => Tip::name("Level").line("Holds the pond at the sill", "").line("Sill", format!("{:.2} m", g.sill_of(setting) + asl)),
+                GateSetting::Open => Tip::name("Open").line("Lets the pond down", "").line("Floor", format!("{:.2} m", g.floor + asl)),
             };
             let look = if on { Small::On } else { Small::Idle };
             match usable {
@@ -125,7 +126,7 @@ pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::G
             };
         }
         if matches!(wanted, GateSetting::Level(_)) {
-            sill_steps(r, id, g, level_at);
+            sill_steps(r, id, g, level_at, asl);
         }
         r.spacer();
         if show_lock {
@@ -139,14 +140,14 @@ pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::G
     row.bg(FAINT);
 }
 
-fn sill_steps(r: &mut Ui, id: BuildingId, g: &sim::gates::Gate, level_at: f32) {
+fn sill_steps(r: &mut Ui, id: BuildingId, g: &sim::gates::Gate, level_at: f32, asl: f32) {
     let sill = g.sill_of(GateSetting::Level(level_at));
     let step = sim::canals::GATE_STEP;
     let down = sill > g.floor + 1e-3;
     let up = sill < g.top - 1e-3;
     let cm = format!("{:.0} cm", step * 100.0);
     r.small_button(Some(Icon::Minus), None, down.then_some(HudAction::Cmd(sim::Command::SetGate { building: id, cell: g.cell, setting: GateSetting::Level(sill - step) })), Tip::name("Lower the sill").line(if down { cm.as_str() } else { "As low as it goes" }, ""), Small::Idle);
-    r.bold(format!("{} m", num(sill)), 12.0, INK).tip(Tip::name("Sill").line("The pond is held here", ""));
+    r.bold(format!("{:.2} m", sill + asl), 12.0, INK).tip(Tip::name("Sill").line("The pond is held here", ""));
     r.small_button(Some(Icon::Plus), None, up.then_some(HudAction::Cmd(sim::Command::SetGate { building: id, cell: g.cell, setting: GateSetting::Level(sill + step) })), Tip::name("Raise the sill").line(if up { cm.as_str() } else { "As high as it goes" }, ""), Small::Idle);
 }
 
@@ -303,7 +304,7 @@ pub fn chips(c: &Ctx, u: &mut Ui, id: BuildingId, gates: &[sim::gates::Gate], ro
             let name = if lock { "Lock" } else { "Gate" };
             let tip = match brought {
                 Some(_) => Tip::name(name).line("Brought", "of what it needs"),
-                None => Tip::name(name).line(setting_name(g.setting), format!("sill {} m", num(g.sill()))),
+                None => Tip::name(name).line(setting_name(g.setting), format!("sill {:.2} m", g.sill() + s.world.sea_level_m)),
             };
             v.tip(tip).action(HudAction::GateChip(id, g.cell));
         }

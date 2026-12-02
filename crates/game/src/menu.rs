@@ -24,6 +24,7 @@ pub struct Menu {
     pub ui_scale: f32,
     pub fullscreen: bool,
     pub vsync: bool,
+    pub fog_of_war: bool,
     pub edge_pan: bool,
     pub pan_speed: f32,
     confirm: Option<MenuAction>,
@@ -49,7 +50,7 @@ struct PendingValley {
 enum MenuAction {
     NewGame, OpenLoad, LoadSave(usize), Save, MapPrev, MapNext, OpenSettings, Back,
     Resume, Restart, ToTitle, Quit, Scale(f32),
-    Fahrenheit(bool), DevSpeed(bool), Fullscreen(bool), Vsync(bool), EdgePan(bool), PanSpeed(f32),
+    Fahrenheit(bool), DevSpeed(bool), Fullscreen(bool), Vsync(bool), FogOfWar(bool), EdgePan(bool), PanSpeed(f32),
     Volume(crate::audio::Channel, f32), Ask(Ask), Confirm(bool),
 }
 
@@ -70,12 +71,13 @@ impl Plugin for MenuPlugin {
         let cli = app.world().resource::<Cli>().clone();
         let first = if cli.load.is_some() { None } else { Some(Screen::Start) };
         let prefs = load_prefs();
+        crate::fog_render::set_fog_removed(!prefs.fog_of_war);
         let map = app.world().resource::<CurrentMap>().0.clone();
         app.insert_resource(crate::input::CameraSettings { edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed })
             .insert_resource(Menu {
                 screen: first, back_to: if first == Some(Screen::Pause) { Screen::Pause } else { Screen::Start }, was_paused: true,
                 map, ui_scale: prefs.ui_scale,
-                fullscreen: prefs.fullscreen, vsync: prefs.vsync, edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed,
+                fullscreen: prefs.fullscreen, vsync: prefs.vsync, fog_of_war: prefs.fog_of_war, edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed,
                 confirm: None, loading: false, load_error: None, saves: Vec::new(), saved: None,
             })
             .init_resource::<MenuOpen>()
@@ -179,6 +181,11 @@ fn menu_actions(
             MenuAction::Vsync(on) => {
                 menu.vsync = on;
                 if let Ok(mut w) = windows.single_mut() { w.present_mode = if on { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync }; }
+                save_prefs(&menu);
+            }
+            MenuAction::FogOfWar(on) => {
+                menu.fog_of_war = on;
+                crate::fog_render::set_fog_removed(!on);
                 save_prefs(&menu);
             }
             MenuAction::EdgePan(on) => { menu.edge_pan = on; cam_cfg.edge_pan = on; save_prefs(&menu); }
@@ -434,6 +441,7 @@ fn settings_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons, vol
     hud::bold(p, "Display", 12.0, MUTED);
     toggle_row(p, "Window", "Windowed", "Borderless", menu.fullscreen, MenuAction::Fullscreen);
     toggle_row(p, "VSync", "Off", "On", menu.vsync, MenuAction::Vsync);
+    toggle_row(p, "Fog of war", "Off", "On", menu.fog_of_war, MenuAction::FogOfWar);
     setting_row(p, "UI size", 4.0, |b| for s in SCALES { button(b, &format!("{:.0}%", s * 100.0), MenuAction::Scale(s), FAINT, (menu.ui_scale - s).abs() < 0.01); });
     hud::bold(p, "Camera & Units", 12.0, MUTED);
     toggle_row(p, "Edge pan", "Off", "On", menu.edge_pan, MenuAction::EdgePan);
@@ -460,6 +468,7 @@ struct Prefs {
     ui_scale: f32,
     fullscreen: bool,
     vsync: bool,
+    fog_of_war: bool,
     edge_pan: bool,
     pan_speed: f32,
 }
@@ -467,7 +476,7 @@ struct Prefs {
 fn prefs_path() -> std::path::PathBuf { crate::savegame::save_dir().join("settings.txt") }
 
 fn load_prefs() -> Prefs {
-    let mut p = Prefs { ui_scale: 1.0, fullscreen: true, vsync: true, edge_pan: true, pan_speed: 1.0 };
+    let mut p = Prefs { ui_scale: 1.0, fullscreen: true, vsync: true, fog_of_war: true, edge_pan: true, pan_speed: 1.0 };
     let Ok(text) = std::fs::read_to_string(prefs_path()) else { return p };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -475,6 +484,7 @@ fn load_prefs() -> Prefs {
             "ui_scale" => if let Ok(x) = v.trim().parse::<f32>() && SCALES.iter().any(|&s| (s - x).abs() < 0.02) { p.ui_scale = x; }
             "fullscreen" => p.fullscreen = v.trim() != "off",
             "vsync" => p.vsync = v.trim() != "off",
+            "fog_of_war" => p.fog_of_war = v.trim() != "off",
             "edge_pan" => p.edge_pan = v.trim() != "off",
             "pan_speed" => if let Ok(x) = v.trim().parse::<f32>() && (0.3..=2.5).contains(&x) { p.pan_speed = x; }
             _ => {}
@@ -486,8 +496,8 @@ fn load_prefs() -> Prefs {
 fn save_prefs(menu: &Menu) {
     let flag = |b: bool| if b { "on" } else { "off" };
     let text = format!(
-        "ui_scale={:.2}\nfullscreen={}\nvsync={}\nedge_pan={}\npan_speed={:.2}\n",
-        menu.ui_scale, flag(menu.fullscreen), flag(menu.vsync), flag(menu.edge_pan), menu.pan_speed
+        "ui_scale={:.2}\nfullscreen={}\nvsync={}\nfog_of_war={}\nedge_pan={}\npan_speed={:.2}\n",
+        menu.ui_scale, flag(menu.fullscreen), flag(menu.vsync), flag(menu.fog_of_war), flag(menu.edge_pan), menu.pan_speed
     );
     let _ = std::fs::create_dir_all(crate::savegame::save_dir());
     let _ = std::fs::write(prefs_path(), text);

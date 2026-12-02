@@ -662,7 +662,7 @@ pub fn paw_load_mesh(good: sim::buildings::Good) -> Mesh {
                 (v(0.11, 0.07, -0.02), v(0.13, 0.085, 0.11), 2.5),
                 (v(0.01, 0.12, 0.04), v(0.10, 0.075, 0.09), 0.9),
             ] {
-                let c = super::deposits::pebble_colour(&mut r, false);
+                let c = super::rocks::pebble_colour(&mut r, false);
                 mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), pos) * Mat4::from_scale(rad), 7, 4, mix(c, hex(0x2E2A26), 0.3), c);
             }
         }
@@ -719,7 +719,7 @@ pub fn heap_mesh(good: sim::buildings::Good) -> Mesh {
             let mut r = Rng(649);
             for (k, (x, z)) in [(0.0f32, 0.0f32), (0.22, 0.12), (-0.2, 0.15), (0.05, -0.22), (-0.15, -0.12), (0.18, -0.12), (-0.06, 0.2)].into_iter().enumerate() {
                 let rad = 0.13 + 0.03 * (k % 2) as f32;
-                let c = super::deposits::pebble_colour(&mut r, false);
+                let c = super::rocks::pebble_colour(&mut r, false);
                 mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_y(r.range(0.0, TAU)), v(x, rad * 0.55, z)) * Mat4::from_scale(v(rad * 1.15, rad * 0.7, rad * 0.9)), 7, 4, mix(c, hex(0x2E2A26), 0.32), c);
             }
         }

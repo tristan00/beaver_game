@@ -549,8 +549,6 @@ fn resource(c: &Ctx, id: sim::resources::ResourceId) -> Option<VNode> {
         amount = amount.line("A day", format!("{:+.2}", sim::resources::plant_regrow(r, growth) * boost - sim::resources::plant_decay(growth) * r.amount));
         if (boost - 1.0).abs() > 0.005 { amount = amount.line("Field", format!("×{boost:.2}")); }
         if !r.wet { amount = amount.line("Dry ground", "×0"); } else if (growth - 1.0).abs() > 0.005 { amount = amount.line("Season", format!("×{growth:.2}")); }
-    } else if r.kind.flowing() {
-        amount = if r.wet { amount.line("A day", format!("+{:.2}", sim::resources::RIVER_MUD_PER_DAY)) } else { amount.line("Not flowing", "×0") };
     }
     let name = r.plant.map_or(resource_name(r.kind), |p| p.name());
     let plant_gb = r.plant.and_then(|p| sim::fields::cell_breakdown(s, r.cell, sim::fields::Species::Plant(p)).map(|(_, gb)| (p.aquatic(), gb)));

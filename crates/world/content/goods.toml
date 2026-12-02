@@ -1,0 +1,47 @@
+[[good]]
+key = "Food"
+name = "Food"
+load = 4.0
+pace = 0.5
+land_pace = 0.5
+floats = true
+edible = true
+icon = "Food"
+colour = [0.9, 0.42, 0.5]
+model = "food"
+held_in_paws = true
+
+[[good]]
+key = "Sticks"
+name = "Sticks"
+load = 4.0
+pace = 0.5
+land_pace = 0.3
+floats = true
+icon = "Sticks"
+colour = [0.88, 0.76, 0.52]
+model = "sticks"
+
+[[good]]
+key = "Mud"
+name = "Mud"
+load = 4.0
+pace = 0.5
+land_pace = 0.5
+floats = true
+icon = "Mud"
+colour = [0.66, 0.6, 0.42]
+model = "mud"
+held_in_paws = true
+worked_in_paws = true
+
+[[good]]
+key = "Pebbles"
+name = "Pebbles"
+load = 1.5
+pace = 0.3
+land_pace = 0.3
+icon = "Pebbles"
+colour = [0.7, 0.71, 0.74]
+model = "pebbles"
+held_in_paws = true

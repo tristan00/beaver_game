@@ -1,0 +1,470 @@
+use crate::grid::Grid;
+use std::fmt;
+pub use crate::tuning::buildings::*;
+
+pub use crate::content::{Good, PerId};
+
+pub use crate::content::Amount;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum StoresError {
+    InvalidAmount(f32),
+    Insufficient { good: Good, needed: f32, have: f32 },
+}
+
+impl fmt::Display for StoresError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoresError::InvalidAmount(a) => write!(f, "invalid amount {a} (must be finite and >= 0)"),
+            StoresError::Insufficient { good, needed, have } => {
+                write!(f, "not enough {good:?}: need {needed}, have {have}")
+            }
+        }
+    }
+}
+
+fn check_amount(a: f32) -> Result<(), StoresError> {
+    if a.is_finite() && a >= 0.0 { Ok(()) } else { Err(StoresError::InvalidAmount(a)) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum Producer {
+    Building(BuildingId),
+    Order,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum Use {
+    EatenAdults,
+    EatenYearlings,
+    EatenKits,
+    Spoiled,
+    Sites,
+    Repairs,
+    Other,
+}
+
+impl Use {
+    pub const ALL: [Use; 7] = [
+        Use::EatenAdults,
+        Use::EatenYearlings,
+        Use::EatenKits,
+        Use::Spoiled,
+        Use::Sites,
+        Use::Repairs,
+        Use::Other,
+    ];
+    pub const COUNT: usize = Self::ALL.len();
+    pub fn index(self) -> usize {
+        self as usize
+    }
+    pub fn eaten_by(stage: crate::colony::Stage) -> Use {
+        match stage {
+            crate::colony::Stage::Kit => Use::EatenKits,
+            crate::colony::Stage::Yearling => Use::EatenYearlings,
+            crate::colony::Stage::Adult => Use::EatenAdults,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Stores {
+    pub inventory: crate::inventory::Inventory,
+    capacity: PerId<Good, f32>,
+    pub produced_total: PerId<Good, f32>,
+    pub consumed_total: PerId<Good, f32>,
+    pub produced_by: std::collections::BTreeMap<(Producer, Good), f32>,
+    pub consumed_by: [PerId<Good, f32>; Use::COUNT],
+    pub pond_in: std::collections::BTreeMap<(crate::ponds::PondId, Good), f32>,
+    pub pond_out: std::collections::BTreeMap<(crate::ponds::PondId, Good), f32>,
+}
+
+impl Default for Stores {
+    fn default() -> Self {
+        Self {
+            inventory: Default::default(),
+            capacity: PerId::filled(BASE_CAPACITY),
+            produced_total: PerId::default(),
+            consumed_total: PerId::default(),
+            produced_by: Default::default(),
+            consumed_by: std::array::from_fn(|_| PerId::default()),
+            pond_in: Default::default(),
+            pond_out: Default::default(),
+        }
+    }
+}
+
+impl Stores {
+    pub fn book_pond_in(&mut self, pond: crate::ponds::PondId, good: Good, amount: f32) {
+        if amount > 0.0 {
+            *self.pond_in.entry((pond, good)).or_default() += amount;
+        }
+    }
+    pub fn book_pond_out(&mut self, pond: crate::ponds::PondId, good: Good, amount: f32) {
+        if amount > 0.0 {
+            *self.pond_out.entry((pond, good)).or_default() += amount;
+        }
+    }
+    pub fn book_delivery(&mut self, pond: crate::ponds::PondId, good: Good, amount: f32, fresh: Option<Producer>, use_: Use) {
+        if let Some(who) = fresh {
+            self.produced_total[good] += amount;
+            *self.produced_by.entry((who, good)).or_insert(0.0) += amount;
+            self.book_pond_in(pond, good, amount);
+        }
+        self.consumed_total[good] += amount;
+        self.consumed_by[use_.index()][good] += amount;
+        self.book_pond_out(pond, good, amount);
+    }
+    pub fn book_used(&mut self, pond: crate::ponds::PondId, good: Good, amount: f32, use_: Use) {
+        self.consumed_total[good] += amount;
+        self.consumed_by[use_.index()][good] += amount;
+        self.book_pond_out(pond, good, amount);
+    }
+    pub fn amount(&self, g: Good) -> f32 {
+        self.inventory.total(g)
+    }
+    pub fn stock_of(&self, b: BuildingId, g: Good) -> f32 {
+        self.inventory.at(b, g)
+    }
+    pub fn capacity(&self, g: Good) -> f32 {
+        self.capacity[g]
+    }
+
+    pub fn take_from(&mut self, owner: BuildingId, good: Good, amount: f32) -> f32 {
+        self.inventory.take(owner, good, amount)
+    }
+    pub fn withdraw_from_for(&mut self, owner: BuildingId, pond: crate::ponds::PondId, good: Good, amount: f32, use_: Use) -> f32 {
+        let got = self.inventory.take(owner, good, amount);
+        if got > 0.0 {
+            self.book_used(pond, good, got, use_);
+        }
+        got
+    }
+    pub fn put_at(&mut self, owner: BuildingId, good: Good, amount: f32) -> Result<f32, StoresError> {
+        check_amount(amount)?;
+        self.inventory.put(owner, good, amount);
+        Ok(amount)
+    }
+    pub fn produce_at(&mut self, owner: BuildingId, pond: crate::ponds::PondId, good: Good, amount: f32, who: Producer) -> Result<f32, StoresError> {
+        let taken = self.put_at(owner, good, amount)?;
+        self.produced_total[good] += taken;
+        *self.produced_by.entry((who, good)).or_default() += taken;
+        self.book_pond_in(pond, good, taken);
+        Ok(taken)
+    }
+}
+
+pub use crate::content::BuildingKind;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct BuildingId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Status {
+    Site,
+    Complete,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Building {
+    pub id: BuildingId,
+    pub kind: BuildingKind,
+    pub pos: (usize, usize),
+    pub status: Status,
+    pub condition: f32,
+    pub reinforced: bool,
+    pub pebbled: bool,
+    pub water_bound: bool,
+    pub dam: Option<Box<crate::dams::Dam>>,
+    pub canal: Option<Box<crate::canals::Canal>>,
+}
+
+impl Building {
+    pub fn new(id: BuildingId, kind: BuildingKind, pos: (usize, usize), status: Status) -> Self {
+        Building {
+            id,
+            kind,
+            pos,
+            status,
+            condition: 1.0,
+            reinforced: false,
+            pebbled: false,
+            water_bound: false,
+            dam: None,
+            canal: None,
+        }
+    }
+    pub fn is_home_ready(&self) -> bool { self.kind.is_home() && self.is_complete() }
+    pub fn home_condition(&self, depth: &crate::grid::Grid<f32>) -> f32 {
+        if flooded(self, depth) { 0.0 } else { self.condition }
+    }
+    pub fn work_area(&self) -> Option<crate::work::Area> {
+        self.kind.work_area_at(self.cells().next().unwrap_or(self.pos))
+    }
+    pub fn gates(&self) -> &[crate::gates::Gate] {
+        if let Some(d) = self.dam.as_deref() {
+            &d.gates
+        } else if let Some(k) = self.canal.as_deref() {
+            &k.gates
+        } else {
+            &[]
+        }
+    }
+    pub fn gates_mut(&mut self) -> &mut [crate::gates::Gate] {
+        if let Some(d) = self.dam.as_deref_mut() {
+            &mut d.gates
+        } else if let Some(k) = self.canal.as_deref_mut() {
+            &mut k.gates
+        } else {
+            &mut []
+        }
+    }
+    pub fn centre(&self) -> (f32, f32) {
+        let (w, h) = self.kind.spec().footprint;
+        (self.pos.0 as f32 + w as f32 / 2.0, self.pos.1 as f32 + h as f32 / 2.0)
+    }
+    pub fn operational(&self) -> bool { self.is_complete() && self.condition > MIN_OPERATIONAL_CONDITION }
+    pub fn durability(&self) -> f32 {
+        if self.reinforced { crate::maintenance::lasts(self.kind, crate::maintenance::Refit::Reinforce) } else { 1.0 }
+    }
+    pub fn is_complete(&self) -> bool {
+        self.status == Status::Complete
+    }
+    pub fn blocks_cell(&self, cell: (usize, usize)) -> bool {
+        if self.kind.allows_buildings_inside() {
+            self.canal.as_deref().is_some_and(|k| k.cells.iter().any(|c| !c.done && c.cell == cell))
+        } else {
+            self.cells().any(|c| c == cell)
+        }
+    }
+    pub fn cells(&self) -> BuildingCells<'_> {
+        if let Some(d) = self.dam.as_deref() {
+            BuildingCells::Dam(d.cells.iter())
+        } else if let Some(k) = self.canal.as_deref() {
+            BuildingCells::Canal(k.cells.iter())
+        } else {
+            let (w, h) = self.kind.spec().footprint;
+            BuildingCells::Rect { x0: self.pos.0, y0: self.pos.1, w, total: w * h, i: 0 }
+        }
+    }
+}
+
+pub enum BuildingCells<'a> {
+    Rect { x0: usize, y0: usize, w: usize, total: usize, i: usize },
+    Dam(std::slice::Iter<'a, crate::dams::DamCell>),
+    Canal(std::slice::Iter<'a, crate::canals::CanalCell>),
+}
+
+impl Iterator for BuildingCells<'_> {
+    type Item = (usize, usize);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            BuildingCells::Rect { x0, y0, w, total, i } => {
+                if *i >= *total { return None; }
+                let k = *i;
+                *i += 1;
+                Some((*x0 + k % *w, *y0 + k / *w))
+            }
+            BuildingCells::Dam(it) => it.next().map(|c| c.cell),
+            BuildingCells::Canal(it) => it.next().map(|c| c.cell),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum BuildError {
+    Unexplored,
+    OutOfBounds,
+    Blocked,
+    TooClose,
+    BlocksDoor,
+    NeedsWater,
+    TooDeep,
+    Stores(StoresError),
+    UnknownBuilding(BuildingId),
+    Locked(BuildingKind),
+    LockedPop(usize),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unexplored => write!(f, "Unexplored: the colony has not seen that ground"),
+            Self::OutOfBounds => write!(f, "Outside the map"),
+            Self::Blocked => write!(f, "Something is already built here"),
+            Self::TooClose => write!(f, "Leave a cell between buildings"),
+            Self::BlocksDoor => write!(f, "Would block a home's door"),
+            Self::NeedsWater => write!(f, "Must touch water"),
+            Self::TooDeep => write!(f, "Water is too deep"),
+            Self::Locked(k) => write!(f, "Needs a finished {} first", k.spec().name.to_lowercase()),
+            Self::LockedPop(n) => write!(f, "Needs {n} beavers first"),
+            _ => write!(f, "{self:?}"),
+        }
+    }
+}
+impl std::error::Error for BuildError {}
+impl From<StoresError> for BuildError {
+    fn from(e: StoresError) -> Self {
+        BuildError::Stores(e)
+    }
+}
+#[derive(Clone, Copy)]
+pub struct Terrain<'a> {
+    pub depth: &'a Grid<f32>,
+}
+
+impl Terrain<'_> {
+    fn wet(&self, x: usize, y: usize) -> bool {
+        self.depth.get(x, y).is_some_and(|&d| d >= WET_DEPTH)
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Buildings {
+    pub stores: Stores,
+    pub buildings: Vec<Building>,
+    #[serde(skip)]
+    pub wrecked: std::collections::BTreeSet<BuildingId>,
+    next_id: u64,
+}
+
+pub fn flood_depth(b: &Building, depth: &Grid<f32>) -> f32 {
+    footprint_depth(b.kind, b.pos, |x, y| depth.get(x, y).copied().unwrap_or(0.0))
+}
+
+pub fn footprint_depth(kind: BuildingKind, pos: (usize, usize), at: impl Fn(usize, usize) -> f32) -> f32 {
+    if kind.is_waterworks() {
+        return 0.0;
+    }
+    let (w, h) = kind.spec().footprint;
+    let n = (w * h).max(1) as f32;
+    (0..h).flat_map(|dy| (0..w).map(move |dx| (pos.0 + dx, pos.1 + dy))).map(|(x, y)| at(x, y).max(0.0)).sum::<f32>() / n
+}
+
+pub fn flooded(b: &Building, depth: &Grid<f32>) -> bool {
+    b.is_complete() && !b.kind.is_waterworks() && flood_depth(b, depth) > MAX_BUILDING_DEPTH
+}
+
+impl Buildings {
+    pub fn unusable(&self, b: &Building, depth: &Grid<f32>) -> bool {
+        self.stranded(b, depth) || flooded(b, depth)
+    }
+
+    pub fn stranded(&self, b: &Building, depth: &Grid<f32>) -> bool {
+        if !b.is_complete() || !b.water_bound {
+            return false;
+        }
+        let (w, h) = b.kind.spec().footprint;
+        let (x0, y0) = (b.pos.0.saturating_sub(1), b.pos.1.saturating_sub(1));
+        !(y0..=b.pos.1 + h).any(|y| (x0..=b.pos.0 + w).any(|x| depth.get(x, y).is_some_and(|&d| d >= KEEP_WET_DEPTH)))
+    }
+
+    pub fn building(&self, id: BuildingId) -> Option<&Building> {
+        self.buildings.binary_search_by_key(&id, |b| b.id).ok().map(|i| &self.buildings[i])
+            .or_else(|| self.buildings.iter().find(|b| b.id == id))
+    }
+    pub fn fresh_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn footprint(kind: BuildingKind, pos: (usize, usize)) -> Vec<(usize, usize)> {
+        Building::new(BuildingId(0), kind, pos, Status::Complete).cells().collect()
+    }
+
+    fn check_ground(&self, kind: BuildingKind, pos: (usize, usize), terrain: Terrain) -> Result<(), BuildError> {
+        let cells = Self::footprint(kind, pos);
+        if cells.iter().any(|&(x, y)| !terrain.depth.in_bounds(x, y)) {
+            return Err(BuildError::OutOfBounds);
+        }
+        if self.buildings.iter().any(|b| if kind.allows_buildings_inside() { b.cells().any(|c| cells.contains(&c)) } else { cells.iter().any(|&c| b.blocks_cell(c)) }) {
+            return Err(BuildError::Blocked);
+        }
+        let solid = |k: BuildingKind| !k.is_waterworks();
+        if solid(kind) && self.buildings.iter().filter(|b|solid(b.kind)).any(|b|
+            b.cells().any(|p|cells.iter().any(|c|p.0.abs_diff(c.0).max(p.1.abs_diff(c.1))<=1))) {
+            return Err(BuildError::TooClose);
+        }
+        if solid(kind) && self.buildings.iter().any(|b| b.kind.is_home() && cells.contains(&crate::nav::lodge_entrance(b.pos))) {
+            return Err(BuildError::Blocked);
+        }
+        if kind.is_home() {
+            let door = crate::nav::lodge_entrance(pos);
+            if !terrain.depth.in_bounds(door.0, door.1) { return Err(BuildError::OutOfBounds); }
+            if self.buildings.iter().any(|b| solid(b.kind) && b.cells().any(|c| c == door)) {
+                return Err(BuildError::Blocked);
+            }
+        }
+        if solid(kind) {
+            let neighbours = |(x, y): (usize, usize)| {
+                [x.checked_sub(1).map(|x| (x, y)), y.checked_sub(1).map(|y| (x, y)),
+                    Some((x + 1, y)), Some((x, y + 1))].into_iter().flatten()
+            };
+            let open = |c: (usize, usize)| terrain.depth.in_bounds(c.0, c.1)
+                && !cells.contains(&c)
+                && !self.buildings.iter().any(|b| solid(b.kind) && b.cells().any(|p| p == c));
+            for (home, at) in self.buildings.iter().map(|b| (b.kind, b.pos)).chain(std::iter::once((kind, pos))) {
+                let access = match home {
+                    h if h.is_home() => {
+                        let door = crate::nav::lodge_entrance(at);
+                        if !cells.iter().any(|c| c.0.abs_diff(door.0) + c.1.abs_diff(door.1) <= 1) { continue; }
+                        open(door) && neighbours(door).any(open)
+                    }
+                    _ => continue,
+                };
+                if !access { return Err(BuildError::BlocksDoor); }
+            }
+        }
+        if kind.needs_water() && !cells.iter().any(|&(x, y)| terrain.wet(x, y)) {
+            return Err(BuildError::NeedsWater);
+        }
+        if solid(kind) && footprint_depth(kind, pos, |x, y| terrain.depth.get(x, y).copied().unwrap_or(0.0)) > MAX_BUILDING_DEPTH {
+            return Err(BuildError::TooDeep);
+        }
+        Ok(())
+    }
+
+    pub fn can_place_site(&self, kind: BuildingKind, pos: (usize, usize), terrain: Terrain) -> Result<(), BuildError> {
+        self.check_ground(kind, pos, terrain)
+    }
+
+    pub fn place_site(
+        &mut self,
+        kind: BuildingKind,
+        pos: (usize, usize),
+        terrain: Terrain,
+    ) -> Result<BuildingId, BuildError> {
+        self.check_ground(kind, pos, terrain)?;
+        let id = BuildingId(self.fresh_id());
+        let mut b = Building::new(id, kind, pos, Status::Site);
+        b.water_bound = kind.needs_water();
+        self.buildings.push(b);
+        Ok(id)
+    }
+
+    pub fn store_space(&self, id: BuildingId, good: Good) -> f32 {
+        let cap = self.building(id).map_or(f32::INFINITY, |b| b.kind.spec().capacity);
+        (cap - self.stores.stock_of(id, good)).max(0.0)
+    }
+
+    pub fn step(&mut self, terrain: Terrain) {
+        self.update_capacity(terrain);
+    }
+
+    pub fn update_capacity(&mut self, terrain: Terrain) {
+        for g in Good::all() {
+            self.stores.capacity[g] = BASE_CAPACITY;
+        }
+        for b in &self.buildings {
+            if !b.is_complete() || b.kind.spec().stores.is_empty() || self.unusable(b, terrain.depth) {
+                continue;
+            }
+            let cap = b.kind.spec().capacity;
+            for &g in &b.kind.spec().stores {
+                self.stores.capacity[g] += cap;
+            }
+        }
+    }
+
+}

@@ -279,7 +279,7 @@ pub fn world_pos(s: &SimState, x: i32, y: i32) -> (f32, f32) {
     )
 }
 
-pub const CHANNEL_CUT_M: f32 = 0.3;
+pub const CHANNEL_CUT_M: f32 = 0.12;
 
 fn river_cell(s: &SimState, x: i32, y: i32) -> f32 {
     let (w, h) = (s.height.width() as i32, s.height.height() as i32);
@@ -287,7 +287,13 @@ fn river_cell(s: &SimState, x: i32, y: i32) -> f32 {
         return 0.0;
     }
     let i = (y * w + x) as usize;
-    (s.world.river.as_slice()[i] && !s.water.canal.as_slice()[i] && s.water.dam_height.as_slice()[i] <= 0.0) as i32 as f32
+    if s.water.canal.as_slice()[i] || s.water.dam_height.as_slice()[i] > 0.0 {
+        return 0.0;
+    }
+    let depth = s.water.depth.as_slice()[i];
+    let wetted = smooth(BED_FILM, 0.09, depth);
+    let tagged = if s.world.river.as_slice()[i] { 0.45 } else { 0.0 };
+    wetted.max(tagged)
 }
 
 pub fn blur8(f: impl Fn(i32, i32) -> f32, x: i32, y: i32) -> f32 {
@@ -499,7 +505,7 @@ pub const SHORE_DEPTH: f32 = sim::buildings::WET_DEPTH;
 pub const BED_FILM: f32 = 0.003;
 
 pub fn underwater_deposit(s: &SimState, r: &sim::resources::Resource) -> bool {
-    (r.kind.aquatic() || r.kind.behaviour() == sim::resources::Behaviour::Deposit) && at(&s.water.depth, r.cell.0 as i32, r.cell.1 as i32) > BED_FILM
+    r.kind.aquatic() && at(&s.water.depth, r.cell.0 as i32, r.cell.1 as i32) > BED_FILM
 }
 
 pub fn deposit_color(k: sim::resources::ResourceKind) -> Rgb {
@@ -1066,9 +1072,9 @@ fn world_color(s: &SimState, p: &Palette, x: i32, y: i32) -> Rgb {
     [c[0].max(lo[0] * 1.05), c[1].max(lo[1] * 1.05), c[2].max(lo[2] * 1.05)]
 }
 
-const BED_PEBBLE: Rgb = rgb(0x7B705E);
-const BED_DARK: Rgb = rgb(0x4E463B);
-const SHORE_WET: Rgb = rgb(0x5C4B39);
+const BED_PEBBLE: Rgb = rgb(0x746D62);
+const BED_DARK: Rgb = rgb(0x3F3C36);
+const SHORE_WET: Rgb = rgb(0x4E4234);
 
 struct ShoreField {
     depth: Field,
@@ -1083,24 +1089,25 @@ impl ShoreField {
         if !wet_ground(s, cx, cy) {
             return None;
         }
-        let raw_wet = Field::new(cx, cy, |x, y| (at(&s.water.depth, x, y) > BED_FILM) as i32 as f32);
-        let wet = blur_field(&blur_field(&raw_wet, cx, cy), cx, cy);
         let raw_depth = Field::new(cx, cy, |x, y| at(&s.water.depth, x, y));
-        let depth = blur_field(&raw_depth, cx, cy);
+        let depth = Field::new(cx, cy, |x, y| blur8(|i, j| raw_depth.get(i, j), x, y));
+        let raw_wet = Field::new(cx, cy, |x, y| smooth(BED_FILM * 0.5, 0.035, raw_depth.get(x, y)));
+        let wet = Field::new(cx, cy, |x, y| blur8(|i, j| raw_wet.get(i, j), x, y));
         let raw_bed = Field::new(cx, cy, |x, y| {
-            at(&s.water.riverbed, x, y)
-                .max(river_cell(s, x, y) * 0.9)
-                .max(smooth(BED_FILM, 0.02, raw_depth.get(x, y)))
+            let d = raw_depth.get(x, y);
+            let rb = at(&s.water.riverbed, x, y);
+            let rv = river_cell(s, x, y) * 0.45;
+            rb.max(rv).max(smooth(BED_FILM, 0.03, d))
         });
-        let bed = blur_field(&blur_field(&raw_bed, cx, cy), cx, cy);
+        let bed = Field::new(cx, cy, |x, y| blur8(|i, j| raw_bed.get(i, j), x, y));
         let near = Field::new(cx, cy, |x, y| {
             let mut m = 0.0f32;
             for dy in -2..=2 {
                 for dx in -2..=2 {
-                    let src = raw_wet.get(x + dx, y + dy).max(raw_bed.get(x + dx, y + dy));
+                    let src = raw_wet.get(x + dx, y + dy).max(raw_bed.get(x + dx, y + dy) * 0.8);
                     if src <= 0.05 { continue; }
                     let d = ((dx * dx + dy * dy) as f32).sqrt();
-                    m = m.max(src * (1.0 - smooth(0.3, 2.4, d)));
+                    m = m.max(src * (1.0 - smooth(0.15, 1.85, d)));
                 }
             }
             m
@@ -1118,13 +1125,13 @@ impl ShoreField {
                     let nb = raw_bed.get(x + dx, y + dy);
                     let src = if nd > BED_FILM {
                         Some((at(&s.height, x + dx, y + dy) + nd, 1.0))
-                    } else if nb > 0.15 {
-                        Some((at(&s.height, x + dx, y + dy), nb * 0.5))
+                    } else if nb > 0.25 {
+                        Some((at(&s.height, x + dx, y + dy), nb * 0.4))
                     } else {
                         None
                     };
                     if let Some((lvl, sw)) = src {
-                        let k = sw * (1.0 - smooth(0.0, 3.6, ((dx * dx + dy * dy) as f32).sqrt()));
+                        let k = sw * (1.0 - smooth(0.0, 3.2, ((dx * dx + dy * dy) as f32).sqrt()));
                         sum += lvl * k;
                         w += k;
                     }
@@ -1154,24 +1161,24 @@ impl ShoreField {
 
     fn sample(&self, mut c: Rgb, p: &Palette, wx: f32, wy: f32, h: f32, mask: f32) -> (Rgb, [f32; 2], [f32; 2]) {
         let near = self.near.bicubic(wx, wy).clamp(0.0, 1.0);
-        let bed_raw = (self.bed.bicubic(wx, wy).clamp(0.0, 1.0) * 1.15).min(1.0).max(smooth(0.24, 0.52, mask));
+        let bed_raw = self.bed.bicubic(wx, wy).clamp(0.0, 1.0).max(smooth(0.32, 0.65, mask) * 0.7);
         if near <= 0.01 && bed_raw <= 0.02 {
             return (c, [0.0, 0.0], [0.0, 0.0]);
         }
         let depth = self.depth.bicubic(wx, wy).max(0.0);
-        let wet_raw = (self.wet.bicubic(wx, wy).clamp(0.0, 1.0) * 1.25).min(1.0);
+        let wet_raw = self.wet.bicubic(wx, wy).clamp(0.0, 1.0);
         let lvl = self.level_at(wx, wy);
         let bank_h = if lvl.is_finite() { h - lvl } else { 1.0 };
 
-        let riparian = smooth(0.05, 0.50, near) * (1.0 - smooth(0.18, 0.85, bank_h));
-        c = mix(c, mix(p.wetland, p.grass_deep, 0.3), riparian * 0.52);
+        let riparian = smooth(0.08, 0.55, near) * (1.0 - smooth(0.12, 0.68, bank_h));
+        c = mix(c, mix(p.wetland, p.grass_deep, 0.35), riparian * 0.48);
 
-        let low_bank = 1.0 - smooth(-0.02, 0.42, bank_h);
-        let shore_w = (near * low_bank).max(bed_raw * 0.85).clamp(0.0, 1.0);
-        let in_water = smooth(0.002, 0.025, depth).max((1.0 - smooth(-0.04, 0.05, bank_h)) * smooth(0.14, 0.45, wet_raw));
-        let bed_w = bed_raw.max(in_water).clamp(0.0, 1.0);
-        let wet_w = ((1.0 - smooth(-0.03, 0.22, bank_h)) * wet_raw.max(smooth(0.002, 0.02, depth))).clamp(0.0, 1.0);
-        let depth_w = (depth / 0.5).clamp(0.0, 1.0);
+        let low_bank = 1.0 - smooth(-0.02, 0.28, bank_h);
+        let shore_w = (near * low_bank).max(bed_raw * low_bank * 0.85).clamp(0.0, 1.0);
+        let in_water = smooth(0.002, 0.03, depth).max((1.0 - smooth(-0.03, 0.04, bank_h)) * smooth(0.20, 0.55, wet_raw));
+        let bed_w = (bed_raw * (1.0 - smooth(0.04, 0.22, bank_h))).max(in_water).clamp(0.0, 1.0);
+        let wet_w = ((1.0 - smooth(-0.02, 0.14, bank_h)) * wet_raw.max(smooth(0.002, 0.025, depth))).clamp(0.0, 1.0);
+        let depth_w = (depth / 0.55).clamp(0.0, 1.0);
         (c, [bed_w, shore_w], [wet_w, depth_w])
     }
 }
@@ -1579,12 +1586,15 @@ fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field:
             let ground = field.fine(s, x as f32 + fx, y as f32 + fz);
             let c = Vec3::new(wx + fx * CELL_SIZE, ground, wz + fz * CELL_SIZE);
             let yaw = r.2 * std::f32::consts::TAU;
-            if near_water && depth < 0.35 && slope_at(s, x, y) < 0.7 && r.0 < 0.18 {
-                let s0 = 0.08 + r.1 * 0.09;
-                let s1 = 0.06 + r.2 * 0.07;
+            if near_water && depth < 0.42 && slope_at(s, x, y) < 0.72 && r.0 < 0.24 {
+                let is_cobble = r.0 < 0.14;
+                let s0 = if is_cobble { 0.11 + r.1 * 0.12 } else { 0.06 + r.1 * 0.07 };
+                let s1 = if is_cobble { 0.08 + r.2 * 0.09 } else { 0.05 + r.2 * 0.05 };
+                let h0 = if is_cobble { 0.045 + r.1 * 0.035 } else { 0.028 };
+                let tone = mix(BED_PEBBLE, pal::STONE, r.1 * 0.7);
                 let dark = if depth > BED_FILM { BED_DARK } else { SHORE_WET };
-                let light = if depth > BED_FILM { BED_PEBBLE } else { pal::STONE };
-                blob(d, c + Vec3::Y * 0.015, Vec3::new(s0, 0.04, s1), yaw, 0.0, dark, light);
+                let light = if depth > BED_FILM { mix(tone, BED_DARK, (depth / 0.5).clamp(0.0, 0.45)) } else { mix(tone, p.wetland, 0.18 * (1.0 - p.winter)) };
+                blob(d, c + Vec3::Y * (h0 * 0.35), Vec3::new(s0, h0, s1), yaw, (r.1 - 0.5) * 0.15, dark, light);
                 continue;
             }
             if r.0 > DETAIL_DENSITY || !dry_upland || slope_at(s, x, y) > 0.45 || at(&s.height, x, y) / maxh > 0.62 {

@@ -111,7 +111,7 @@ fn dam_cell_ex(mb: &mut Mb, h: f32, len: f32, variant: u32, stage: DamStage, fac
             for _ in 0..2 {
                 let p = v(r.range(-hl, hl), 0.04, s * (base + r.range(0.0, 0.22)));
                 let k = r.range(0.11, 0.21);
-                let colr = super::deposits::pebble_colour(&mut r, false);
+                let colr = super::rocks::pebble_colour(&mut r, false);
                 mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_y(r.range(0.0, TAU)), p) * Mat4::from_scale(v(k * 1.25, k * 0.7, k)), 7, 4, mix(colr, hex(0x2E2A26), 0.35), colr);
             }
         }
@@ -153,7 +153,7 @@ pub fn basin_pebble_rim(mb: &mut Mb) {
         let x = -0.42 + k as f32 * 0.168 + r.range(-0.03, 0.03);
         let z = r.range(-0.14, 0.14);
         let s = r.range(0.09, 0.14);
-        let colr = super::deposits::pebble_colour(&mut r, false);
+        let colr = super::rocks::pebble_colour(&mut r, false);
         mb.ellipsoid_m(
             Mat4::from_rotation_translation(Quat::from_rotation_y(r.range(0.0, TAU)), v(x, s * 0.35, z))
                 * Mat4::from_scale(v(s * 1.25, s * 0.65, s)),
@@ -205,7 +205,7 @@ pub fn pebble_face(mb: &mut Mb, h: f32, len: f32, variant: u32) {
             let c = v(x, sp.y, -sp.x) + n * thick * 0.35;
             let rot = Quat::from_rotation_arc(Vec3::Y, n) * Quat::from_rotation_y(r.range(-0.4, 0.4)) * Quat::from_rotation_z(r.range(-0.15, 0.15));
             let scale = v(k * r.range(1.15, 1.45), thick, k * r.range(0.9, 1.1));
-            let colour = mix(super::deposits::pebble_colour(&mut r, false), mud, 0.25 * (1.0 - up) + 0.05);
+            let colour = mix(super::rocks::pebble_colour(&mut r, false), mud, 0.25 * (1.0 - up) + 0.05);
             mb.ellipsoid_m(Mat4::from_rotation_translation(rot, c) * Mat4::from_scale(scale), 6, 3, mix(colour, hex(0x2E2A26), 0.35), colour);
         }
         s += k * 1.75;
@@ -399,7 +399,7 @@ pub(super) fn pebble_cairn(mb: &mut Mb, c: Vec3, grow: f32, r: &mut Rng) {
         let e = 0.75 - 0.25 * layer;
         let p = c + v(a.cos() * 0.55 * e, 0.15 + layer * 0.32, a.sin() * 0.95 * e);
         let s = r.range(0.24, 0.34);
-        let c = super::deposits::pebble_colour(r, false);
+        let c = super::rocks::pebble_colour(r, false);
         mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_y(a), p) * Mat4::from_scale(v(s * 1.25, s * 0.8, s)), 7, 4, mix(c, hex(0x2E2A26), 0.3), c);
     }
 }

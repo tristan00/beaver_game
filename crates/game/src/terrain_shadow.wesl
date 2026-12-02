@@ -144,52 +144,77 @@ fn river_surface(base: vec3<f32>, p: vec2<f32>, world_y: f32, normal_y: f32, uv0
     if bed + shore + wet <= 0.002 {
         return land;
     }
-    let warp = (n1 - 0.5) * 0.38 + (n2 - 0.5) * 0.16;
+    let bar_n = gnoise(pr * 0.32 + vec2(6.4, 2.9));
+    let warp = (bar_n - 0.5) * 0.24 + (n1 - 0.5) * 0.30 + (n2 - 0.5) * 0.14;
+    let bank_steep = smoothstep(0.97, 0.84, normal_y);
 
-    var pebble_h = 0.0;
-    var pebble_id = 0.5;
+    var cobble_h = 0.0;
+    var cobble_id = 0.5;
+    if mid_fade > 0.01 {
+        let pm = pr + vec2(n1 - 0.5, n2 - 0.5) * 0.28;
+        let big = pebbles(pm * 1.25 + vec2(1.9, 4.3));
+        let big_mask = smoothstep(0.03, 0.16, big.y) * smoothstep(0.50, 0.18, big.x);
+        cobble_h = big_mask * 0.55 * mid_fade;
+        cobble_id = big.z;
+    }
+    var pebble_h = cobble_h;
+    var pebble_id = cobble_id;
     if fine_fade > 0.01 {
-        let pw = p + vec2(n1 - 0.5, n2 - 0.5) * 0.22;
-        let cob = pebbles(pw * 2.5);
-        let cob_small = pebbles(pw * 4.8 + vec2(5.7, 2.1));
-        let stone_mask = smoothstep(0.02, 0.14, cob.y) * smoothstep(0.48, 0.16, cob.x);
-        let small_mask = smoothstep(0.02, 0.14, cob_small.y) * smoothstep(0.46, 0.15, cob_small.x);
-        pebble_h = max(stone_mask, small_mask * 0.65) * fine_fade;
-        pebble_id = mix(cob.z, cob_small.z, step(stone_mask, small_mask * 0.65));
+        let pw = p + vec2(n1 - 0.5, n2 - 0.5) * 0.20;
+        let cob = pebbles(pw * 2.65);
+        let cob_small = pebbles(pw * 5.2 + vec2(5.7, 2.1));
+        let stone_mask = smoothstep(0.02, 0.14, cob.y) * smoothstep(0.47, 0.15, cob.x);
+        let small_mask = smoothstep(0.02, 0.14, cob_small.y) * smoothstep(0.45, 0.14, cob_small.x);
+        let fine_h = max(stone_mask, small_mask * 0.65) * fine_fade;
+        let fine_id = mix(cob.z, cob_small.z, step(stone_mask, small_mask * 0.65));
+        pebble_h = max(cobble_h * 0.72, fine_h);
+        pebble_id = mix(cobble_id, fine_id, step(cobble_h * 0.72, fine_h));
     }
 
-    let shore_k = smoothstep(0.18, 0.60, shore + warp * 0.95) * (1.0 - rock * 0.85);
-    let wet_rim = smoothstep(0.18, 0.62, wet + warp * 0.45);
-    let bed_k = smoothstep(0.40, 0.72, bed + warp * 0.65) * (1.0 - rock * 0.75);
+    let gravel_bar = smoothstep(0.32, 0.74, bar_n) * (1.0 - bank_steep * 0.75);
+    let shore_k = smoothstep(0.14, 0.68, shore + warp * 0.75) * (1.0 - rock * 0.85);
+    let wet_rim = smoothstep(0.12, 0.58, wet + warp * 0.35);
+    let bed_k = smoothstep(0.24, 0.68, bed + warp * 0.52) * (1.0 - rock * 0.75);
 
-    let sand_col = mix(vec3(0.61, 0.52, 0.39), vec3(0.76, 0.68, 0.54), n1 * 0.6 + n2 * 0.4);
-    let shore_peb = mix(vec3(0.62, 0.56, 0.48), vec3(0.76, 0.70, 0.60), pebble_id);
-    var shore_srgb = mix(sand_col, shore_peb, pebble_h * 0.36);
+    let loam_col = mix(vec3(0.34, 0.29, 0.22), vec3(0.47, 0.41, 0.32), n1 * 0.65 + n2 * 0.35);
+    let gravel_col = mix(vec3(0.50, 0.47, 0.42), vec3(0.64, 0.59, 0.52), n1 * 0.5 + pebble_id * 0.5);
+    let shore_stone = mix(vec3(0.45, 0.44, 0.42), vec3(0.66, 0.61, 0.54), pebble_id);
+    var shore_srgb = mix(loam_col, gravel_col, gravel_bar * 0.78);
+    shore_srgb = mix(shore_srgb, shore_stone, pebble_h * (0.28 + 0.34 * gravel_bar));
+    let mossy_rim = vec3(0.27, 0.34, 0.21);
+    shore_srgb = mix(shore_srgb, mossy_rim, (1.0 - gravel_bar) * smoothstep(0.38, 0.75, n2) * (1.0 - winter) * 0.28);
     shore_srgb *= 0.94 + 0.12 * n3 * fine_fade;
-    let wet_bank_srgb = mix(vec3(0.41, 0.33, 0.24), vec3(0.53, 0.44, 0.33), n2 * 0.6 + pebble_id * 0.4);
-    shore_srgb = mix(shore_srgb, wet_bank_srgb, wet_rim * 0.62);
+
+    let wet_bank_srgb = mix(vec3(0.24, 0.20, 0.15), vec3(0.36, 0.31, 0.24), n2 * 0.55 + pebble_id * 0.45);
+    shore_srgb = mix(shore_srgb, wet_bank_srgb, wet_rim * (0.58 + 0.24 * bank_steep));
 
     let frost_bank = mix(vec3(0.74, 0.80, 0.85), vec3(0.86, 0.90, 0.94), n1 * 0.65 + n3 * 0.35 * fine_fade);
-    let snow_shore = winter * (1.0 - smoothstep(0.02, 0.22, depth)) * (0.78 + 0.20 * n1);
+    let snow_shore = winter * (1.0 - smoothstep(0.02, 0.20, depth)) * (0.76 + 0.22 * n1);
     shore_srgb = mix(shore_srgb, frost_bank, clamp(snow_shore, 0.0, 0.94));
 
-    let wet_grout = mix(vec3(0.24, 0.21, 0.16), vec3(0.34, 0.29, 0.23), n2);
-    let wet_stone = mix(vec3(0.39, 0.35, 0.29), vec3(0.58, 0.52, 0.43), pebble_id);
-    var wet_bed = mix(wet_grout, wet_stone, 0.32 + 0.58 * pebble_h);
-    wet_bed = mix(wet_bed, vec3(0.20, 0.19, 0.15), depth * 0.52);
+    let silt_col = mix(vec3(0.18, 0.17, 0.14), vec3(0.29, 0.26, 0.20), n2 * 0.6 + bar_n * 0.4);
+    let slate_stone = mix(vec3(0.28, 0.30, 0.30), vec3(0.48, 0.45, 0.39), pebble_id);
+    let warm_quartz = vec3(0.56, 0.49, 0.39);
+    let wet_stone = mix(slate_stone, warm_quartz, smoothstep(0.62, 0.92, pebble_id) * 0.65);
+    var wet_bed = mix(silt_col, wet_stone, (0.24 + 0.64 * pebble_h) * (0.55 + 0.45 * gravel_bar));
+    let thalweg = smoothstep(0.15, 0.85, depth);
+    wet_bed = mix(wet_bed, vec3(0.13, 0.15, 0.14), thalweg * 0.56);
+    let shallow_sun = smoothstep(0.03, 0.16, depth) * (1.0 - smoothstep(0.22, 0.65, depth)) * (1.0 - winter * 0.7);
+    let dapple = smoothstep(0.42, 0.78, gnoise(pr * 1.85 + vec2(2.4, 5.1))) * mid_fade;
+    wet_bed *= 1.0 + shallow_sun * dapple * 0.16;
 
-    let dry_grout = mix(vec3(0.62, 0.53, 0.41), vec3(0.75, 0.67, 0.53), n1);
-    let dry_stone = mix(vec3(0.70, 0.64, 0.55), vec3(0.84, 0.78, 0.68), pebble_id);
-    var dry_bed = mix(dry_grout, dry_stone, 0.3 + 0.5 * pebble_h);
+    let dry_grout = mix(vec3(0.46, 0.42, 0.36), vec3(0.58, 0.53, 0.45), n1);
+    let dry_stone = mix(vec3(0.52, 0.51, 0.48), vec3(0.70, 0.65, 0.57), pebble_id);
+    var dry_bed = mix(dry_grout, dry_stone, 0.32 + 0.52 * pebble_h);
     dry_bed = mix(dry_bed, frost_bank, winter * 0.82);
 
-    let bed_wet_k = smoothstep(0.10, 0.45, wet + depth * 0.8);
+    let bed_wet_k = smoothstep(0.08, 0.40, wet + depth * 0.9);
     var bed_srgb = mix(dry_bed, wet_bed, bed_wet_k) * (0.93 + 0.14 * n3 * fine_fade);
     bed_srgb = mix(bed_srgb, frost_bank, winter * (1.0 - smoothstep(0.01, 0.14, depth)) * 0.85);
 
-    var c = mix(land, srgb_to_linear(shore_srgb), shore_k * 0.90);
+    var c = mix(land, srgb_to_linear(shore_srgb), shore_k * 0.88);
     c = mix(c, srgb_to_linear(bed_srgb), bed_k);
-    c = mix(c, c * 0.75, rock * wet_rim * (1.0 - winter * 0.6) * 0.85);
+    c = mix(c, c * 0.72, rock * wet_rim * (1.0 - winter * 0.6) * 0.85);
     return c;
 }
 

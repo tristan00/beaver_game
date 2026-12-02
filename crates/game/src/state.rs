@@ -2,10 +2,10 @@ use bevy::prelude::*;
 use sim::SimState;
 
 const MENU_MAPS: [(&str, Difficulty); 4] = [
-    ("voyageurs_twin", Difficulty::Easy),
-    ("algonquin_mizzy", Difficulty::Medium),
-    ("agder_tarn", Difficulty::Medium),
-    ("voyageurs_forks", Difficulty::Hard),
+    ("ohe_four_forks", Difficulty::Easy),
+    ("flambeau_bends", Difficulty::Medium),
+    ("osterdalen_bend", Difficulty::Medium),
+    ("penobscot_forks", Difficulty::Hard),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

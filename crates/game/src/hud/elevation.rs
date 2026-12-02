@@ -149,11 +149,12 @@ pub fn update_contours(mut commands: Commands, time: Res<Time>, sim: Res<Sim>, o
     let depths = s.water.depth.as_slice();
     let mut z = Vec::with_capacity(ww * wd);
     let mut wz = Vec::with_capacity(ww * wd);
+    let asl = s.world.sea_level_m;
     for y in y0 as usize..y1 as usize {
         let row = y * w;
         for x in x0 as usize..x1 as usize {
             let i = row + x;
-            z.push(heights[i] + dams[i].max(0.0));
+            z.push(heights[i] + dams[i].max(0.0) + asl);
             wz.push(depths[i] > crate::terrain_render::WET_EPS);
         }
     }
@@ -161,6 +162,7 @@ pub fn update_contours(mut commands: Commands, time: Res<Time>, sim: Res<Sim>, o
     for seg in minor.iter_mut().chain(major.iter_mut()) {
         for p in seg.iter_mut() {
             p.x += x0 as f32;
+            p.y -= asl;
             p.z += y0 as f32;
         }
     }

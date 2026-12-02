@@ -465,7 +465,7 @@ pub(super) fn epithet_icon(k: sim::traits::EpithetKind) -> Icon {
         MasterMender => Icon::Hammer,
         Warden => Icon::RoleSentry,
         Stonewright => Icon::Pebbles,
-        Muddelver => Icon::MudBank,
+        Muddelver => Icon::Mud,
         Pondmaker => Icon::Pond,
         Riverbender => Icon::Canal,
         BasinDelver => Icon::Extend,

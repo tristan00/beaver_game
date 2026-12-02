@@ -96,7 +96,7 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, b: &Building, k: &Canal, state: 
                     b.add(VNode::new(Node { width: Val::Px(POND_W), height: Val::Px(((l - low) * px).max(2.0)), ..default() })).bg(DEEP);
                 }
             })
-            .tip(Tip::name("The pond it draws from").line("Level", level.map_or("-".to_string(), |l| format!("{} m", num(l)))));
+            .tip(Tip::name("The pond it draws from").line("Level", level.map_or("-".to_string(), |l| format!("{:.2} m", l + s.world.sea_level_m))));
             for cell in &route {
                 let g = ground(cell.cell);
                 let d = depth(cell.cell);

@@ -1,4 +1,3 @@
-mod deposits;
 mod effects;
 mod fields;
 mod islands;
@@ -7,6 +6,7 @@ mod models;
 mod plants;
 pub mod portrait;
 pub(crate) mod raft_landing;
+mod rocks;
 mod scene;
 pub mod sim_sync;
 pub mod sim_view;
@@ -122,11 +122,7 @@ struct Models {
     heaps: Vec<Handle<Mesh>>,
     felled: HashMap<(sim::trees::Tree, Season, u8, bool, bool), Handle<Mesh>>,
     plants: Vec<Handle<Mesh>>,
-    pebble_heaps: Vec<Handle<Mesh>>,
-    gravel_bars: Vec<Handle<Mesh>>,
     boulders: Vec<Handle<Mesh>>,
-    mud_heaps: [Handle<Mesh>; 3],
-    river_mud: Handle<Mesh>,
     wet: Handle<StandardMaterial>,
     damp: Handle<StandardMaterial>,
     far: Handle<Mesh>,
@@ -290,11 +286,7 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
         heaps: sim::buildings::Good::all().map(|g| meshes.add(models::heap_mesh(g))).collect(),
         felled: HashMap::new(),
         plants: sim::plants::Plant::all().flat_map(|p| Season::all().map(move |s| (p, s))).map(|(p, s)| meshes.add(plants::plant_mesh(p, s))).collect(),
-        pebble_heaps: (1..=4).map(|q| meshes.add(deposits::pebble_heap_mesh(q))).collect(),
-        gravel_bars: (1..=4).map(|q| meshes.add(deposits::gravel_bar_mesh(q))).collect(),
-        boulders: (0..deposits::BOULDER_VARIANTS).map(|v| meshes.add(deposits::boulder_mesh(v))).collect(),
-        mud_heaps: [0, 1, 2].map(|v| meshes.add(deposits::mud_heap_mesh(v))),
-        river_mud: meshes.add(deposits::river_mud_mesh()),
+        boulders: (0..rocks::BOULDER_VARIANTS).map(|v| meshes.add(rocks::boulder_mesh(v))).collect(),
         structs: HashMap::new(),
         reinforcements: HashMap::new(),
         dams: HashMap::new(),

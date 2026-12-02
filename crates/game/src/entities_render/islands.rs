@@ -146,7 +146,7 @@ pub fn stone_cache(mb: &mut Mb, f: f32, fill: u8, far: bool) {
         for i in 0..n {
             let a = i as f32 * TAU / n as f32 + ring as f32 * 0.2;
             let s = r.range(0.18, 0.25);
-            let c = super::deposits::pebble_colour(&mut r, false);
+            let c = super::rocks::pebble_colour(&mut r, false);
             mb.ellipsoid_g(v(a.cos() * 1.02, h + s * 0.45 + ring as f32 * 0.22, a.sin() * 0.88), v(s * 1.3, s * 0.7, s), mix(c, hex(0x302C28), 0.32), c, 7, 4);
         }
     }

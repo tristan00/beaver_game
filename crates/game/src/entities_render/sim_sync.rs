@@ -462,12 +462,10 @@ pub enum ResSig {
     Felled(u8, bool),
     Plant(u8, u8, bool),
     Floating(u8, u8, i16, bool),
-    Pebbles(Option<i16>, u8),
-    Mud(bool, u8),
 }
 
 fn rides_water(r: &sim::resources::Resource) -> bool {
-    r.kind.is_food_plant() || (r.kind.row().model == "pebbles" && r.wet)
+    r.kind.is_food_plant()
 }
 
 pub(super) fn tree_yaw(c: (usize, usize)) -> f32 { hash01(c.0, c.1, 9) * std::f32::consts::TAU }
@@ -500,9 +498,7 @@ pub fn res_sig(r: &sim::resources::Resource, depth: f32) -> ResSig {
         Look::Tree(stage, step) => ResSig::Tree(stage as u8 * 16 + step),
         Look::Felled(logs, branches) => ResSig::Felled(logs, branches),
         Look::Fill(q) => match r.kind.row().model.as_str() {
-            "mud" => ResSig::Mud(r.kind.flowing(), q),
             "plant" => ResSig::Plant(r.plant.map_or(u8::MAX, |p| p.index() as u8), q, r.seedling),
-            "pebbles" => ResSig::Pebbles(r.wet.then(|| (depth * 10.0).round() as i16), q),
             "water_plant" => ResSig::Floating(r.plant.map_or(u8::MAX, |p| p.index() as u8), q, (depth * 10.0).round() as i16, r.seedling),
             m => panic!("resource {}: no model {m}", r.kind.key()),
         },
@@ -554,7 +550,7 @@ pub fn growing_scale(st: sim::forestry::TreeStage, growth: f32) -> Vec3 {
     stage_scale(st).lerp(stage_scale(next), t)
 }
 
-enum Extra { None, Tree(TreeLod), Felled(FelledLook), Plant(sim::plants::Plant, models::Season), Snag(usize, bool) }
+enum Extra { Tree(TreeLod), Felled(FelledLook), Plant(sim::plants::Plant, models::Season), Snag(usize, bool) }
 
 fn res_visual(models: &mut Models, meshes: &mut Assets<Mesh>, r: &sim::resources::Resource, season: models::Season) -> (Handle<Mesh>, Vec3, Extra) {
     let (sig, c) = (res_sig(r, 0.0), r.cell);
@@ -578,15 +574,6 @@ fn res_visual(models: &mut Models, meshes: &mut Assets<Mesh>, r: &sim::resources
             let size = if seedling { 0.3 } else { 0.55 + 0.45 * q as f32 / 4.0 };
             (models.plant(plant, season), Vec3::splat(size * (0.9 + 0.2 * hash01(c.0, c.1, 23))), Extra::Plant(plant, season))
         }
-        ResSig::Pebbles(stream, q) => {
-            let i = (q.clamp(1, 4) - 1) as usize;
-            (if stream.is_some() { models.gravel_bars[i].clone() } else { models.pebble_heaps[i].clone() }, Vec3::splat(0.9 + 0.2 * hash01(c.0, c.1, 29)), Extra::None)
-        }
-        ResSig::Mud(river, q) => {
-            let s = (0.5 + 0.5 * q as f32 / 8.0) * (0.95 + 0.15 * hash01(c.0, c.1, 31));
-            let v = ((hash01(c.0, c.1, 37) * 3.0) as usize).min(2);
-            (if river { models.river_mud.clone() } else { models.mud_heaps[v].clone() }, Vec3::splat(s), Extra::None)
-        }
     }
 }
 
@@ -595,14 +582,11 @@ fn res_transform(sim: &sim::SimState, r: &sim::resources::Resource, scale: Vec3)
     let ground = height_at_world(&sim.height, p.x, p.y);
     let depth = sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0).max(0.0);
     let yaw = tree_yaw(c);
-    let align = matches!(r.kind.row().model.as_str(), "mud" | "pebbles" | "boulder") && !r.wet;
-    let rot = if align { Quat::from_rotation_y(yaw) * super::wolf::terrain_slope(&sim.height, p, yaw) } else { Quat::from_rotation_y(yaw) };
-    let sink = if align { -0.045 } else { 0.0 };
+    let rot = Quat::from_rotation_y(yaw);
     let y = match r.kind {
         k if k.is_tree() || k.is_felled() => ground - 0.05,
         k if k.is_food_plant() && k.aquatic() => ground + depth,
-        k if k.row().model == "pebbles" && r.wet => ground.max(ground + depth + 0.04 - super::deposits::GRAVEL_BAR_H),
-        _ => ground + sink,
+        _ => ground,
     };
     Transform::from_xyz(p.x, y, p.y).with_rotation(rot).with_scale(scale)
 }
@@ -611,8 +595,6 @@ fn material_for(models: &Models, r: &sim::resources::Resource) -> Handle<Standar
     if (r.kind.is_tree() || r.kind.is_felled()) && !r.snag {
         if sim::forestry::TreeStage::of_age(r.age_days) == sim::forestry::TreeStage::Old { models.old_tree.clone() }
         else { models.tree_tints[((hash01(r.cell.0, r.cell.1, 17) * 4.0) as usize).min(3)].clone() }
-    } else if r.kind.row().model == "mud" {
-        if r.wet { models.wet.clone() } else { models.damp.clone() }
     } else { models.white.clone() }
 }
 
@@ -665,7 +647,6 @@ fn show_resource(
                 }
                 Extra::Plant(plant, season) => ec.insert(PlantLook { plant, season, base_rot: tr.rotation, base_y: tr.translation.y }).remove::<(TreeLod, Sway, FelledLook, FelledHidden, super::SnagLook)>(),
                 Extra::Snag(variant, winter) => ec.insert(super::SnagLook { variant, winter }).remove::<(TreeLod, Sway, PlantLook, FelledLook, FelledHidden)>(),
-                Extra::None => ec.remove::<(TreeLod, Sway, PlantLook, FelledLook, FelledHidden, super::SnagLook)>(),
             };
             e
         }
@@ -676,7 +657,6 @@ fn show_resource(
                 Extra::Felled(f) => { ec.insert(f); }
                 Extra::Plant(plant, season) => { ec.insert(PlantLook { plant, season, base_rot: tr.rotation, base_y: tr.translation.y }); }
                 Extra::Snag(variant, winter) => { ec.insert(super::SnagLook { variant, winter }); }
-                Extra::None => {}
             }
             if r.kind.is_tree() || r.kind.is_felled() { ec.insert(Target::Resource(r.id)); }
             ec.id()
@@ -750,6 +730,8 @@ pub(super) fn sync_sim_resources(
                 for r in sim.resources.items() {
                     if !st.res.map.contains_key(&r.id) && shown(r) {
                         show_resource(&mut commands, &mut st.res.map, &mut models, &mut meshes, sim, r, season, clock.0, &felled_hidden);
+                    } else if !shown(r) && let Some((e, _)) = st.res.map.remove(&r.id) {
+                        commands.entity(e).despawn();
                     }
                 }
             }
@@ -762,8 +744,11 @@ pub(super) fn sync_sim_resources(
     }
     if st.fog != sim.fog.revision {
         for (slot, b) in st.rocks.iter_mut().zip(&sim.resources.boulders) {
-            if slot.is_none() && !crate::fog_render::unexplored(sim, b.cell) {
+            let visible = !crate::fog_render::unexplored(sim, b.cell);
+            if slot.is_none() && visible {
                 *slot = Some(commands.spawn((Mesh3d(models.boulders[b.seed as usize % models.boulders.len()].clone()), MeshMaterial3d(models.white.clone()), boulder_transform(sim, b))).id());
+            } else if !visible && let Some(e) = slot.take() {
+                commands.entity(e).despawn();
             }
         }
     }

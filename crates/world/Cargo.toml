@@ -1,0 +1,14 @@
+[package]
+name = "world"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+env = { path = "../env" }
+rand_core = "0.10"
+rand_pcg = { version = "0.10", features = ["serde"] }
+serde = { version = "1", features = ["derive", "rc"] }
+toml = "1"
+
+[build-dependencies]
+toml = "1"

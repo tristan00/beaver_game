@@ -76,11 +76,11 @@ fn style_for(p: &Palette, flow_t: f32, overcast: f32) -> WaterStyle {
     }
 }
 
-const SURFACE_SHALLOW: [f32; 3] = [0.24, 0.58, 0.64];
-const SURFACE_DEEP: [f32; 3] = [0.12, 0.39, 0.54];
-const WATER_DEEP_M: f32 = 0.85;
-const WATER_FILM_ALPHA: f32 = 0.24;
-const WATER_DEEP_ALPHA: f32 = 0.92;
+const SURFACE_SHALLOW: [f32; 3] = [0.22, 0.51, 0.56];
+const SURFACE_DEEP: [f32; 3] = [0.10, 0.32, 0.45];
+const WATER_DEEP_M: f32 = 0.95;
+const WATER_FILM_ALPHA: f32 = 0.16;
+const WATER_DEEP_ALPHA: f32 = 0.90;
 
 #[derive(Resource, Clone)]
 pub struct SharedWater(pub Handle<WaterMaterial>);
