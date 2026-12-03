@@ -6,3 +6,5 @@ captures/
 saves/
 *.exe
 __pycache__/
+*.blend1
+*.blend2

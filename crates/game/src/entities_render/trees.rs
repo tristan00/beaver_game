@@ -295,70 +295,6 @@ fn stems(style: TreeStyle, sh: &Shape) -> Vec<(Vec3, Vec3, f32, f32)> {
     }
 }
 
-fn broadleaf(mb: &mut Mb, t: Tree, sh: &Shape, phase: f32, dark: [f32; 3], light: [f32; 3], lod: u8) {
-    let (bark, foot) = (hex(sh.bark), hex(sh.foot));
-    let style = TreeStyle::of(t);
-    let (leaves, dead) = leaf_cover(t, phase);
-    let (dark, light) = if dead > 0.0 { (mix(dark, hex(0x8E6E4A), dead), mix(light, hex(0xB89A70), dead)) } else { (dark, light) };
-    let detail = lod == 0;
-    let seg = if detail { 8 } else { 5 };
-    let stems = stems(style, sh);
-    let flare = if matches!(style, TreeStyle::Clump | TreeStyle::Twin) { 1.24 } else { 1.48 };
-    let foot_h = match style { TreeStyle::Twin => 0.55, TreeStyle::Slim => 0.7, _ => 0.45 };
-    let used: &[_] = if detail { &stems } else { &stems[..1.min(stems.len())] };
-    for &(a, b, r0, r1) in used {
-        stem(mb, a, b, r0, r1, foot, bark, foot_h, flare, seg);
-        if detail && style == TreeStyle::Twin {
-            birch_dashes(mb, a, b, r0, r1, 14, (b.x * 100.0).abs() as u32 + 3);
-        }
-    }
-    if detail && style == TreeStyle::Slim {
-        bark_eyes(mb, 4.4, sh.trunk_r, sh.trunk_r * 0.35, 10, 11);
-    }
-    let mut forks: Vec<Vec3> = match style {
-        TreeStyle::Twin | TreeStyle::Clump => used.iter().map(|&(a, b, ..)| a.lerp(b, 0.62)).collect(),
-        TreeStyle::Weeping => {
-            let top = stems[0].1;
-            let leaders = [(top, v(-0.5, 2.35, 0.35)), (top, v(0.75, 2.45, -0.3))];
-            for (a, b) in leaders {
-                mb.cyl(a, b, sh.trunk_r * 0.7, sh.trunk_r * 0.45, bark, bark, seg);
-            }
-            leaders.iter().map(|l| l.1).collect()
-        }
-        _ => vec![sh.fork],
-    };
-    if forks.is_empty() {
-        forks.push(sh.fork);
-    }
-    let tips = crown(mb, sh, &forks, leaves, mix(bark, foot, 0.3), dark, light, detail);
-    match style {
-        TreeStyle::Weeping => willow_strands(mb, sh, &tips, leaves, dark, light, detail),
-        TreeStyle::Dome if detail => {
-            let bloom = crate::seasonal::bloom(phase) * (1.0 - smooth01(0.4, 0.8, leaves));
-            if bloom > 0.1 {
-                let mut r = Rng(77);
-                let reach = sh.clump * leaves.powf(0.6).max(0.45);
-                for &(t, _) in &tips {
-                    for _ in 0..3 {
-                        let d = v(r.range(-1.0, 1.0), r.range(-0.2, 1.0), r.range(-1.0, 1.0)).normalize_or_zero();
-                        mb.ellipsoid(t + d * reach, v(0.07, 0.05, 0.07) * bloom, mix(hex(0xC8483A), hex(0xF0907A), r.range(0.0, 0.5)));
-                    }
-                }
-            }
-        }
-        TreeStyle::Clump if detail && leaves < 0.5 => {
-            let mut r = Rng(29);
-            for &(t, _) in &tips {
-                for _ in 0..3 {
-                    let p = t + v(r.range(-0.2, 0.2), r.range(-0.15, 0.05), r.range(-0.2, 0.2));
-                    mb.ellipsoid(p, v(0.045, 0.08, 0.045), hex(0x5A3E30));
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn conifer_snow(mb: &mut Mb, from: usize, snow: f32) {
     if snow < 0.04 {
         return;
@@ -420,13 +356,6 @@ fn pine_crown(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f3
     conifer_snow(mb, cap, snow);
 }
 
-fn pine(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
-    let (bark, foot) = (hex(sh.bark), hex(sh.foot));
-    let detail = lod == 0;
-    stem(mb, Vec3::ZERO, v(0.0, 5.5, 0.0), sh.trunk_r, 0.05, foot, bark, 0.52, 1.48, if detail { 8 } else { 5 });
-    pine_crown(mb, sh, dark, light, snow, lod);
-}
-
 fn spruce_crown(mb: &mut Mb, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
     let under = mix(dark, hex(INK), 0.42);
     let top = mix(dark, light, 0.62);
@@ -457,49 +386,10 @@ fn spruce_crown(mb: &mut Mb, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8
     conifer_snow(mb, crown_start, snow);
 }
 
-fn spruce(mb: &mut Mb, sh: &Shape, dark: [f32; 3], light: [f32; 3], snow: f32, lod: u8) {
-    let (bark, foot) = (hex(sh.bark), hex(sh.foot));
-    stem(mb, Vec3::ZERO, v(0.0, 1.5, 0.0), sh.trunk_r, sh.trunk_r * 0.78, foot, bark, 0.45, 1.42, if lod == 0 { 8 } else { 5 });
-    spruce_crown(mb, dark, light, snow, lod);
-}
-
-pub fn tree_mesh(t: Tree, season: Season, lod: u8) -> Mesh {
-    let mut mb = Mb::new();
-    let sh = shape(t);
+pub fn tree_mesh(t: Tree, season: Season, lod: u8, stage: sim::forestry::TreeStage) -> Mesh {
     let (dark, light) = foliage(t, season);
-    let phase = season.phase();
-    let snow = crate::seasonal::snow(phase);
-    match (TreeStyle::of(t), lod) {
-        (TreeStyle::Tufted, l) if l < 2 => pine(&mut mb, &sh, dark, light, snow, l),
-        (TreeStyle::Spire, l) => spruce(&mut mb, &sh, dark, light, snow, l),
-        (_, l) if l < 2 => broadleaf(&mut mb, t, &sh, phase, dark, light, l),
-        _ => far_tree(&mut mb, t, &sh, phase, dark, light, snow),
-    }
-    mb.build()
-}
-
-fn far_tree(mb: &mut Mb, t: Tree, sh: &Shape, phase: f32, dark: [f32; 3], light: [f32; 3], snow: f32) {
-    let (bark, foot) = (hex(sh.bark), hex(sh.foot));
-    let (leaves, dead) = leaf_cover(t, phase);
-    if TreeStyle::of(t) == TreeStyle::Tufted {
-        let top = mix(light, hex(0xE6EEF0), snow * 0.6);
-        mb.cyl(v(0.0, -0.1, 0.0), v(0.0, 5.3, 0.0), sh.trunk_r, 0.06, foot, bark, 4);
-        for (y, r) in [(3.1f32, 1.25f32), (4.3, 0.95), (5.2, 0.55)] {
-            mb.ellipsoid_g(v(0.0, y, 0.0), v(r, r * 0.4, r), dark, top, 6, 3);
-        }
-        return;
-    }
-    let (dark, light) = (mix(dark, hex(0x8E6E4A), dead), mix(light, hex(0xB89A70), dead));
-    mb.cyl(v(0.0, -0.1, 0.0), sh.fork + v(0.0, 0.2, 0.0), sh.trunk_r * 1.2, sh.trunk_r * 0.6, foot, bark, 4);
-    if leaves < 0.035 {
-        for k in 0..3 {
-            let a = k as f32 * TAU / 3.0;
-            mb.cyl(sh.fork, sh.centre + v(a.cos() * sh.radius.x * 0.7, sh.radius.y * 0.5, a.sin() * sh.radius.z * 0.7), sh.limb, 0.02, bark, bark, 3);
-        }
-        return;
-    }
-    let s = leaves.sqrt();
-    clump(mb, sh.centre, sh.radius * v(s, sh.flat.max(0.75) * s, s), mix(dark, hex(INK), 0.1), mix(dark, light, 0.6), (7, 4), sh.seed as f32);
+    let (cover, _) = leaf_cover(t, season.phase());
+    super::tree_asset::mesh(t, season, lod, dark, light, cover, stage)
 }
 
 pub fn tree_cutaway_mesh(t: Tree) -> Mesh {

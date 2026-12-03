@@ -1,0 +1,99 @@
+[
+  {
+    "name": "wolf",
+    "vertices": 131108,
+    "triangles": 106860,
+    "lod_triangles": 8529,
+    "bones": 22,
+    "clips": [
+      "Attack",
+      "Caught",
+      "Dead",
+      "Forage",
+      "Howl",
+      "Idle",
+      "Rest",
+      "Run",
+      "Walk"
+    ]
+  },
+  {
+    "name": "deer",
+    "vertices": 67127,
+    "triangles": 58175,
+    "lod_triangles": 4652,
+    "bones": 22,
+    "clips": [
+      "Caught",
+      "Dead",
+      "Forage",
+      "Idle",
+      "Rest",
+      "Run",
+      "Walk"
+    ]
+  },
+  {
+    "name": "rabbit",
+    "vertices": 85983,
+    "triangles": 69412,
+    "lod_triangles": 5550,
+    "bones": 22,
+    "clips": [
+      "Caught",
+      "Dead",
+      "Forage",
+      "Idle",
+      "Rest",
+      "Run",
+      "Walk"
+    ]
+  },
+  {
+    "name": "bird",
+    "vertices": 10070,
+    "triangles": 12788,
+    "lod_triangles": 2034,
+    "bones": 16,
+    "clips": [
+      "Caught",
+      "Dead",
+      "Fly",
+      "Forage",
+      "Idle",
+      "Rest",
+      "Run",
+      "Walk"
+    ]
+  },
+  {
+    "name": "beaver",
+    "vertices": 69344,
+    "triangles": 75692,
+    "lod_triangles": 6029,
+    "bones": 32,
+    "clips": [
+      "Buck",
+      "Carry",
+      "Caught",
+      "Climb",
+      "Court",
+      "Dead",
+      "Dig",
+      "Forage",
+      "Gnaw",
+      "Groom",
+      "Handle",
+      "Idle",
+      "Mend",
+      "Push",
+      "Rest",
+      "Run",
+      "Slap",
+      "Swim",
+      "Walk",
+      "Watch",
+      "Work"
+    ]
+  }
+]

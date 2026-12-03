@@ -35,19 +35,6 @@ fn leaf(y: Year, spring: u32, summer: u32, autumn: u32, straw: u32) -> [f32; 3] 
     mix(mix(live, hex(autumn), y.fall), hex(straw), y.dead)
 }
 
-fn blade(mb: &mut Mb, base: Vec3, out: Vec3, h: f32, w: f32, arch: f32, lo: [f32; 3], hi: [f32; 3]) {
-    let out = v(out.x, 0.0, out.z).normalize_or(Vec3::X);
-    let side = out.cross(Vec3::Y).normalize_or_zero() * w * 0.5;
-    let pt = |t: f32| base + Vec3::Y * h * t * (1.0 - 0.55 * arch * t) + out * arch * h * t * t * 0.9;
-    let segs = 3;
-    for k in 0..segs {
-        let (t0, t1) = (k as f32 / segs as f32, (k + 1) as f32 / segs as f32);
-        let (w0, w1) = (1.0 - 0.8 * t0, 1.0 - 0.95 * t1);
-        let (p0, p1) = (pt(t0), pt(t1));
-        mb.quad2([p0 - side * w0, p0 + side * w0, p1 + side * w1, p1 - side * w1], mix(lo, hi, (t0 + t1) * 0.5));
-    }
-}
-
 fn pad(mb: &mut Mb, c: Vec3, r: f32, yaw: f32, slit: f32, col: [f32; 3], tilt: f32) {
     let n = 12;
     let start = mb.len();
@@ -70,45 +57,6 @@ fn pad(mb: &mut Mb, c: Vec3, r: f32, yaw: f32, slit: f32, col: [f32; 3], tilt: f
 }
 
 fn snowed(c: [f32; 3], y: Year) -> [f32; 3] { mix(c, hex(0xEEF2F2), y.snow * 0.5) }
-
-fn sedge(mb: &mut Mb, y: Year, r: &mut Rng) {
-    let (lo, hi) = (leaf(y, 0x6E9E48, 0x4E7E3A, 0x9A8A48, 0xA89A70), leaf(y, 0xA6CC6E, 0x7EAE58, 0xC4B060, 0xD2C498));
-    let (lo, hi) = (snowed(lo, y), snowed(hi, y));
-    let h = 0.18 + 0.27 * y.green.max(0.6 * y.dead);
-    mb.ellipsoid_g(v(0.0, 0.02, 0.0), v(0.16, 0.06, 0.16), mix(lo, hex(0x3A3020), 0.4), lo, 7, 3);
-    for k in 0..20 {
-        let a = k as f32 * 2.399 + r.range(-0.2, 0.2);
-        let out = v(a.cos(), 0.0, a.sin());
-        blade(mb, out * 0.06, out, h * r.range(0.8, 1.2), 0.035, 0.45 + 0.4 * r.next() + 0.3 * y.dead, lo, hi);
-    }
-    if y.flower + y.fruit > 0.1 {
-        for k in 0..4 {
-            let a = k as f32 * 1.7 + 0.3;
-            let top = v(a.cos() * 0.08, h * 1.15, a.sin() * 0.08);
-            mb.cyl(v(0.0, 0.0, 0.0), top, 0.008, 0.006, lo, hi, 3);
-            mb.ellipsoid(top, v(0.018, 0.045, 0.018), hex(0x6A4A2E));
-        }
-    }
-}
-
-fn canary_grass(mb: &mut Mb, y: Year, r: &mut Rng) {
-    let (lo, hi) = (leaf(y, 0x78A850, 0x5A8C48, 0xB0A050, 0xC4B482), leaf(y, 0xB0D47A, 0x8CBA6A, 0xD0BC6A, 0xE0D2A6));
-    let h = 0.25 + 0.5 * y.green.max(0.7 * y.dead);
-    for k in 0..14 {
-        let a = k as f32 * 2.399 + r.range(-0.3, 0.3);
-        let out = v(a.cos(), 0.0, a.sin());
-        blade(mb, out * 0.05, out, h * r.range(0.75, 1.1), 0.04, 0.25 + 0.4 * r.next() + 0.3 * y.dead, snowed(lo, y), snowed(hi, y));
-    }
-    let plume = mix(mix(hex(0x9A6A8A), hex(0xC8B47A), y.fruit), hex(0xD8CCA8), y.dead);
-    if y.flower + y.fruit + y.dead > 0.2 {
-        for k in 0..5 {
-            let a = k as f32 * 1.26 + 0.5;
-            let top = v(a.cos() * 0.12, h * 1.3, a.sin() * 0.12);
-            mb.cyl(v(0.0, 0.0, 0.0), top, 0.01, 0.007, lo, hi, 3);
-            mb.ellipsoid_r(top + v(0.0, 0.06, 0.0), v(0.03, 0.1, 0.03), Quat::from_rotation_z(0.15 * (k as f32 - 2.0)), plume);
-        }
-    }
-}
 
 fn forb(mb: &mut Mb, y: Year, r: &mut Rng, tall: f32, stem: u32, leafc: (u32, u32), bloom: u32, dome: bool) {
     let lc = leaf(y, 0x6EA050, leafc.0, 0x9A7A3A, 0x8A6E4E);
@@ -175,46 +123,6 @@ fn raspberry(mb: &mut Mb, y: Year, r: &mut Rng) {
             }
         } else if y.flower > 0.3 {
             mb.ellipsoid(pt(0.68), v(0.025, 0.02, 0.025), hex(0xF6F0E6));
-        }
-    }
-}
-
-fn horsetail(mb: &mut Mb, y: Year, r: &mut Rng) {
-    let c = leaf(y, 0x7CB858, 0x4E9A48, 0x9AA050, 0xA08A60);
-    let band = hex(0x2A2A22);
-    let h = 0.2 + 0.32 * y.green.max(0.5 * y.dead);
-    for k in 0..18 {
-        let a = k as f32 * 2.399;
-        let d = r.range(0.02, 0.18);
-        let foot = v(a.cos() * d, -0.02, a.sin() * d);
-        let top = foot + v(r.range(-0.03, 0.03), h * r.range(0.75, 1.15), r.range(-0.03, 0.03));
-        mb.cyl(foot, top, 0.012, 0.008, c, mix(c, hex(0xffffff), 0.1), 3);
-        for j in 1..4 {
-            let p = foot.lerp(top, j as f32 * 0.25);
-            mb.cyl(p, p + v(0.0, 0.012, 0.0), 0.014, 0.014, band, band, 3);
-        }
-    }
-}
-
-fn cattail(mb: &mut Mb, y: Year, r: &mut Rng) {
-    let (lo, hi) = (leaf(y, 0x6E9E4E, 0x4E8040, 0xB89A48, 0xC8B488), leaf(y, 0xA4C878, 0x82AE62, 0xD8BC64, 0xDCCCA4));
-    let h = 0.35 + 0.6 * y.green.max(0.75 * y.dead);
-    for k in 0..12 {
-        let a = k as f32 * 2.399 + r.range(-0.2, 0.2);
-        let out = v(a.cos(), 0.0, a.sin());
-        blade(mb, out * 0.05, out, h * r.range(0.8, 1.1), 0.05, 0.12 + 0.2 * r.next() + 0.45 * y.dead * r.next(), lo, hi);
-    }
-    if y.fruit + y.dead + y.fall > 0.2 || y.flower > 0.5 {
-        let head = mix(mix(hex(0x5A3A24), hex(0x6E4A2C), y.fruit), hex(0xB8A488), y.dead * 0.6);
-        let stalk = mix(hex(0x6E8A48), hex(0xB8A47A), y.dead);
-        for k in 0..3 {
-            let a = k as f32 * 2.1 + 0.4;
-            let foot = v(a.cos() * 0.05, 0.0, a.sin() * 0.05);
-            let top = foot + v(a.cos() * 0.04, h * 1.15, a.sin() * 0.04);
-            mb.cyl(foot, top, 0.012, 0.01, stalk, stalk, 3);
-            let fat = 1.0 + 0.35 * y.dead;
-            mb.ellipsoid_g(top - v(0.0, 0.1, 0.0), v(0.035 * fat, 0.09, 0.035 * fat), mix(head, hex(0x2A1A10), 0.3), head, 7, 4);
-            mb.cyl(top, top + v(0.0, 0.08, 0.0), 0.006, 0.002, stalk, stalk, 3);
         }
     }
 }
@@ -315,17 +223,14 @@ fn pondweed(mb: &mut Mb, y: Year, r: &mut Rng) {
 }
 
 pub fn plant_mesh(p: Plant, season: Season) -> Mesh {
+    if super::grass_asset::supports(p) {return super::grass_asset::mesh(p.key(),season,0);}
     let mut mb = Mb::new();
     let y = year(season.phase());
     let mut r = Rng(p.index() as u32 * 977 + 31);
     let l = &p.row().look;
     match l.model.as_str() {
-        "sedge" => sedge(&mut mb, y, &mut r),
-        "canary_grass" => canary_grass(&mut mb, y, &mut r),
         "forb" => forb(&mut mb, y, &mut r, l.height, l.stem, l.leaf, l.flower, l.variant),
         "raspberry" => raspberry(&mut mb, y, &mut r),
-        "horsetail" => horsetail(&mut mb, y, &mut r),
-        "cattail" => cattail(&mut mb, y, &mut r),
         "arrowhead" => arrowhead(&mut mb, y, &mut r),
         "lily" => lily(&mut mb, y, &mut r, l.variant),
         "pondweed" => pondweed(&mut mb, y, &mut r),

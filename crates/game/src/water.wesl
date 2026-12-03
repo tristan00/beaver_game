@@ -191,9 +191,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     var rapids = 0.0;
     if white > 0.001 {
-        let run = select(vec2(0.0), vel / max(speed, 1e-4), speed > 1e-3) * max(speed, 0.6);
-        let churn = 0.5 + 0.3 * noise((p - run * t * 1.1) * 3.1) + 0.2 * noise((p - run * t * 1.9) * 6.3 + vec2(t * 0.4, -t * 0.3));
-        rapids = white * smoothstep(0.35, 0.7, churn + white * 0.3);
+        let direction = vel / max(speed, 1e-4);
+        var ribbons = 0.0;
+        var bubbles = 0.0;
+        for (var k = 0; k < 2; k++) {
+            let phase = fract(t / 3.0 + f32(k) * 0.5);
+            let weight = 1.0 - abs(2.0 * phase - 1.0);
+            let q = p - vel * phase * 3.0 + f32(k) * vec2(3.7, 1.9);
+            let stretch = direction * 0.45;
+            let ribbon = noise(q * 3.5) * 0.4 + noise((q + stretch) * 3.5) * 0.3 + noise((q - stretch) * 3.5) * 0.3;
+            ribbons += weight * ribbon;
+            bubbles += weight * noise(q * 8.0);
+        }
+        let crest = smoothstep(0.1, 0.6, ribbons);
+        let lace = smoothstep(-0.16, 0.4, ribbons + bubbles * 0.16 * detail + white * 0.22);
+        rapids = clamp(white * (lace * 0.88 + crest * 0.52), 0.0, 0.96);
+        col = mix(col, water.deep.rgb * 0.78, white * (1.0 - lace) * 0.22);
     }
     let foam = clamp(max(shore, rapids), 0.0, 1.0);
     col = mix(col, water.foam.rgb, foam);

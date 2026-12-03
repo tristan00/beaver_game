@@ -1,7 +1,7 @@
 use crate::flow::height_at_world;
 use super::sim_view::*;
 use super::structures::{DamStage, DAM_STEP};
-use super::{models, BeaverSprite, FelledHidden, FelledLook, Models, PlantLook, SimBeaver, Sway, TreeLod};
+use super::{models, BeaverSprite, FelledHidden, FelledLook, Models, PlantLook, SimBeaver, TreeLod};
 use crate::picking::Target;
 use crate::sim_driver::SimClock;
 use crate::state::Sim;
@@ -280,7 +280,7 @@ pub(super) fn sync_sim_beavers(
         };
         tr.translation = super::raft_landing::glide(&mut glide, &active_locks, tr.translation, time.delta_secs(), speed.smoothing());
         sprite.pose = if alarming_water { Pose::Swim } else if perched { Pose::Watch } else { pose_of(s, ag, heading.is_some() || is_moving(ag)) };
-        if sprite.pose == Pose::Buck && matches!(ag.task, sim::agents::Task::Collect { target, .. } if falling.contains(&target)) {
+        if sprite.pose == Pose::Buck && matches!(ag.task, sim::agents::Task::Collect { target: sim::agents::CollectTarget::Resource(target), .. } if falling.contains(&target)) {
             sprite.pose = Pose::Watch;
         }
         sprite.load = load_of(ag);
@@ -486,9 +486,9 @@ fn snag_variant(r: &sim::resources::Resource) -> usize {
     (hash01(r.cell.0, r.cell.1, 47) * 2.0) as usize % 2
 }
 
-fn spawn_topple(commands: &mut Commands, models: &Models, sim: &sim::SimState, r: &sim::resources::Resource, season: models::Season, now: f32) {
+fn spawn_topple(commands: &mut Commands, models: &mut Models, meshes: &mut Assets<Mesh>, sim: &sim::SimState, r: &sim::resources::Resource, season: models::Season, now: f32) {
     let tr = res_transform(sim, r, tree_scale(r));
-    let mesh = if r.snag { models.snags[(models::season_band(season.phase()) == 2) as usize][snag_variant(r)].clone() } else { models.tree(tree_species(r), season, 0) };
+    let mesh = if r.snag { models.snags[(models::season_band(season.phase()) == 2) as usize][snag_variant(r)].clone() } else { models.tree(meshes, tree_species(r), season, 0, sim::forestry::TreeStage::of_age(r.age_days)) };
     commands.spawn((Mesh3d(mesh), MeshMaterial3d(material_for(models, r)), tr, super::Topple { start: now, base: tr }));
 }
 
@@ -562,7 +562,7 @@ fn res_visual(models: &mut Models, meshes: &mut Assets<Mesh>, r: &sim::resources
         }
         ResSig::Tree(_) => {
             let sp = tree_species(r);
-            (models.tree(sp, season, 0), tree_scale(r), Extra::Tree(TreeLod { species: sp, lod: 0, season, cutaway: false }))
+            (models.tree(meshes, sp, season, 0, sim::forestry::TreeStage::of_age(r.age_days)), tree_scale(r), Extra::Tree(TreeLod { stage: sim::forestry::TreeStage::of_age(r.age_days), species: sp, lod: 0, season, cutaway: false }))
         }
         ResSig::Felled(logs, branches) => {
             let sp = tree_species(r);
@@ -623,7 +623,7 @@ fn show_resource(
     if old.is_some_and(|(_, s)| s == sig) { return; }
     let just_felled = matches!(old, Some((_, ResSig::Tree(_)))) && matches!(sig, ResSig::Felled(..));
     if just_felled {
-        spawn_topple(commands, models, sim, r, season, now);
+        spawn_topple(commands, models, meshes, sim, r, season, now);
     }
     let (full_mesh, scale, extra) = res_visual(models, meshes, r, season);
     let hide_until = if just_felled {
@@ -639,21 +639,21 @@ fn show_resource(
             let mut ec = commands.entity(e);
             ec.insert(base).remove::<bevy::camera::primitives::Aabb>();
             match extra {
-                Extra::Tree(l) => ec.insert((l, Sway(tr.rotation))).remove::<(PlantLook, FelledLook, FelledHidden, super::SnagLook)>(),
+                Extra::Tree(l) => ec.insert(l).remove::<(PlantLook, FelledLook, FelledHidden, super::SnagLook)>(),
                 Extra::Felled(f) => {
-                    ec.insert(f).remove::<(TreeLod, Sway, PlantLook, super::SnagLook)>();
+                    ec.insert(f).remove::<(TreeLod, PlantLook, super::SnagLook)>();
                     if let Some(until) = hide_until { ec.insert(FelledHidden { until, mesh: full_mesh }); } else { ec.remove::<FelledHidden>(); }
                     &mut ec
                 }
-                Extra::Plant(plant, season) => ec.insert(PlantLook { plant, season, base_rot: tr.rotation, base_y: tr.translation.y }).remove::<(TreeLod, Sway, FelledLook, FelledHidden, super::SnagLook)>(),
-                Extra::Snag(variant, winter) => ec.insert(super::SnagLook { variant, winter }).remove::<(TreeLod, Sway, PlantLook, FelledLook, FelledHidden)>(),
+                Extra::Plant(plant, season) => ec.insert(PlantLook { plant, season, base_rot: tr.rotation, base_y: tr.translation.y }).remove::<(TreeLod, FelledLook, FelledHidden, super::SnagLook)>(),
+                Extra::Snag(variant, winter) => ec.insert(super::SnagLook { variant, winter }).remove::<(TreeLod, PlantLook, FelledLook, FelledHidden)>(),
             };
             e
         }
         None => {
             let mut ec = commands.spawn(base);
             match extra {
-                Extra::Tree(l) => { ec.insert((l, Sway(tr.rotation))); }
+                Extra::Tree(l) => { ec.insert(l); }
                 Extra::Felled(f) => { ec.insert(f); }
                 Extra::Plant(plant, season) => { ec.insert(PlantLook { plant, season, base_rot: tr.rotation, base_y: tr.translation.y }); }
                 Extra::Snag(variant, winter) => { ec.insert(super::SnagLook { variant, winter }); }

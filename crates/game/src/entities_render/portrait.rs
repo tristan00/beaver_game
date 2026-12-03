@@ -166,7 +166,7 @@ impl Shot {
             Pose::Carry => Shot { side: 0.48, dist: 3.6, up: 1.25, aim: 0.92, ahead: 0.0 },
             Pose::Forage => Shot { side: 1.0, dist: 3.6, up: 1.25, aim: 0.95, ahead: 0.15 },
             Pose::Watch => Shot { side: 0.55, dist: 3.9, up: 1.48, aim: 1.18, ahead: 0.0 },
-            Pose::Swim | Pose::Push => Shot { side: 0.4, dist: 3.0, up: 0.7, aim: 0.25, ahead: 0.0 },
+            Pose::Swim | Pose::Push => Shot { side: 0.65, dist: 3.8, up: 1.2, aim: 0.50, ahead: 0.15 },
             Pose::Gnaw | Pose::Buck | Pose::Dig | Pose::Work | Pose::Mend | Pose::Handle => Shot { side: 1.1, dist: 3.2, up: 1.15, aim: 0.65, ahead: 0.3 },
             _ => Shot { side: 0.6, dist: 2.8, up: 1.0, aim: 0.5, ahead: 0.0 },
         }
@@ -307,7 +307,8 @@ fn aim(
             }
         }
         want = best.1;
-        want.dist *= best.0.max(0.4);
+        want.dist *= best.0.max(0.85);
+        want.up += (1.0 - best.0) * 1.4;
         if want.side * st.sign < 0.0 {
             st.sign = -st.sign;
         }

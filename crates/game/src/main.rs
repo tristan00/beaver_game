@@ -22,6 +22,7 @@ mod startflow;
 mod state;
 mod terrain_render;
 mod water_render;
+mod rapids;
 mod weather_render;
 
 use bevy::prelude::*;
@@ -44,6 +45,9 @@ fn main() -> AppExit {
         }
     };
     os_timer::high_resolution();
+    if let Some(path)=cli.art_capture {return entities_render::review::capture(path);}
+    if cli.art_review { return entities_render::review::run(); }
+    if cli.vegetation_review { return entities_render::vegetation_review::run(); }
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(AssetPlugin {
         file_path: "assets".to_string(),
@@ -80,6 +84,7 @@ fn main() -> AppExit {
         terrain_render::TerrainRenderPlugin,
         fog_render::FogRenderPlugin,
         water_render::WaterRenderPlugin,
+        rapids::RapidsPlugin,
         weather_render::WeatherRenderPlugin,
         entities_render::EntitiesRenderPlugin,
         audio::AudioPlugin,

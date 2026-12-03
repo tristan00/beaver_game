@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 sim = { path = "../sim" }
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "names"] }
 bevy = { version = "=0.20.1", default-features = false, features = [
     "std",
     "async_executor",
@@ -24,6 +25,7 @@ bevy = { version = "=0.20.1", default-features = false, features = [
     "bevy_camera",
     "bevy_color",
     "bevy_image",
+    "png",
     "bevy_mesh",
     "bevy_shader",
     "bevy_material",

@@ -1679,40 +1679,16 @@ fn blob(d: &mut Detail, centre: Vec3, r: Vec3, yaw: f32, lean: f32, dark: Rgb, l
 }
 
 fn grass_tuft(d: &mut Detail, centre: Vec3, yaw: f32, height: f32, dark: Rgb, light: Rgb) {
-    let push = |d: &mut Detail, p: Vec3, n: Vec3, c: Rgb| -> u32 {
-        let idx = d.pos.len() as u32;
-        d.pos.push(p.to_array());
-        d.nor.push(n.to_array());
-        d.col.push(lin(c, 1.0));
-        d.uv.push([0.0, 0.0]);
-        d.uv1.push([0.0, 0.0]);
-        idx
-    };
-    for k in 0..3 {
-        let a = yaw + k as f32 * 2.15 + 0.25;
-        let out = Vec3::new(a.cos(), 0.0, a.sin());
-        let side = Vec3::new(-out.z, 0.0, out.x);
-        let h = height * (0.20 + 0.05 * (k % 2) as f32);
-        let w = 0.024;
-        let p0 = centre + out * 0.02 - Vec3::Y * 0.02;
-        let p1 = p0 + Vec3::Y * (h * 0.56) + out * (h * 0.22);
-        let p2 = p0 + Vec3::Y * h + out * (h * 0.62);
-        let n = (side.cross(p1 - p0)).normalize_or(Vec3::Y);
-        let mid = mix(dark, light, 0.55);
-        for s in [1.0f32, -1.0] {
-            let nv = n * s;
-            let b0 = push(d, p0 - side * w, nv, dark);
-            let b1 = push(d, p0 + side * w, nv, dark);
-            let m0 = push(d, p1 - side * (w * 0.55), nv, mid);
-            let m1 = push(d, p1 + side * (w * 0.55), nv, mid);
-            let tip = push(d, p2, nv, light);
-            if s > 0.0 {
-                d.idx.extend_from_slice(&[b0, b1, m1, b0, m1, m0, m0, m1, tip]);
-            } else {
-                d.idx.extend_from_slice(&[b0, m1, b1, b0, m0, m1, m0, tip, m1]);
-            }
-        }
+    let name = if (centre.x*2.3+centre.z*1.7).sin()>0.60 {"DryTuft"} else {"MeadowTuft"};
+    let grass=crate::entities_render::grass_asset::geometry(name,1);
+    let base=d.pos.len() as u32;let rot=Quat::from_rotation_y(yaw);
+    for (p,n) in grass.positions.iter().zip(&grass.normals) {
+        let local=Vec3::from_array(*p)*height;
+        d.pos.push((centre+rot*local).to_array());d.nor.push((rot*Vec3::from_array(*n)).to_array());
+        d.col.push(lin(mix(dark,light,(local.y/0.38).clamp(0.0,1.0)),1.0));
+        d.uv.push([0.0,0.0]);d.uv1.push([local.y.max(0.0).powi(2)*0.60,local.y.clamp(0.0,1.0)]);
     }
+    d.idx.extend(grass.indices.iter().map(|i|i+base));
 }
 
 const DETAIL_DENSITY: f32 = 0.28;

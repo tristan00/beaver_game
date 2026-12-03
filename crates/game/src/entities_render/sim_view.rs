@@ -119,13 +119,14 @@ pub fn pose_of(sim: &SimState, ag: &Agent, moving: bool) -> Pose {
     use sim::agents::WorkKind;
     let in_water = matches!(sim.nav.surface_at(ag.cell), Some(Surface::Water | Surface::Canal | Surface::Lock));
     match &ag.task {
-        Task::Collect { target, .. } => match sim.resources.get(*target).map(|r| r.kind) {
+        Task::Collect { target: sim::agents::CollectTarget::Resource(target), .. } => match sim.resources.get(*target).map(|r| r.kind) {
             Some(k) if k.is_felled() => Pose::Buck,
             Some(k) if k.row().pose == "Gnaw" => Pose::Gnaw,
             Some(k) if k.row().pose == "Dig" => Pose::Dig,
             Some(k) if k.row().pose == "Forage" => Pose::Forage,
             _ => Pose::Work,
         },
+        Task::Collect { target: sim::agents::CollectTarget::Strata(..), .. } => Pose::Dig,
         Task::Work { kind: WorkKind::Build | WorkKind::Dam | WorkKind::Gate, .. } => Pose::Work,
         Task::Work { kind: WorkKind::Mend, .. } => Pose::Mend,
         Task::Work { kind: WorkKind::Dig, .. } => Pose::Dig,
@@ -184,7 +185,7 @@ pub fn facing_of(sim: &SimState, ag: &Agent) -> Option<f32> {
         toward((b.pos.0 as f32 + w as f32 / 2.0, b.pos.1 as f32 + h as f32 / 2.0))
     });
     match &ag.task {
-        Task::Collect { target, .. } => {
+        Task::Collect { target: sim::agents::CollectTarget::Resource(target), .. } => {
             sim.resources.get(*target).and_then(|r| {
                 let (mut x, mut z) = (r.cell.0 as f32 + 0.5, r.cell.1 as f32 + 0.5);
                 if r.kind.is_felled() && r.has_yield() {
@@ -195,6 +196,7 @@ pub fn facing_of(sim: &SimState, ag: &Agent) -> Option<f32> {
                 toward((x, z))
             })
         }
+        Task::Collect { target: sim::agents::CollectTarget::Strata(cell, _), .. } => toward((cell.0 as f32 + 0.5, cell.1 as f32 + 0.5)),
         Task::Work { cell: Some(c), .. } => toward((c.0 as f32 + 0.5, c.1 as f32 + 0.5)),
         Task::Work { site, .. } => building(*site),
         Task::Farm { seedbed, job, .. } => match job {

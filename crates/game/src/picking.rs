@@ -11,7 +11,7 @@ pub enum Target {
 #[derive(SystemParam)]
 pub struct Picker<'w, 's> {
     meshes: Res<'w, Assets<Mesh>>,
-    targets: Query<'w, 's, (&'static Target, &'static Mesh3d, &'static GlobalTransform, &'static InheritedVisibility, &'static Aabb)>,
+    targets: Query<'w, 's, (&'static Target, &'static Mesh3d, &'static GlobalTransform, &'static InheritedVisibility, &'static Aabb, Option<&'static bevy::mesh::skinning::SkinnedMesh>)>,
 }
 
 impl Picker<'_, '_> {
@@ -21,7 +21,7 @@ impl Picker<'_, '_> {
         let mut picked = None;
         let ro = ray.origin;
         let rd = *ray.direction;
-        for (target, handle, transform, visible, bounds) in &self.targets {
+        for (target, handle, transform, visible, bounds, skin) in &self.targets {
             if !visible.get() { continue; }
             let pos = transform.translation();
             let oc = pos - ro;
@@ -34,6 +34,11 @@ impl Picker<'_, '_> {
             let bounds = Aabb3d::new(bounds.center, bounds.half_extents);
             let Some(distance) = ray_aabb_intersection_3d(ray, &bounds, &transform) else { continue; };
             if distance > nearest { continue; }
+            if skin.is_some() {
+                nearest = distance;
+                picked = Some((*target, distance));
+                continue;
+            }
             let Some(mesh) = self.meshes.get(&handle.0) else { continue; };
             if let Some(distance) = mesh_hit(ray, &transform, mesh).filter(|d| *d <= nearest) {
                 nearest = distance;
