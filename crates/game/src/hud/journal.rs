@@ -44,7 +44,7 @@ fn group_summary(group: &str, count: usize) -> String {
         "injury" => format!("{count} died of injury"),
         "exhaustion" => format!("{count} worked to death"),
         "old_age" => format!("{count} died of old age"),
-        "predator" => format!("{count} killed by wolves"),
+        "predator" => format!("{count} killed by predators"),
         "born" => format!("{count} kits born"),
         "grown" => format!("{count} beavers grown"),
         "left" => format!("{count} beavers left"),
@@ -54,7 +54,7 @@ fn group_summary(group: &str, count: usize) -> String {
         "built" => format!("{count} buildings finished"),
         "lost" => format!("{count} buildings lost"),
         "flooded" => format!("{count} buildings flooded"),
-        "wolf" => format!("{count} wolves sighted"),
+        "wolf" => format!("{count} predators sighted"),
         _ => format!("{count} events"),
     }
 }

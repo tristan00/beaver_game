@@ -1,6 +1,6 @@
 # Species model and animation library
 
-This library is authored on `art/species-models-and-animation`. It contains individual species assets and does not change map populations, simulation behavior, or runtime model selection.
+This library is authored on `art/species-models-and-animation`. Its exports are now used by the game through the regional roster in `crates/world/src/fauna.rs`. That roster drives map populations, runtime model selection, and the main-menu animal list.
 
 `source/` contains editable Blender scenes and per-species animation metadata. Exports are in `crates/game/assets/models/species/`. `review/` contains rendered views, motion previews, and exported-asset validation results. `inputs/` preserves the exact four starting mammal scenes used for reproducible builds; their SHA-256 hashes appear in the species metadata.
 

@@ -1,3 +1,5 @@
+pub use wildlife::WildlifeDrawn;
+mod species_assets;
 pub(crate) mod grass_asset;
 pub mod foliage;
 pub mod vegetation_review;

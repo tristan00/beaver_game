@@ -47,6 +47,7 @@ fn main() -> AppExit {
     os_timer::high_resolution();
     if let Some(path)=cli.art_capture {return entities_render::review::capture(path);}
     if let Some(path)=cli.work_capture {return entities_render::work_review::capture(path);}
+    if let Some(path)=cli.menu_capture {return menu::review::capture(path);}
     if cli.art_review { return entities_render::review::run(); }
     if cli.vegetation_review { return entities_render::vegetation_review::run(); }
     let mut app = App::new();

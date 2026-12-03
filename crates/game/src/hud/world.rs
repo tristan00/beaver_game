@@ -66,13 +66,12 @@ pub fn beaver_world(s: &sim::SimState, drawn: Option<&BeaverDrawn>, id: BeaverId
     (!ag.inside).then(|| drawn.and_then(|d| d.at(id)).unwrap_or_else(|| crate::entities_render::sim_view::agent_world_pos(s, ag, 0.0)))
 }
 
-fn animal_on_ray(s: &sim::SimState, ray: Ray3d) -> Option<(u32, f32)> {
-    use sim::wildlife::Kind;
+fn animal_on_ray(s: &sim::SimState, ray: Ray3d, drawn:&crate::entities_render::WildlifeDrawn) -> Option<(u32, f32)> {
     s.wildlife.animals.iter()
         .filter(|a| !crate::fog_render::unexplored(s, (a.pos.0.max(0.0) as usize, a.pos.1.max(0.0) as usize)))
         .filter_map(|a| {
-            let size = match a.kind { Kind::Deer => 1.0, Kind::Rabbit => 0.32, Kind::Bird => 0.36 };
-            let at = cell_world(&s.height, a.pos) + Vec3::Y * size * 0.6;
+            let size = a.kind.size();
+            let at = drawn.0.get(&a.id).copied().unwrap_or_else(||cell_world(&s.height,a.pos)) + Vec3::Y * size * 0.6;
             let t = (at - ray.origin).dot(*ray.direction);
             (t > 0.0 && (ray.origin + *ray.direction * t).distance(at) < (size * 0.7).max(0.5)).then_some((a.id, t))
         }).min_by(|a, b| a.1.total_cmp(&b.1))
@@ -181,7 +180,7 @@ pub fn thing_tip(s: &sim::SimState, t: Selection) -> Tip {
             }
             tip
         }
-        Selection::Wolf(_) => Tip::titled(Some((Icon::Wolf, BAD)), "Wolf"),
+        Selection::Wolf(id) => Tip::titled(Some((Icon::Wolf, BAD)), s.predators.wolf(id).map_or("Predator",|w|w.kind.name())),
         Selection::Field(fid) => {
             let Some(f) = s.fields.get(fid) else { return Tip::default() };
             let planted = sim::fields::planted_count(s, f);
@@ -214,7 +213,7 @@ pub fn world_hover(
     windows: Query<&Window, With<PrimaryWindow>>, cams: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     sim: Res<Sim>, over: Res<super::PointerOverUi>, hud: Res<HudState>, active: Res<super::ActiveLens>, mut hover: ResMut<Hover>,
     mut tips: ResMut<Tips>, menu: Res<super::MenuOpen>, picker: crate::picking::Picker,
-    sel: Res<Selection>, drawn: Option<Res<BeaverDrawn>>,
+    sel: Res<Selection>, drawn: Option<Res<BeaverDrawn>>, wild_drawn:Res<crate::entities_render::WildlifeDrawn>,
     mut last_tip: Local<Option<(Selection, Option<Cell>, MapLens, Tool, u64, u64)>>,
 ) {
     let (mut model, mut on_works_cell) = (Selection::None, None);
@@ -230,7 +229,7 @@ pub fn world_hover(
         if let Some((id, t)) = wolf_on_ray(&sim.0, ray) {
             if t < hit_d { model = Selection::Wolf(id); hit_d = t; }
         }
-        if let Some((id, t)) = animal_on_ray(&sim.0, ray) {
+        if let Some((id, t)) = animal_on_ray(&sim.0, ray, &wild_drawn) {
             if t < hit_d { model = Selection::Animal(id); }
         }
         let on_works = hit.and_then(|(t, d)| match t {
@@ -391,7 +390,7 @@ pub fn markers(s: &sim::SimState, drawn: Option<&BeaverDrawn>, cam: &Camera, gt:
     let mut distress: Vec<(u8, BeaverId, Icon, Color, &'static str)> = s.colony.beavers.iter().filter_map(|b| {
         if b.in_lodge { return None; }
         let (prio, icon, col, why) = if s.agents.fleeing.contains(&b.id) {
-            (0, Icon::Wolf, BAD, "Fleeing wolf")
+            (0, Icon::Wolf, BAD, "Fleeing predator")
         } else if b.needs.food < 0.15 {
             (1, good_icon(Good::food()), BAD, "Starving")
         } else if b.needs.warmth < 0.2 {
@@ -779,7 +778,7 @@ fn draw_sight(g: &mut Gizmos, s: &sim::SimState, drawn: Option<&BeaverDrawn>, hu
         }
     }
     for w in s.predators.wolves.iter().filter(|w| sel == Selection::Wolf(w.id) || (w.seen && thing == Selection::Wolf(w.id))) {
-        let r = sim::predators::WOLF_SIGHT;
+        let r = w.kind.hunt_range();
         dashed_ellipse(g, h, w.pos, r, r, ((r * 4.0) as usize).clamp(48, 400) & !1, 0.2, Color::srgb(0.92, 0.36, 0.3));
     }
     for (at, r) in shown_lookouts(s, hud, hover, sel, thing) {

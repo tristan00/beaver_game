@@ -82,7 +82,7 @@ fn wildlife_eats_exposed_stock_and_books_the_loss() {
     s.buildings.stores.put_at(store, good, 8.0).unwrap();
     rules::agents::place_beavers(&mut s);
     s.wildlife.animals.clear();
-    s.wildlife.animals.push(Animal { id: 1, kind: Kind::Deer, pos: (6.5, 6.5), heading: 0.0, pace: 0.0, doing: Doing::Feed { food: Food::Stockpile(store), until: 1.0 }, leave_by: 10.0, path: Vec::new(), next_look: 1.0, track: Default::default() });
+    s.wildlife.animals.push(Animal { id: 1, kind: Kind::WhiteTailedDeer, pos: (6.5, 6.5), heading: 0.0, pace: 0.0, doing: Doing::Feed { food: Food::Stockpile(store), until: 1.0 }, leave_by: 10.0, path: Vec::new(), next_look: 1.0, track: Default::default() });
     agents::wildlife::step(&mut s, 0.1, false);
     let eaten = 8.0 - s.buildings.stores.stock_of(store, good);
     assert!(eaten > 0.0);
@@ -129,4 +129,63 @@ fn builders_fetch_supplies_from_a_stockpile() {
     for &(g, cost) in &BuildingKind::home().spec().cost {
         assert!((s.buildings.stores.stock_of(stockpile, g) - (40.0 - cost)).abs() < 0.001);
     }
+}
+
+#[test]
+fn regional_wildlife_spawns_only_in_suitable_habitat() {
+    for map in ["flambeau_bends","penobscot_forks","ohe_four_forks","osterdalen_bend"] {
+        let mut s=mini_state();s.resources.flora=map.into();s.agents.by_id.clear();
+        let tree=rules::trees::Tree::all().next().unwrap();
+        for y in 0..32 {for x in 0..32 {*s.world.forest.get_mut(x,y).unwrap()=if x<=12 {Some(tree)} else {None};}}
+        s.time_days=rules::calendar::YEAR_DAYS*0.35+0.3;
+        agents::wildlife::step(&mut s,0.0,true);
+        assert!(!s.wildlife.animals.is_empty(),"{map}");
+        for a in &s.wildlife.animals {
+            assert!(rules::fauna::roster(map).contains(&a.kind));
+            assert!(rules::wildlife::habitat(&s,a.kind,rules::wildlife::cell_of(a.pos)),"{map}: {:?}",a.kind);
+        }
+        assert!(agents::predators::summon(&mut s));
+        assert_eq!(s.predators.wolves[0].kind,rules::fauna::predator(map));
+    }
+}
+
+#[test]
+fn fishing_birds_ignore_colony_food_and_avoid_frozen_water() {
+    use rules::wildlife::{Animal,Doing,Food,Kind};
+    let mut s=mini_state();s.agents.by_id.clear();s.resources.keep(|_|false);s.time_days=rules::calendar::YEAR_DAYS*0.35+0.3;
+    let good=rules::buildings::Good::food();
+    let kind=rules::buildings::BuildingKind::all().find(|k|k.row().exposed).unwrap();
+    let store=s.place_site(kind,(8,14)).unwrap();s.buildings.stores.put_at(store,good,8.0).unwrap();
+    for y in 1..31 {for x in 14..=16 {*s.water.depth.get_mut(x,y).unwrap()=0.3;*s.water.ice.get_mut(x,y).unwrap()=0.0;}}
+    s.wildlife.animals.push(Animal {id:1,kind:Kind::BeltedKingfisher,pos:(12.5,16.5),heading:0.0,pace:0.0,doing:Doing::Wander,leave_by:1000.0,path:Vec::new(),next_look:1000.0,track:Default::default()});
+    for _ in 0..50 {agents::wildlife::step(&mut s,0.1,false);}
+    assert_eq!(s.buildings.stores.stock_of(store,good),8.0);
+    assert_eq!(s.wildlife.eaten,0.0);
+    assert!(matches!(s.wildlife.animals[0].doing,Doing::Feed {food:Food::Wild(_),..}|Doing::Digest {food:Food::Wild(_),..}));
+    s.time_days=s.time_days.floor()+0.95;
+    for _ in 0..20 {agents::wildlife::step(&mut s,0.1,false);}
+    assert!(matches!(s.wildlife.animals[0].doing,Doing::Rest {..}));
+    assert_eq!(s.wildlife.animals[0].pace,0.0);
+    let bank=rules::wildlife::cell_of(s.wildlife.animals[0].pos);
+    assert!(*s.water.depth.get(bank.0,bank.1).unwrap()<=0.03);
+    *s.water.depth.get_mut(15,16).unwrap()=0.3;*s.water.ice.get_mut(15,16).unwrap()=0.0;*s.world.river.get_mut(15,16).unwrap()=true;
+    assert!(rules::wildlife::wild_food(&s,Kind::BeltedKingfisher,(15,16)));
+    assert!(rules::wildlife::wild_food(&s,Kind::WhiteThroatedDipper,(15,16)));
+    *s.water.ice.get_mut(15,16).unwrap()=0.1;
+    assert!(!rules::wildlife::wild_food(&s,Kind::BeltedKingfisher,(15,16)));
+    assert!(!rules::wildlife::wild_food(&s,Kind::WhiteThroatedDipper,(15,16)));
+}
+
+#[test]
+fn seasonal_birds_leave_and_predators_rest_after_a_kill() {
+    use rules::wildlife::{Animal,Doing,Kind};
+    let mut s=mini_state();s.agents.by_id.clear();s.time_days=rules::calendar::YEAR_DAYS*0.85;
+    s.wildlife.animals.push(Animal {id:1,kind:Kind::CommonSandpiper,pos:(12.5,16.5),heading:0.0,pace:0.0,doing:Doing::Wander,leave_by:1000.0,path:Vec::new(),next_look:0.0,track:Default::default()});
+    agents::wildlife::step(&mut s,0.01,false);
+    assert!(s.wildlife.animals.is_empty() || s.wildlife.animals[0].doing==Doing::Leave);
+    assert!(agents::predators::summon(&mut s));
+    s.predators.wolves[0].state=rules::predators::WolfState::Attack {prey:rules::predators::Prey::Animal(1),until:s.time_days};
+    agents::predators::step(&mut s,0.01,false);
+    assert!(s.predators.wolves[0].rest_until>s.time_days);
+    assert_eq!(s.predators.wolves[0].state,rules::predators::WolfState::Roam);
 }

@@ -109,7 +109,7 @@ pub fn bonuses(b: &Beaver) -> [Bonus; 11] {
         bonus("Tiredness's drag on work", -steady_ease(b), true, "Epithets & pond"),
         bonus("Hunger", hunger_x(b) - 1.0, true, "Experience & traits"),
         bonus("Harm from cold", cold_x(b) - 1.0, true, "Experience & traits"),
-        bonus("Wolf sight", sight_x(b) - 1.0, false, "Traits & pond"),
+        bonus("Predator sight", sight_x(b) - 1.0, false, "Traits & pond"),
         bonus("Healing", heal_x(b) - 1.0, false, "Traits & pond"),
     ]
 }

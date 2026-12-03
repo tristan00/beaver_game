@@ -171,7 +171,7 @@ fn watch_collapse(mut sim: ResMut<Sim>, mut notices: ResMut<crate::hud::Notices>
                     C::Injury => (Icon::Health, "died of injury", "injury"),
                     C::Exhaustion => (Icon::Hourglass, "worked to death", "exhaustion"),
                     C::OldAge => (Icon::Adult, "died of old age", "old_age"),
-                    C::Predator => (Icon::Wolf, "killed by the wolf", "predator"),
+                    C::Predator => (Icon::Wolf, "killed by a predator", "predator"),
                 };
                 notices.push_grouped(vec![(Icon::Beaver, BAD), (icon, BAD)], format!("{} {why}", name_of(&names, s, *id)), now, Some(NoticeAt::Spot(*at)), grp);
                 if matches!(cause, C::Predator) {

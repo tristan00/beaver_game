@@ -8,7 +8,8 @@ use rules::SimState;
 
 pub fn summon(sim: &mut SimState) -> bool {
     let (w, h) = (sim.nav.surface.width(), sim.nav.surface.height());
-    if sim.predators.wolves.len() >= MAX_WOLVES || w < 3 || h < 3 { return false; }
+    let limit=if rules::fauna::predator(&sim.resources.flora)==rules::fauna::Species::EurasianLynx {1} else {MAX_WOLVES};
+    if sim.predators.wolves.len() >= limit || w < 3 || h < 3 { return false; }
     let beavers: Vec<(f32, f32)> = sim.agents.by_id.values().map(|a| centre(a.cell)).collect();
     let mut pick: Option<(f32, Cell)> = None;
     for _ in 0..400 {
@@ -23,7 +24,7 @@ pub fn summon(sim: &mut SimState) -> bool {
     let p = &mut sim.predators;
     let id = p.next_id;
     p.next_id += 1;
-    p.wolves.push(Wolf { id, pos: centre(at), heading: 0.0, pace: 0.0, state: WolfState::Roam, arrived: now, leave_by: now + WOLF_VISIT_DAYS, path: Vec::new(), rest_until: 0.0, seen: false, last_seen: None, track: Default::default() });
+    p.wolves.push(Wolf { kind: rules::fauna::predator(&sim.resources.flora), id, pos: centre(at), heading: 0.0, pace: 0.0, state: WolfState::Roam, arrived: now, leave_by: now + WOLF_VISIT_DAYS, path: Vec::new(), rest_until: 0.0, seen: false, last_seen: None, track: Default::default() });
     p.visits += 1;
     true
 }
@@ -91,8 +92,9 @@ fn walk(sim: &SimState, w: &mut Wolf, speed: f32, dt: f32) {
 }
 
 fn find_prey(sim: &SimState, wolf: &Wolf) -> Option<Prey> {
+    if sim.time_days<wolf.rest_until || !wolf.kind.awake(sim.time_days) {return None;}
     if let Some(id) = sim.agents.by_id.values()
-        .filter(|a| on_land(sim, a) && !sim.predators.given_up.iter().any(|&(p, u)| p == Prey::Beaver(a.id) && sim.time_days < u))
+        .filter(|a| wolf.kind.hunts_beavers() && on_land(sim, a) && !sim.predators.given_up.iter().any(|&(p, u)| p == Prey::Beaver(a.id) && sim.time_days < u))
         .map(|a| (dist(centre(a.cell), wolf.pos), a.id))
         .filter(|(d, _)| *d <= WOLF_SIGHT)
         .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map(|(_, id)| id)
@@ -101,7 +103,7 @@ fn find_prey(sim: &SimState, wolf: &Wolf) -> Option<Prey> {
     }
     let skip: Vec<u32> = sim.predators.given_up.iter().filter(|g| sim.time_days < g.1)
         .filter_map(|g| match g.0 { Prey::Animal(id) => Some(id), _ => None }).collect();
-    rules::wildlife::prey_for_wolf(sim, wolf.pos, WOLF_SIGHT, &skip).map(Prey::Animal)
+    rules::wildlife::prey_for_wolf(sim, wolf.kind, wolf.pos, wolf.kind.hunt_range(), &skip).map(Prey::Animal)
 }
 
 fn prey_pos(sim: &SimState, prey: Prey) -> Option<(f32, f32)> {
@@ -115,13 +117,13 @@ fn prey_pos(sim: &SimState, prey: Prey) -> Option<(f32, f32)> {
 }
 
 fn pursue(sim: &SimState, wolf: &mut Wolf, dt: f32, since: f64, target_pos: Option<(f32, f32)>) -> Option<bool> {
-    let p = target_pos.filter(|_| sim.time_days - since <= WOLF_CHARGE_DAYS)?;
+    let p = target_pos.filter(|_| sim.time_days - since <= WOLF_CHARGE_DAYS * if wolf.kind==rules::fauna::Species::EurasianLynx {0.45} else {1.0})?;
     let cell = (p.0.max(0.0) as usize, p.1.max(0.0) as usize);
     let reuse = wolf.path.last().is_some_and(|&end| end.0.abs_diff(cell.0).max(end.1.abs_diff(cell.1)) <= 1);
     if !reuse {
         wolf.path = path_within_reach(sim, wolf.cell(), cell, 6000)?;
     }
-    walk(sim, wolf, WOLF_CHARGE_PER_DAY, dt);
+    walk(sim, wolf, wolf.kind.predator_speed(true), dt);
     if dist(wolf.pos, p) <= WOLF_CATCH {
         wolf.path.clear();
         wolf.face(p);
@@ -140,6 +142,7 @@ fn act(sim: &mut SimState, wolf: &mut Wolf, dt: f32) -> bool {
                 wolf.path = land_path(sim, wolf.cell(), |c| edge_gap(&sim.nav, c) == 0, |c| edge_gap(&sim.nav, c) as f32, 40_000).unwrap_or_default();
                 return wolf.path.is_empty();
             }
+            if now<wolf.rest_until || !wolf.kind.awake(now) {return false;}
             if let Some(prey) = find_prey(sim, wolf) {
                 (wolf.state, wolf.path) = (WolfState::Pursue { prey, since: now }, Vec::new());
                 if let Prey::Beaver(id) = prey && let Some(a) = sim.agents.by_id.get_mut(&id) { (a.path, a.task) = (None, Task::Idle); }
@@ -151,7 +154,7 @@ fn act(sim: &mut SimState, wolf: &mut Wolf, dt: f32) -> bool {
                     wolf.rest_until = now + WOLF_STUCK_WAIT_DAYS;
                 }
             }
-            walk(sim, wolf, WOLF_ROAM_PER_DAY, dt);
+            walk(sim, wolf, wolf.kind.predator_speed(false), dt);
             false
         }
         WolfState::Pursue { prey, since } => {
@@ -181,12 +184,13 @@ fn act(sim: &mut SimState, wolf: &mut Wolf, dt: f32) -> bool {
                 }
             }
             (wolf.state, wolf.path) = (WolfState::Roam, Vec::new());
+            wolf.rest_until=now+if wolf.kind==rules::fauna::Species::EurasianLynx {1.5} else {0.6};
             false
         }
         WolfState::Attack { .. } => false,
         WolfState::Leave => {
             if wolf.path.is_empty() { return true; }
-            walk(sim, wolf, WOLF_ROAM_PER_DAY, dt);
+            walk(sim, wolf, wolf.kind.predator_speed(false), dt);
             false
         }
     }

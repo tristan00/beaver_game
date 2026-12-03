@@ -597,3 +597,20 @@ fn bench_osterdalen_active_colony_one_year() {
     println!("OSTERDALEN SUMMARY: avg={avg_s:.2}s/mo, max={max_s:.2}s/mo, max_wf={max_wf}");
     assert!(avg_s < 10.0 && max_s < 10.0, "exceeded 10s/mo: avg={avg_s:.2}s, max={max_s:.2}s");
 }
+
+#[test]
+fn regional_species_survive_save_roundtrip() {
+    use sim::wildlife::{Animal,Doing,Kind};
+    let mut s=small_valley_sim();
+    s.resources.flora="penobscot_forks".into();
+    assert!(sim::predators::summon(&mut s));
+    s.wildlife.animals.push(Animal {id:47,kind:Kind::CanadaJay,pos:(12.5,16.5),heading:0.0,pace:0.0,doing:Doing::Rest {until:1.0},leave_by:20.0,path:Vec::new(),next_look:1.0,track:Default::default()});
+    let path=std::env::temp_dir().join("beaver_regional_species_test.sav");
+    save::save(&s,"penobscot_forks",&path).unwrap();
+    let (_,loaded)=save::load(&path).unwrap();
+    let _=std::fs::remove_file(&path);
+    assert_eq!(loaded.resources.flora,"penobscot_forks");
+    assert_eq!(loaded.predators.wolves[0].kind,Kind::EasternCoyote);
+    assert_eq!(loaded.wildlife.animals[0].kind,Kind::CanadaJay);
+    assert_eq!(loaded.wildlife.animals[0].doing,Doing::Rest {until:1.0});
+}

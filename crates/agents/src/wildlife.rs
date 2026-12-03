@@ -16,7 +16,7 @@ fn to_colony(sim: &SimState, p: (f32, f32)) -> f32 {
 
 
 fn danger(sim: &SimState, a: &Animal) -> Option<(f32, f32)> {
-    let wolf = sim.predators.wolves.iter().map(|w| w.pos).filter(|&p| dist(p, a.pos) <= WOLF_FEAR).min_by(|x, y| dist(*x, a.pos).total_cmp(&dist(*y, a.pos)));
+    let wolf = sim.predators.wolves.iter().filter(|w|dist(w.pos,a.pos)<=w.kind.warning_range()).map(|w| w.pos).min_by(|x, y| dist(*x, a.pos).total_cmp(&dist(*y, a.pos)));
     if wolf.is_some() {
         return wolf;
     }
@@ -50,8 +50,17 @@ fn away(sim: &SimState, wl: &mut Wildlife, a: &Animal, from: (f32, f32), far: f3
 fn find_food(sim: &SimState, wl: &mut Wildlife, a: &Animal) -> Option<(Cell, Food)> {
 
     let berth = berth(sim);
-    let n = sim.nav.surface.width();
     let r = SEARCH_RADIUS as f32;
+    if a.kind.bird() {
+        for _ in 0..32 {
+            let x=(a.pos.0+(wl.unit()-0.5)*r*2.0) as i32;
+            let y=(a.pos.1+(wl.unit()-0.5)*r*2.0) as i32;
+            if x>=0 && y>=0 && wild_food(sim,a.kind,(x as usize,y as usize)) {
+                let c=(x as usize,y as usize);return Some((c,Food::Wild(c)));
+            }
+        }
+        if a.kind.diet()!=rules::fauna::Diet::Omnivore {return None;}
+    }
     if wl.unit() < PILE_CHANCE {
         let food = rules::buildings::Good::food();
         let loose = sim.work.piles.items.iter().filter(|p| p.good == food && p.amount > 0.05).map(|p| (p.cell, Food::Pile(p.id)));
@@ -60,8 +69,7 @@ fn find_food(sim: &SimState, wl: &mut Wildlife, a: &Animal) -> Option<(Cell, Foo
         if let Some(target) = loose.chain(stores).filter(|(c, _)| dist(centre(*c), a.pos) <= r * 2.0 && walkable(sim, *c))
             .min_by(|x, y| dist(centre(x.0), a.pos).total_cmp(&dist(centre(y.0), a.pos))) { return Some(target); }
     }
-    let seedlings = a.kind != Kind::Bird && wl.unit() < SEEDLING_CHANCE;
-    let _ = n;
+    let seedlings = !a.kind.bird() && wl.unit() < if rules::calendar::Season::at(sim.time_days)==rules::calendar::Season::Winter {0.45} else {SEEDLING_CHANCE};
     let mut near: Vec<(Cell, rules::resources::ResourceId, bool)> = Vec::new();
     let (lo, hi) = ((a.pos.0 - r, a.pos.1 - r), (a.pos.0 + r, a.pos.1 + r));
     let across = wl.food.across;
@@ -82,12 +90,14 @@ fn find_food(sim: &SimState, wl: &mut Wildlife, a: &Animal) -> Option<(Cell, Foo
         }
         let k = (wl.unit() * near.len() as f32) as usize % near.len();
         let (c, id, seedling) = near.swap_remove(k);
-        if to_colony(sim, centre(c)) < berth || !walkable(sim, c) {
-            continue;
-        }
+        let standing=if a.kind==Kind::Moose && sim.resources.get(id).is_some_and(|r|r.kind.aquatic()) {
+            [(c.0.saturating_sub(1),c.1),(c.0+1,c.1),(c.0,c.1.saturating_sub(1)),(c.0,c.1+1)].into_iter().find(|&cell|walkable(sim,cell))
+        } else {walkable(sim,c).then_some(c)};
+        let Some(standing)=standing else {continue;};
+        if to_colony(sim, centre(standing)) < berth {continue;}
         match sim.resources.get(id).and_then(|res| browse_kind(res).map(|s| (res, s))) {
-            Some((res, false)) if !seedling && res.amount >= 1.0 => return Some((c, Food::Plant(id))),
-            Some((_, true)) if seedling => return Some((c, Food::Seedling(id))),
+            Some((res, false)) if !seedling && (!res.kind.aquatic() || a.kind==Kind::Moose) && (!a.kind.bird() || res.plant.is_some_and(|p|p.key()=="Raspberry")) && res.amount >= 1.0 => return Some((standing, Food::Plant(id))),
+            Some((_, true)) if seedling => return Some((standing, Food::Seedling(id))),
             _ => {}
         }
     }
@@ -104,7 +114,7 @@ fn wander_spot(sim: &SimState, wl: &mut Wildlife, a: &Animal) -> Option<Cell> {
             continue;
         }
         let c = cell_of(p);
-        if walkable(sim, c) && to_colony(sim, centre(c)) >= berth {
+        if habitat(sim,a.kind,c) && to_colony(sim, centre(c)) >= berth {
             return Some(c);
         }
     }
@@ -112,7 +122,7 @@ fn wander_spot(sim: &SimState, wl: &mut Wildlife, a: &Animal) -> Option<Cell> {
 }
 
 fn head_for(sim: &SimState, a: &mut Animal, to: Cell) -> bool {
-    if a.kind == Kind::Bird {
+    if a.kind.bird() {
         a.path = vec![to];
         return true;
     }
@@ -123,7 +133,7 @@ fn head_for(sim: &SimState, a: &mut Animal, to: Cell) -> bool {
 
 fn travel(sim: &SimState, a: &mut Animal, pace: f32, dt: f32) -> f32 {
     let budget = pace * dt;
-    if a.kind == Kind::Bird {
+    if a.kind.bird() {
         let Some(&to) = a.path.last() else { return 0.0 };
         let t = centre(to);
         let d = dist(a.pos, t);
@@ -140,9 +150,27 @@ fn travel(sim: &SimState, a: &mut Animal, pace: f32, dt: f32) -> f32 {
     rules::predators::walk_route(sim, &mut a.pos, &mut a.heading, &mut a.path, budget)
 }
 
-fn edge_cell(sim: &SimState, wl: &mut Wildlife) -> Option<Cell> {
+fn roost(sim: &SimState, a: &mut Animal, dt: f32) -> bool {
+    if !a.kind.bird() {return false;}
+    let c=cell_of(a.pos);
+    if a.path.is_empty() && sim.water.depth.get(c.0,c.1).is_some_and(|&d|d>0.03) {
+        let r=SEARCH_RADIUS as usize;
+        let n=sim.nav.surface.width()-1;
+        let bank=(c.1.saturating_sub(r)..=c.1.saturating_add(r).min(n))
+            .flat_map(|y|(c.0.saturating_sub(r)..=c.0.saturating_add(r).min(n)).map(move |x|(x,y)))
+            .filter(|&(x,y)|walkable(sim,(x,y)) && sim.water.depth.get(x,y).is_some_and(|&d|d<=0.03))
+            .min_by(|&x,&y|dist(centre(x),a.pos).total_cmp(&dist(centre(y),a.pos)));
+        if let Some(bank)=bank {head_for(sim,a,bank);}
+    }
+    if a.path.is_empty() {return false;}
+    a.pace=travel(sim,a,a.kind.paces().0,dt)/dt.max(1e-6);
+    true
+}
+
+fn spawn_cell(sim: &SimState, wl: &mut Wildlife, kind: Kind, initial: bool) -> Option<Cell> {
     let n = sim.nav.surface.width();
-    for _ in 0..40 {
+    for _ in 0..128 {
+        if initial {let c=((wl.unit()*n as f32) as usize,(wl.unit()*n as f32) as usize);if habitat(sim,kind,c) && sim.agents.by_id.values().all(|b|dist(centre(b.cell),centre(c))>8.0) {return Some(c);}continue;}
         let t = (wl.unit() * n as f32) as usize % n;
         let c = match (wl.unit() * 4.0) as u32 {
             0 => (t, 0),
@@ -150,7 +178,7 @@ fn edge_cell(sim: &SimState, wl: &mut Wildlife) -> Option<Cell> {
             2 => (0, t),
             _ => (n - 1, t),
         };
-        if walkable(sim, c) && sim.agents.by_id.values().all(|b| dist(centre(b.cell), centre(c)) > 40.0) {
+        if habitat(sim,kind,c) && sim.agents.by_id.values().all(|b| dist(centre(b.cell), centre(c)) > 40.0) {
             return Some(c);
         }
     }
@@ -159,6 +187,7 @@ fn edge_cell(sim: &SimState, wl: &mut Wildlife) -> Option<Cell> {
 
 fn eat(sim: &mut SimState, wl: &mut Wildlife, food: Food, amount: f32) -> f32 {
     match food {
+        Food::Wild(_) => 0.0,
         Food::Plant(id) => sim.resources.take(id, amount).map_or(0.0, |(_, g)| g),
         Food::Pile(id) => sim.work.piles.take(id, amount),
         Food::Stockpile(id) => {
@@ -177,8 +206,9 @@ fn eat(sim: &mut SimState, wl: &mut Wildlife, food: Food, amount: f32) -> f32 {
     }
 }
 
-fn food_left(sim: &SimState, food: Food) -> bool {
+fn food_left(sim: &SimState, food: Food, kind: Kind) -> bool {
     match food {
+        Food::Wild(c) => wild_food(sim,kind,c),
         Food::Plant(id) => sim.resources.get(id).is_some(),
         Food::Seedling(id) => sim.resources.get(id).is_some(),
         Food::Pile(id) => sim.work.piles.get(id).is_some_and(|p| p.amount > 0.05),
@@ -190,15 +220,16 @@ fn food_left(sim: &SimState, food: Food) -> bool {
 pub fn step(sim: &mut SimState, dt: f32, new_day: bool) {
     let now = sim.time_days;
     sim.wildlife.carcasses.retain(|c| now - c.died < CARCASS_DAYS);
-    if new_day {
+    let initial=sim.steps<=1 && sim.wildlife.animals.is_empty();
+    if new_day || initial {
         let map_size = sim.world.size;
-        for kind in Kind::ALL {
+        for &kind in rules::fauna::roster(&sim.resources.flora).iter().filter(|s|!s.beaver() && !s.predator() && s.present(now)) {
             let have = sim.wildlife.animals.iter().filter(|a| a.kind == kind).count();
             let want = kind.count(map_size);
-            if have < want {
+            for _ in 0..if initial {want.saturating_sub(have)} else {usize::from(have<want)} {
                 let mut wl = std::mem::take(&mut sim.wildlife);
                 let roll = wl.unit();
-                let at = if roll < ARRIVE_CHANCE || have * 2 < want { edge_cell(sim, &mut wl) } else { None };
+                let at = if initial || roll < ARRIVE_CHANCE || have * 2 < want { spawn_cell(sim, &mut wl, kind, initial) } else { None };
                 if let Some(c) = at {
                     let id = wl.next_id;
                     wl.next_id += 1;
@@ -215,6 +246,7 @@ pub fn step(sim: &mut SimState, dt: f32, new_day: bool) {
     let mut animals = std::mem::take(&mut wl.animals);
     let mut gone = Vec::new();
     for a in &mut animals {
+        if !a.kind.present(now) { a.leave_by=now; }
         act(sim, &mut wl, a, dt, now);
         if a.doing == Doing::Leave && a.path.is_empty() {
             gone.push(a.id);
@@ -235,7 +267,7 @@ fn act(sim: &mut SimState, wl: &mut Wildlife, a: &mut Animal, dt: f32, now: f64)
         a.next_look = now + LOOK_DAYS as f64;
         if let Some(from) = danger(sim, a) {
             if a.doing != Doing::Flee || a.path.is_empty() {
-                let far = if a.kind == Kind::Bird { 40.0 } else { 18.0 };
+                let far = if a.kind.bird() { 40.0 } else { 18.0 };
                 if let Some(to) = away(sim, wl, a, from, far) {
                     if head_for(sim, a, to) {
                         a.doing = Doing::Flee;
@@ -246,7 +278,7 @@ fn act(sim: &mut SimState, wl: &mut Wildlife, a: &mut Animal, dt: f32, now: f64)
             a.doing = Doing::Rest { until: now + 0.05 };
         }
         if now >= a.leave_by && !matches!(a.doing, Doing::Flee | Doing::Leave) {
-            let ok = if a.kind == Kind::Bird {
+            let ok = if a.kind.bird() {
                 let n = sim.nav.surface.width();
                 let edge = [(cell_of(a.pos).0, 0), (cell_of(a.pos).0, n - 1), (0, cell_of(a.pos).1), (n - 1, cell_of(a.pos).1)]
                     .into_iter()
@@ -260,12 +292,16 @@ fn act(sim: &mut SimState, wl: &mut Wildlife, a: &mut Animal, dt: f32, now: f64)
             if !ok { a.path.clear(); }
         }
     }
+    if !a.kind.awake(now) && !matches!(a.doing,Doing::Flee|Doing::Leave|Doing::Caught|Doing::Rest {..}) {
+        a.path.clear();
+        a.doing=Doing::Rest {until:now+0.04};
+    }
     match a.doing {
         Doing::Flee => {
             a.pace = travel(sim, a, bolt, dt) / dt.max(1e-6);
         }
         Doing::Leave => {
-            a.pace = travel(sim, a, if a.kind == Kind::Bird { bolt * 0.5 } else { amble }, dt) / dt.max(1e-6);
+            a.pace = travel(sim, a, if a.kind.bird() { bolt * 0.5 } else { amble }, dt) / dt.max(1e-6);
         }
         Doing::Feed { food, until } => {
             if !a.path.is_empty() {
@@ -274,21 +310,24 @@ fn act(sim: &mut SimState, wl: &mut Wildlife, a: &mut Animal, dt: f32, now: f64)
             }
             let got = eat(sim, wl, food, a.kind.appetite() * dt);
             wl.eaten += got;
-            if !food_left(sim, food) {
+            if !food_left(sim, food, a.kind) {
                 a.doing = Doing::Rest { until: now + REST_DAYS as f64 * (0.5 + wl.unit() as f64) };
             } else if now >= until {
                 a.doing = Doing::Digest { food, until: now + REST_DAYS as f64 * (0.5 + wl.unit() as f64) };
             }
         }
         Doing::Digest { food, until } => {
-            if !food_left(sim, food) {
+            if roost(sim,a,dt) {return;}
+            if !food_left(sim, food, a.kind) {
                 a.doing = Doing::Wander;
             } else if now >= until {
+                if let Food::Wild(c)=food {head_for(sim,a,c);}
                 a.doing = Doing::Feed { food, until: now + FEED_DAYS as f64 * (0.5 + wl.unit() as f64) };
             }
         }
         Doing::Rest { until } => {
-            if now >= until {
+            if roost(sim,a,dt) {return;}
+            if now >= until && a.kind.awake(now) {
                 a.doing = Doing::Wander;
             }
         }

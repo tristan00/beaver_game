@@ -3,7 +3,7 @@ pub mod save;
 
 pub use rules::{
     buildings, calendar, canals, colony, content, dam_preview, dams, deeds, env, fields, fog, forestry,
-    gates, grid, growth, hud, inventory, jobs, ledger, lives, locks, looks, maintenance, maps,
+    fauna, gates, grid, growth, hud, inventory, jobs, ledger, lives, locks, looks, maintenance, maps,
     names, nav, next_instance, piles, plants, pond_ai, ponds, raft_landing, resources, run, society, starts,
     stock, supply, traits, trees, tuning, water, weather, wetland, work, works, worldgen,
     CanalGrowth, Command, DamGrowth, GateSetting, Grid, PondDirective, SimError, SimState, WorldLand, STEP_DAYS,

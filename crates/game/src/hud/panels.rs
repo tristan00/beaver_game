@@ -352,7 +352,7 @@ fn alert_face(s: &sim::SimState, p: &Problem) -> ((Icon, Color), String, String)
         ProblemKind::CanalDry => ((canal_i, INK), String::new(), "Canal dry".into()),
         ProblemKind::CanalSilting => ((canal_i, INK), format!("{v:.0}%"), "Canal silting".into()),
         ProblemKind::PondDraining => ((dam_i, INK), format!("-{v:.0}cm"), "Pond draining".into()),
-        ProblemKind::Wolf => ((Icon::Wolf, BAD), String::new(), "Wolf".into()),
+        ProblemKind::Wolf => ((Icon::Wolf, BAD), String::new(), "Predator".into()),
         ProblemKind::NoFreeLodge => ((building_icon(BuildingKind::home()), INK), format!("{}", v as i64), "No free lodge".into()),
         ProblemKind::NoWork => ((role_icon(), INK), format!("{}", v as i64), match p.subject { Some(Subject::Role(r)) => phrase("No work for", &r.row().plural).into(), _ => "No work".into() }),
         ProblemKind::Flooded => ((bld_icon(), INK), format!("{}", v as i64), "Flooded".into()),
@@ -398,7 +398,7 @@ pub fn alert_tip_in(s: &sim::SimState, p: &Problem) -> Tip {
     let (icon, value, name) = alert_face(s, p);
     let mut cause = Tip::titled(Some(icon), name).with_value(value);
     for l in breakdown_lines(s, &p.cause, p.kind == ProblemKind::Food) { cause.push(l); }
-    if p.kind == ProblemKind::Wolf && cause.lines.is_empty() { cause.push(TipLine::new("Wolf sighted", "Click to locate")); }
+    if p.kind == ProblemKind::Wolf && cause.lines.is_empty() { cause.push(TipLine::new("Predator sighted", "Click to locate")); }
     for f in std::iter::once(&p.fix).chain(p.alt_fix.iter()) {
         if let Some((icon, _, words)) = fix_face(f) { cause.push(TipLine::new(words, "").icon(icon, INK).act(HudAction::Fix(*f, p.focus))); }
     }
@@ -407,7 +407,7 @@ pub fn alert_tip_in(s: &sim::SimState, p: &Problem) -> Tip {
 
 fn item_goto(p: &Problem) -> Option<(HudAction, &'static str)> {
     match (p.kind, p.subject, p.focus) {
-        (ProblemKind::Wolf, _, _) => Some((HudAction::GoTo(NoticeAt::Wolf(None)), "Locate wolf")),
+        (ProblemKind::Wolf, _, _) => Some((HudAction::GoTo(NoticeAt::Wolf(None)), "Locate predator")),
         (_, Some(Subject::Pond(pid)), _) if pid.dam().is_some() => Some((HudAction::GoTo(NoticeAt::Pond(pid)), "Go to pond")),
         (_, _, Some(f)) => Some((HudAction::Fix(Fix::Focus, Some(f)), "Go there")),
         _ => None,

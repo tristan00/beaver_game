@@ -7,49 +7,7 @@ use crate::predators::{dist, walkable};
 use crate::water::Cell;
 use crate::SimState;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub enum Kind {
-    Rabbit,
-    Deer,
-    Bird,
-}
-
-impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Rabbit, Kind::Deer, Kind::Bird];
-    pub fn count(self, map_size: usize) -> usize {
-        let base = match self {
-            Kind::Rabbit => RABBIT_COUNT,
-            Kind::Deer => DEER_COUNT,
-            Kind::Bird => BIRD_COUNT,
-        };
-        let scale = (map_size as f32 / 512.0).powi(2);
-        ((base as f32 * scale).round() as usize).max(1)
-    }
-    pub fn paces(self) -> (f32, f32) {
-        match self {
-            Kind::Rabbit => (RABBIT_PACE, RABBIT_FLEE_PACE),
-            Kind::Deer => (DEER_PACE, DEER_FLEE_PACE),
-            Kind::Bird => (BIRD_PACE, BIRD_FLY_PACE),
-        }
-    }
-    pub fn beaver_fear(self) -> f32 {
-        match self {
-            Kind::Rabbit => RABBIT_BEAVER_FEAR,
-            Kind::Deer => 0.0,
-            Kind::Bird => BIRD_BEAVER_FEAR,
-        }
-    }
-    pub fn appetite(self) -> f32 {
-        match self {
-            Kind::Rabbit => RABBIT_EATS_PER_DAY,
-            Kind::Deer => DEER_EATS_PER_DAY,
-            Kind::Bird => BIRD_EATS_PER_DAY,
-        }
-    }
-    pub fn prey(self) -> bool {
-        self != Kind::Bird
-    }
-}
+pub use crate::fauna::Species as Kind;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Doing {
@@ -64,6 +22,7 @@ pub enum Doing {
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Food {
+    Wild(Cell),
     Plant(crate::resources::ResourceId),
     Seedling(crate::resources::ResourceId),
     Pile(u64),
@@ -152,7 +111,7 @@ impl FoodIndex {
 }
 
 pub fn browse_kind(r: &crate::resources::Resource) -> Option<bool> {
-    if r.kind.is_food_plant() && !r.kind.aquatic() && !r.is_seedling() { Some(false) }
+    if r.kind.is_food_plant() && !r.is_seedling() { Some(false) }
     else if r.kind.is_tree() && r.is_seedling() { Some(true) }
     else { None }
 }
@@ -180,11 +139,11 @@ pub fn cell_of(p: (f32, f32)) -> Cell {
     (p.0.max(0.0) as usize, p.1.max(0.0) as usize)
 }
 
-pub fn prey_for_wolf(sim: &SimState, at: (f32, f32), sight: f32, skip: &[u32]) -> Option<u32> {
+pub fn prey_for_wolf(sim: &SimState, predator: Kind, at: (f32, f32), sight: f32, skip: &[u32]) -> Option<u32> {
     sim.wildlife
         .animals
         .iter()
-        .filter(|a| a.kind.prey() && !skip.contains(&a.id) && !matches!(a.doing, Doing::Leave | Doing::Caught) && dist(a.pos, at) <= sight && walkable(sim, cell_of(a.pos)))
+        .filter(|a| predator.hunts(a.kind) && !skip.contains(&a.id) && !matches!(a.doing, Doing::Leave | Doing::Caught) && dist(a.pos, at) <= sight && walkable(sim, cell_of(a.pos)))
         .min_by(|x, y| dist(x.pos, at).total_cmp(&dist(y.pos, at)).then(x.id.cmp(&y.id)))
         .map(|a| a.id)
 }
@@ -215,3 +174,37 @@ pub fn note_tracks(sim: &mut SimState) {
     }
 }
 
+
+pub fn habitat(sim: &SimState, kind: Kind, cell: Cell) -> bool {
+    use crate::fauna::Habitat;
+    if !walkable(sim,cell) { return false; }
+    let mut trees=0; let mut wet=false; let mut stream=false;
+    for dy in -3i32..=3 { for dx in -3i32..=3 {
+        let (x,y)=(cell.0 as i32+dx,cell.1 as i32+dy);
+        if x<0 || y<0 {continue;}
+        let c=(x as usize,y as usize);
+        trees+=sim.world.forest.get(c.0,c.1).is_some_and(|t|t.is_some()) as usize;
+        let depth=sim.water.depth.get(c.0,c.1).copied().unwrap_or(0.0);
+        wet|=depth>0.05;
+        stream|=depth>0.03 && depth<0.6 && sim.world.river.get(c.0,c.1)==Some(&true);
+    }}
+    match kind.habitat() {
+        Habitat::Woodland=>trees>=2,
+        Habitat::Open=>trees<=12,
+        Habitat::Wetland=>wet && trees>0,
+        Habitat::Shore=>wet,
+        Habitat::Stream=>stream,
+    }
+}
+
+pub fn wild_food(sim: &SimState, kind: Kind, cell: Cell) -> bool {
+    use crate::fauna::Diet;
+    let depth=sim.water.depth.get(cell.0,cell.1).copied().unwrap_or(0.0);
+    let ice=sim.water.ice.get(cell.0,cell.1).copied().unwrap_or(0.0);
+    match kind.diet() {
+        Diet::Fish=>depth>0.15 && depth<3.0 && ice<0.01,
+        Diet::StreamPrey=>depth>0.03 && depth<0.45 && ice<0.01 && sim.world.river.get(cell.0,cell.1)==Some(&true),
+        Diet::Insects | Diet::Omnivore=>crate::calendar::Season::at(sim.time_days)!=crate::calendar::Season::Winter && habitat(sim,kind,cell),
+        _=>false,
+    }
+}

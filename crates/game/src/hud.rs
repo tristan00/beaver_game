@@ -443,7 +443,7 @@ fn notice_wolf(time: Res<Time>, sim: Res<Sim>, mut notices: ResMut<Notices>, mut
     for w in sim::predators::seen(s) {
         if !told.1.iter().any(|(id, _)| *id == w.id) {
             told.1.push((w.id, s.time_days));
-            notices.push_grouped(vec![(Icon::Wolf, BAD)], "Wolf sighted", time.elapsed_secs(), Some(NoticeAt::Wolf(Some(w.pos))), "wolf");
+            notices.push_grouped(vec![(Icon::Wolf, BAD)], "Predator sighted", time.elapsed_secs(), Some(NoticeAt::Wolf(Some(w.pos))), "wolf");
             cues.sighted += 1;
         }
     }
@@ -537,7 +537,7 @@ pub struct ActiveLens(pub MapLens);
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HudSet;
 
-fn load_ui_font(mut fonts: ResMut<Assets<Font>>) {
+pub(crate) fn load_ui_font(mut fonts: ResMut<Assets<Font>>) {
     let _ = fonts.insert(Handle::<Font>::default().id(), Font::from_bytes(UI_FONT_REGULAR.to_vec()));
     let _ = fonts.insert(ui::BOLD_FONT.id(), Font::from_bytes(UI_FONT_BOLD.to_vec()));
 }

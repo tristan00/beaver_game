@@ -33,6 +33,7 @@ pub enum WolfState {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Wolf {
+    pub kind: crate::fauna::Species,
     pub id: u32,
     pub pos: (f32, f32),
     pub heading: f32,

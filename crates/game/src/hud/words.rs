@@ -62,26 +62,17 @@ pub fn cancel_build(r: &mut super::ui::Ui, s: &sim::SimState, id: sim::buildings
 }
 
 pub fn animal_icon(k: sim::wildlife::Kind) -> Icon {
-    match k {
-        sim::wildlife::Kind::Deer => Icon::Deer,
-        sim::wildlife::Kind::Rabbit => Icon::Rabbit,
-        sim::wildlife::Kind::Bird => Icon::Bird,
-    }
+    if k.bird() {Icon::Bird} else if k.hare() {Icon::Rabbit} else {Icon::Deer}
 }
 
-pub fn animal_name(k: sim::wildlife::Kind) -> &'static str {
-    match k {
-        sim::wildlife::Kind::Deer => "Deer",
-        sim::wildlife::Kind::Rabbit => "Rabbit",
-        sim::wildlife::Kind::Bird => "American robin",
-    }
-}
+pub fn animal_name(k: sim::wildlife::Kind) -> &'static str { k.name() }
 
 pub fn animal_doing(a: &sim::wildlife::Animal) -> (Icon, &'static str) {
     use sim::wildlife::{Doing, Food};
     match a.doing {
         Doing::Wander => (Icon::Walk, "Wandering"),
         Doing::Feed { food, .. } | Doing::Digest { food, .. } => match food {
+            Food::Wild(_) => (Icon::Bird, match a.kind.diet() {sim::fauna::Diet::Fish=>"Fishing",sim::fauna::Diet::StreamPrey=>"Diving for aquatic insects",_=>"Searching for insects"}),
             Food::Plant(_) => (crate::hud::words::resource_icon(sim::resources::ResourceKind::food_plant(false)), "Eating a plant"),
             Food::Seedling(_) => (Icon::Seedling, "Eating a seedling"),
             Food::Pile(_) => (crate::hud::words::good_icon(sim::buildings::Good::food()), "Eating dropped food"),
@@ -90,7 +81,7 @@ pub fn animal_doing(a: &sim::wildlife::Animal) -> (Icon, &'static str) {
         Doing::Rest { .. } => (Icon::Idle, "Resting"),
         Doing::Flee => (Icon::Fast2, "Fleeing"),
         Doing::Leave => (Icon::Walk, "Leaving"),
-        Doing::Caught => (Icon::Wolf, "Caught by the wolf"),
+        Doing::Caught => (Icon::Wolf, "Caught by a predator"),
     }
 }
 

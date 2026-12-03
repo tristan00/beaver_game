@@ -23,7 +23,7 @@ pub(super) fn detail_name(s: &sim::SimState, d: Detail) -> String {
 }
 
 fn cause(c: DeathCause) -> &'static str {
-    match c { DeathCause::Starvation => "starvation", DeathCause::Cold => "cold", DeathCause::Injury => "injury", DeathCause::Exhaustion => "exhaustion", DeathCause::OldAge => "old age", DeathCause::Predator => "killed by a wolf" }
+    match c { DeathCause::Starvation => "starvation", DeathCause::Cold => "cold", DeathCause::Injury => "injury", DeathCause::Exhaustion => "exhaustion", DeathCause::OldAge => "old age", DeathCause::Predator => "killed by a predator" }
 }
 
 pub(super) fn stage_word(st: Stage) -> &'static str { match st { Stage::Kit => "Kit", Stage::Yearling => "Yearling", Stage::Adult => "Adult" } }
@@ -371,7 +371,7 @@ fn records(c: &Ctx, u: &mut Ui, id: BeaverId) {
         chips.push((Icon::Hammer, INK, n(r.mended), t));
     }
     if r.wolves > 0 {
-        let mut t = Tip::name("Wolves spotted");
+        let mut t = Tip::name("Predators spotted");
         if r.warned > 0 { t = t.line("Beavers warned", format!("{}", r.warned)); }
         chips.push((Icon::Wolf, BAD, format!("{}", r.wolves), t));
     }

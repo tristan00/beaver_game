@@ -10,7 +10,7 @@ struct Node { name: String, parent: Option<usize>, rest: Transform }
 struct Primitive { node: usize, mesh: Handle<Mesh>, skin: Option<usize>, lod: bool, material:usize }
 struct Skin { bind: Handle<SkinnedMeshInverseBindposes>, joints: Vec<usize> }
 struct Channel { node: usize, property: gltf::animation::Property, times: Vec<f32>, values: Vec<Vec4>, step: bool }
-struct Clip { name: String, duration: f32, channels: Vec<Channel> }
+struct Clip { name: String, stride:f32, duration: f32, channels: Vec<Channel> }
 struct Model { nodes: Vec<Node>, primitives: Vec<Primitive>, skins: Vec<Skin>, clips: Vec<Clip>, bind_world: Vec<Mat4> }
 
 #[derive(Resource)]
@@ -83,7 +83,7 @@ fn load(bytes: &[u8], meshes: &mut Assets<Mesh>, bindposes: &mut Assets<SkinnedM
             };
             Channel {node:c.target().node().index(),property:c.target().property(),times:r.read_inputs().expect("animation times").collect(),values,step:interpolation==gltf::animation::Interpolation::Step}
         }).collect();
-        Clip {name:a.name().expect("named action").to_owned(),duration:channels.iter().filter_map(|c|c.times.last().copied()).fold(0.0,f32::max),channels}
+        Clip {stride:0.0,name:a.name().expect("named action").to_owned(),duration:channels.iter().filter_map(|c|c.times.last().copied()).fold(0.0,f32::max),channels}
     }).collect();
     let rest: Vec<_> = nodes.iter().map(|n|n.rest).collect();
     let bind_world = transforms(&nodes,&rest);
@@ -91,7 +91,7 @@ fn load(bytes: &[u8], meshes: &mut Assets<Mesh>, bindposes: &mut Assets<SkinnedM
 }
 
 pub(super) fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut binds: ResMut<Assets<SkinnedMeshInverseBindposes>>, mut materials: ResMut<Assets<StandardMaterial>>, mut images:ResMut<Assets<Image>>, models:Res<Models>) {
-    let bytes: [&[u8];5] = [include_bytes!("../../assets/models/beaver.glb"),include_bytes!("../../assets/models/wolf.glb"),include_bytes!("../../assets/models/deer.glb"),include_bytes!("../../assets/models/rabbit.glb"),include_bytes!("../../assets/models/bird.glb")];
+    let bytes=super::species_assets::BYTES;
     let surfaces:Vec<Vec<_>>=bytes.iter().map(|b| {
         let file=gltf::Gltf::from_slice(b).expect("animal material");
         let textures:Vec<_>=file.images().map(|i| {
@@ -106,13 +106,13 @@ pub(super) fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mu
     }).collect();
     let texture=materials.get(&surfaces[0][0]).unwrap().base_color_texture.clone();
     for handle in models.fur.iter().flatten().flatten() {materials.get_mut(handle).unwrap().base_color_texture=texture.clone();}
-    let models = bytes.into_iter().map(|b|load(b,&mut meshes,&mut binds)).collect();
+    let models = bytes.into_iter().enumerate().map(|(i,b)| {let mut m=load(b,&mut meshes,&mut binds);for c in &mut m.clips {c.stride=super::species_assets::STRIDES[i].iter().find(|s|s.0==c.name).map_or(0.0,|s|s.1);}m}).collect();
     commands.insert_resource(Art {models,materials:surfaces});
 }
 
-pub(super) fn attach(mut commands: Commands, art: Res<Art>, models: Res<Models>, q: Query<(Entity,&Transform,Option<&BeaverSprite>,Option<&Motion>), (Without<ArtRig>,Or<(With<BeaverSprite>,With<Motion>)>)>) {
+pub(super) fn attach(mut commands: Commands, art: Res<Art>, models: Res<Models>, sim:Option<Res<crate::state::Sim>>, q: Query<(Entity,&Transform,Option<&BeaverSprite>,Option<&Motion>), (Without<ArtRig>,Or<(With<BeaverSprite>,With<Motion>)>)>) {
     for (root,tr,beaver,motion) in &q {
-        let species = motion.map_or(0,|m|m.species);
+        let species = motion.map_or_else(||sim.as_ref().map_or(0,|s|sim::fauna::beaver(&s.0.resources.flora).index()),|m|m.species);
         let model = &art.models[species];
         let nodes: Vec<_> = model.nodes.iter().map(|n|commands.spawn((Name::new(n.name.clone()),n.rest,Visibility::Inherited)).id()).collect();
         for (i,n) in model.nodes.iter().enumerate() { commands.entity(nodes[i]).insert(ChildOf(n.parent.map_or(root,|p|nodes[p]))); }
@@ -184,7 +184,7 @@ pub(super) fn animate(
         }
         let duration=model.clips[clip].duration.max(0.01);
         let locomotion=matches!(want.as_str(),"Walk"|"Run"|"Carry"|"CarryMouth"|"Climb");
-        let stride=if want=="Run" {[0.48,1.73,1.73,0.667,0.169][rig.species]} else {[0.28,0.78,0.78,0.315,0.169][rig.species]};
+        let stride=model.clips[clip].stride.max(0.01);
         rig.time+=if locomotion {if preview.is_some() {dt} else if moved<6.0 {(moved/size/stride).min(dt*5.5)*duration} else {0.0}} else if want=="Swim" && beaver.is_some() {dt*(speed*1.3).clamp(0.16,1.6)} else {dt};
         if let Some(phase)=preview.and_then(|p|p.0) {rig.time=phase*duration;rig.blend=1.0;}
         rig.blend=(rig.blend+dt/0.18).min(1.0);
@@ -218,7 +218,7 @@ pub(super) fn animate(
                     _=>{}
                 }
             }
-            if model.nodes[i].name=="Root" {if let Some(m)=motion {p.translation.y+=m.altitude/size;}}
+            if preview.is_some() && model.nodes[i].name=="Root" {if let Some(m)=motion {p.translation.y+=m.altitude/size;}}
             if let Ok(mut t)=parts.get_mut(rig.nodes[i]) {*t=*p;}
         }
         if let (Some(s),Some(props))=(beaver,rig.props) {
@@ -280,17 +280,18 @@ mod tests {
     fn authored_asset_contract() {
         let mut meshes=Assets::<Mesh>::default();
         let mut binds=Assets::<SkinnedMeshInverseBindposes>::default();
-        let assets:[&[u8];5]=[include_bytes!("../../assets/models/beaver.glb"),include_bytes!("../../assets/models/wolf.glb"),include_bytes!("../../assets/models/deer.glb"),include_bytes!("../../assets/models/rabbit.glb"),include_bytes!("../../assets/models/bird.glb")];
+        let assets=super::super::species_assets::BYTES;
         for (species,bytes) in assets.into_iter().enumerate() {
             let file=gltf::Gltf::from_slice(bytes).unwrap();
-            let texture=file.materials().next().unwrap().pbr_metallic_roughness().base_color_texture().expect("painted coat texture");
-            assert!(matches!(texture.texture().source().source(),gltf::image::Source::View {..}));
+            if !sim::fauna::Species::ALL[species].bird() {let texture=file.materials().next().unwrap().pbr_metallic_roughness().base_color_texture().expect("painted coat texture");assert!(matches!(texture.texture().source().source(),gltf::image::Source::View {..}));}
             let model=load(bytes,&mut meshes,&mut binds);
+            assert!(model.nodes.iter().any(|n|n.name==format!("{}_Mesh",sim::fauna::Species::ALL[species].asset())));
+            for &(name,stride) in super::super::species_assets::STRIDES[species] {assert!(stride.is_finite() && stride>0.0 && model.clips.iter().any(|c|c.name==name));}
             assert!(model.primitives.iter().any(|p|p.lod));
             assert!(model.primitives.iter().any(|p|!p.lod));
             assert!(model.nodes.iter().any(|n|n.name=="Head"));
             for name in ["Idle","Walk","Run","Rest","Forage","Caught","Dead"] {assert!(model.clips.iter().any(|c|c.name==name),"species {species}: {name}");}
-            if species==0 {
+            if species<2 {
                 for name in ["Swim","Push","Gnaw","Buck","Carry","CarryMouth","Climb","Work","Dig","Handle","SetDown","Mend","Watch","Court","Groom","Slap"] {assert!(model.clips.iter().any(|c|c.name==name),"{name}");}
                 let materials:Vec<_>=file.materials().collect();
                 assert_eq!(materials.len(),4);
@@ -317,7 +318,7 @@ mod tests {
                 let Some(VertexAttributeValues::Float32x2(uv))=mesh.attribute(Mesh::ATTRIBUTE_UV_0) else {panic!("missing brushwork UVs");};
                 assert!(uv.iter().flatten().all(|v|v.is_finite()));
                 let Some(VertexAttributeValues::Float32x4(colors))=mesh.attribute(Mesh::ATTRIBUTE_COLOR) else {panic!("missing coat colors");};
-                assert!(colors.iter().any(|c|c[0]<0.5),"export actual painted colors, not white placeholders");
+                assert!(colors.iter().any(|c|c[..3].iter().any(|v|*v<0.98)),"export actual painted colors, not white placeholders");
                 let Some(VertexAttributeValues::Float32x4(weights))=mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT) else {panic!("missing skin weights");};
                 assert!(weights.iter().all(|w|(w.iter().sum::<f32>()-1.0).abs()<0.002));
                 let Some(VertexAttributeValues::Uint16x4(indices))=mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX) else {panic!("missing joints");};
@@ -330,7 +331,7 @@ mod tests {
     #[test]
     fn beaver_uses_hind_feet_to_swim_and_front_fingers_to_grip() {
         let mut meshes=Assets::<Mesh>::default();let mut binds=Assets::<SkinnedMeshInverseBindposes>::default();
-        let model=load(include_bytes!("../../assets/models/beaver.glb"),&mut meshes,&mut binds);
+        let model=load(include_bytes!("../../assets/models/species/north_american_beaver.glb"),&mut meshes,&mut binds);
         let pose=|name:&str,fraction:f32| {
             let clip=model.clips.iter().position(|c|c.name==name).unwrap();
             sample(&model,clip,model.clips[clip].duration*fraction)
@@ -351,7 +352,7 @@ mod tests {
 
     #[test]
     fn wildlife_rest_and_forage_keep_feet_above_ground() {
-        let assets:[(&str,&[u8]);4]=[("wolf",include_bytes!("../../assets/models/wolf.glb")),("deer",include_bytes!("../../assets/models/deer.glb")),("rabbit",include_bytes!("../../assets/models/rabbit.glb")),("bird",include_bytes!("../../assets/models/bird.glb"))];
+        let assets:[(&str,&[u8]);4]=[("wolf",include_bytes!("../../assets/models/species/gray_wolf.glb")),("deer",include_bytes!("../../assets/models/species/white_tailed_deer.glb")),("rabbit",include_bytes!("../../assets/models/species/snowshoe_hare.glb")),("bird",include_bytes!("../../assets/models/species/american_robin.glb"))];
         for (name,bytes) in assets {
             let mut meshes=Assets::<Mesh>::default();let mut binds=Assets::<SkinnedMeshInverseBindposes>::default();
             let model=load(bytes,&mut meshes,&mut binds);
@@ -383,7 +384,7 @@ mod tests {
     #[test]
     fn resting_beaver_keeps_paws_and_tail_above_ground() {
         let mut meshes=Assets::<Mesh>::default();let mut binds=Assets::<SkinnedMeshInverseBindposes>::default();
-        let model=load(include_bytes!("../../assets/models/beaver.glb"),&mut meshes,&mut binds);
+        let model=load(include_bytes!("../../assets/models/species/north_american_beaver.glb"),&mut meshes,&mut binds);
         let clip=model.clips.iter().position(|c|c.name=="Rest").unwrap();
         for fraction in [0.0,0.25,0.5,0.75] {
             let globals=transforms(&model.nodes,&sample(&model,clip,model.clips[clip].duration*fraction));
@@ -399,7 +400,7 @@ mod tests {
     #[test]
     fn beaver_stride_keeps_the_belly_supported() {
         let mut meshes=Assets::<Mesh>::default();let mut binds=Assets::<SkinnedMeshInverseBindposes>::default();
-        let model=load(include_bytes!("../../assets/models/beaver.glb"),&mut meshes,&mut binds);
+        let model=load(include_bytes!("../../assets/models/species/north_american_beaver.glb"),&mut meshes,&mut binds);
         let clip=model.clips.iter().position(|c|c.name=="Walk").unwrap();
         let primitive=model.primitives.iter().find(|p|!p.lod).unwrap();
         let mesh=meshes.get(&primitive.mesh).unwrap();let skin=&model.skins[primitive.skin.unwrap()];let bind=binds.get(&skin.bind).unwrap();

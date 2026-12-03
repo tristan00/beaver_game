@@ -1,4 +1,5 @@
 #![allow(deprecated)]
+pub mod review;
 use crate::camera::OrbitCamera;
 use crate::cli::Cli;
 use crate::flow::{Flow, Selection};
@@ -346,6 +347,7 @@ fn start_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons) {
         });
         button(r, ">", MenuAction::MapNext, FAINT, false);
     });
+    p.spawn(Node {max_width:Val::Px(380.0), ..default()}).with_children(|c| {hud::text(c, format!("Animals: {}",sim::fauna::description(&menu.map.0)),11.0,MUTED);});
     if let Some(d) = menu.map.difficulty() {
         let col = match d { crate::state::Difficulty::Easy => GOOD, crate::state::Difficulty::Medium => WARN, crate::state::Difficulty::Hard => BAD };
         p.spawn((Node { justify_content: JustifyContent::Center, ..hud::row(6.0) }, hud::hover_tip("Difficulty"))).with_children(|r| {

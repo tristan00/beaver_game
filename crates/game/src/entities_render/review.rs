@@ -27,12 +27,12 @@ fn capture_target(mut commands:Commands,mut images:ResMut<Assets<Image>>,mut cap
 fn capture_frame(mut commands:Commands,time:Res<Time>,mut capture:ResMut<Capture>,mut clock:ResMut<RenderClock>,mut cameras:Query<&mut Transform,With<MainCamera>>,mut animals:Query<(&mut authored::Motion,&mut authored::Preview,&mut Visibility)>,mut text:Query<&mut Text,With<Caption>>) {
     use bevy::render::view::screenshot::{Screenshot,ScreenshotCaptured};
     clock.1=0.0;
-    if capture.species>=5 {return;}
-    let names=["beaver","wolf","deer","rabbit","bird"];
+    if capture.species>=18 {return;}
+    let names=sim::fauna::Species::ALL.map(|s|s.asset());
     let poses=capture_poses(capture.species);
     let (clip,phase)=poses[capture.pose];
-    let target=Vec3::new((capture.species as f32-2.0)*2.7,[0.60,1.10,1.20,0.5,0.55][capture.species],1.0);
-    let offset=if capture.species==4 {Vec3::new(1.1,0.65,1.8)} else {Vec3::new(2.2,1.3,if matches!(capture.species,1|2) {4.0} else {3.4})};
+    let target=Vec3::new((capture.species as f32-2.0)*2.7,if sim::fauna::Species::ALL[capture.species].bird() {0.50} else if (2..=5).contains(&capture.species) {1.4} else {0.8},1.0);
+    let offset=if sim::fauna::Species::ALL[capture.species].bird() {Vec3::new(1.1,0.65,1.8)} else {Vec3::new(2.2,1.3,if (2..=5).contains(&capture.species) {4.0} else {3.4})};
     for mut tr in &mut cameras {*tr=Transform::from_translation(target+offset).looking_at(target,Vec3::Y);}
     for (mut motion,mut preview,mut visible) in &mut animals {motion.clip=clip;preview.0=Some(phase);motion.altitude=if clip=="Fly" {0.25} else {0.0};*visible=if motion.species==capture.species {Visibility::Inherited} else {Visibility::Hidden};}
     for mut label in &mut text {label.0=format!("GAME RENDER — {}",names[capture.species]);}
@@ -45,15 +45,15 @@ fn capture_frame(mut commands:Commands,time:Res<Time>,mut capture:ResMut<Capture
         capture.pose+=1;
         if capture.pose==capture_poses(capture.species).len() {capture.species+=1;capture.pose=0;}
         capture.age=0.0;capture.waiting=false;
-        if capture.species==5 {exit.write(AppExit::Success);}
+        if capture.species==18 {exit.write(AppExit::Success);}
     });
 }
 
 fn capture_poses(species:usize)-> &'static [(&'static str,f32)] {
     match species {
-        0=>&[("Idle",0.0)],
-        1=>&[("Idle",0.0),("Walk",0.25),("Run",0.25),("Forage",0.5),("Rest",0.0),("Howl",0.25),("Attack",0.25)],
-        4=>&[("Idle",0.0),("Walk",0.25),("Forage",0.125),("Rest",0.0),("Fly",0.0),("Fly",0.25)],
+        0|1=>&[("Idle",0.0),("Walk",0.25),("Gnaw",0.25)],
+        15|16=>&[("Idle",0.0),("Walk",0.25),("Run",0.25),("Forage",0.5),("Rest",0.0),("Howl",0.25),("Attack",0.25)],
+        9..=14=>&[("Idle",0.0),("Walk",0.25),("Forage",0.125),("Rest",0.0),("Fly",0.0),("Fly",0.25)],
         _=>&[("Idle",0.0),("Walk",0.25),("Run",0.25),("Forage",0.5),("Rest",0.0)],
     }
 }
@@ -73,7 +73,7 @@ fn scene(mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,mut materials:Res
     commands.spawn((MainCamera,Camera3d::default(),Transform::from_translation(target+Vec3::new(2.2,1.3,3.4)).looking_at(target,Vec3::Y),bevy::core_pipeline::tonemapping::Tonemapping::SomewhatBoringDisplayTransform));
     commands.spawn((DirectionalLight {illuminance:4500.0,shadow_maps_enabled:true,..default()},Transform::from_xyz(-3.0,8.0,4.0).looking_at(Vec3::ZERO,Vec3::Y)));
     commands.spawn((Mesh3d(meshes.add(Plane3d::default().mesh().size(70.0,50.0))),MeshMaterial3d(materials.add(StandardMaterial {base_color:Color::srgb(0.26,0.31,0.30),perceptual_roughness:1.0,..default()})),Transform::IDENTITY));
-    for species in 0..5 {
+    for species in 0..18 {
         commands.spawn((Transform::from_xyz((species as f32-2.0)*2.7,0.0,1.0),Visibility::Inherited,authored::Preview::default(),authored::Motion {species,clip:"Idle",altitude:0.0}));
     }
     let font=fonts.add(Font::from_bytes(include_bytes!("../../assets/fonts/FiraSans-Regular.ttf").to_vec()));
@@ -84,7 +84,7 @@ fn cycle(keys:Res<ButtonInput<KeyCode>>,mut clock:ResMut<RenderClock>,mut q:Quer
     if keys.just_pressed(KeyCode::KeyP) {*paused=!*paused;}
     if *paused {clock.1=0.0;} else {*elapsed+=clock.1;}
     let mut focus=false;
-    if keys.just_pressed(KeyCode::Space) { *shot=(*shot+1)%5; }
+    if keys.just_pressed(KeyCode::Space) { *shot=(*shot+1)%18; }
     for (i,key) in [KeyCode::Digit1,KeyCode::Digit2,KeyCode::Digit3,KeyCode::Digit4,KeyCode::Digit5].into_iter().enumerate() {if keys.just_pressed(key) {*shot=i;focus=true;}}
     if let Ok(mut tr)=cam.single_mut() {
         if keys.just_pressed(KeyCode::Space)||focus {
@@ -96,10 +96,10 @@ fn cycle(keys:Res<ButtonInput<KeyCode>>,mut clock:ResMut<RenderClock>,mut q:Quer
     let phase=(*elapsed/4.0) as usize;
     let mut current="Idle";
     for mut motion in &mut q {
-        let clips:&[&str]=match motion.species {0=>&["Idle","Walk","Gnaw","Swim","Dig","Groom","Carry","Rest"],1=>&["Idle","Walk","Run","Howl","Attack","Rest"],4=>&["Idle","Fly","Forage","Rest"],_=>&["Idle","Walk","Run","Forage","Rest"]};
+        let clips:&[&str]=match motion.species {0|1=>&["Idle","Walk","Gnaw","Swim","Dig","Groom","Carry","Rest"],15|16=>&["Idle","Walk","Run","Howl","Attack","Rest"],9..=14=>&["Idle","Fly","Forage","Rest"],_=>&["Idle","Walk","Run","Forage","Rest"]};
         motion.clip=clips[phase%clips.len()];
         if motion.species==*shot {current=motion.clip;}
         motion.altitude=if motion.clip=="Swim" {0.58} else {0.0};
     }
-    for mut t in &mut text {t.0=format!("PAINTERLY WOODLAND — {} — {current}\n1 Beaver · 2 Wolf · 3 Deer · 4 Rabbit · 5 American robin\nSpace next animal   Home lineup   P pause",["Beaver","Wolf","Deer","Rabbit","American robin"][*shot]);}
+    for mut t in &mut text {t.0=format!("PAINTERLY WOODLAND — {} — {current}\n1–5 quick select · Space cycles all 18 species\nSpace next animal   Home lineup   P pause",sim::fauna::Species::ALL[*shot].name());}
 }

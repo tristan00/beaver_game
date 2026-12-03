@@ -158,7 +158,7 @@ pub(super) fn sync_wolf(
     for (e, id, mut tr, mut track, mut vis, mut motion) in &mut q {
         let Some(wolf) = (!fresh).then(|| s.predators.wolf(id.0)).flatten() else { commands.entity(e).despawn(); continue; };
         shown.push(id.0);
-        motion.clip = if matches!(wolf.state, WolfState::Attack { .. }) { "Attack" } else if matches!(wolf.state, WolfState::Roam) && s.time_days < wolf.rest_until() { "Howl" } else { "Move" };
+        motion.clip = if matches!(wolf.state, WolfState::Attack { .. }) { "Attack" } else if matches!(wolf.state, WolfState::Roam) && (s.time_days < wolf.rest_until() || !wolf.kind.awake(s.time_days)) { "Rest" } else { "Move" };
         let hidden = crate::fog_render::unexplored(s, wolf.cell());
         vis.set_if_neq(if hidden { Visibility::Hidden } else { Visibility::Inherited });
         let (xz, going) = track.advance(s, &wolf.track, wolf.pos, 8.0, 4.0, now, dt, smoothing);
@@ -170,7 +170,7 @@ pub(super) fn sync_wolf(
     }
     for wolf in s.predators.wolves.iter().filter(|w| !shown.contains(&w.id)) {
         let xz = cell_xz(s, wolf.pos);
-        let root = commands.spawn((Transform::from_translation(ground_pt(s, xz)).with_rotation(Quat::from_rotation_y(wolf.heading) * terrain_slope(&s.height, xz, wolf.heading)).with_scale(Vec3::splat(0.55)), super::authored::Motion {species:1,clip:"Idle",altitude:0.0})).id();
+        let root = commands.spawn((Transform::from_translation(ground_pt(s, xz)).with_rotation(Quat::from_rotation_y(wolf.heading) * terrain_slope(&s.height, xz, wolf.heading)).with_scale(Vec3::splat(wolf.kind.size())), super::authored::Motion {species:wolf.kind.index(),clip:"Idle",altitude:0.0})).id();
         let mut track = WolfTrack::default();
         track.record(s.instance, s.time_days, xz);
         commands.entity(root).insert((SimWolf(wolf.id), track, Visibility::Inherited));

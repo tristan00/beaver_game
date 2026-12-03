@@ -1,3 +1,4 @@
+pub mod fauna;
 pub mod calendar;
 pub mod content;
 pub mod fog;

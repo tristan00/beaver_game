@@ -6,7 +6,7 @@ pub use canals::CanalGrowth;
 pub use gates::GateSetting;
 pub use ponds::PondDirective;
 
-pub use world::{calendar, content, env, fog, grid, maps, plants, trees, tuning, water, weather, worldgen};
+pub use world::{calendar, content, env, fauna, fog, grid, maps, plants, trees, tuning, water, weather, worldgen};
 pub use agent_state as agents;
 pub use predator_state as predators;
 pub use wildlife_state as wildlife;
