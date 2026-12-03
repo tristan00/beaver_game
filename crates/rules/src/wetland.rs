@@ -33,6 +33,7 @@ pub fn suits(sim: &SimState, p: Plant, c: Cell) -> bool {
     let spec = p.spec();
     let depth = sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
     let moisture = crate::forestry::moisture_at(sim, c);
+    let soil_f = crate::forestry::soil_fertility_at(sim, c);
     let shade = sim.forestry.vegetation.get(c.0, c.1).copied().unwrap_or(0.0);
     if sim.water.has_dam(c.0, c.1) {
         return false;
@@ -40,7 +41,7 @@ pub fn suits(sim: &SimState, p: Plant, c: Cell) -> bool {
     match spec.habitat {
         Habitat::Water => depth >= spec.min_depth.max(WET_DEPTH) && depth <= spec.max_depth && slow(sim, c, p.row().flow),
         Habitat::Shore => is_shore(sim, c) && depth <= spec.max_depth && shade <= 0.25,
-        Habitat::Meadow => depth < WET_DEPTH && (moisture >= WET_MOISTURE || is_shore(sim, c)) && shade <= 0.15,
+        Habitat::Meadow => depth < WET_DEPTH && (moisture >= WET_MOISTURE || is_shore(sim, c) || (soil_f >= 0.62 && moisture >= UPLAND_MOISTURE)) && shade <= 0.15,
         Habitat::Upland => depth < WET_DEPTH && (UPLAND_MOISTURE..WET_MOISTURE).contains(&moisture) && !is_shore(sim, c) && shade <= 0.15,
     }
 }
@@ -261,14 +262,15 @@ pub fn step(sim: &mut SimState, day: u64) {
         .collect();
     for (c, p, id) in parents {
         let spec = p.spec();
+        let fx = if p.aquatic() { 1.0 } else { crate::forestry::fertility_x(sim, c) };
         let i = (id as usize).wrapping_mul(5);
         let mut targets: Vec<Cell> = Vec::new();
-        if draw(sim.seed, day, i) < spec.creep * growth {
+        if draw(sim.seed, day, i) < spec.creep * growth * fx {
             let k = (draw(sim.seed, day, i + 1) * 8.0) as usize % 8;
             let (dx, dy) = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)][k];
             targets.push(((c.0 as i64 + dx) as usize, (c.1 as i64 + dy) as usize));
         }
-        if draw(sim.seed, day, i + 2) < spec.seed * growth {
+        if draw(sim.seed, day, i + 2) < spec.seed * growth * fx {
             let reach = SEED_REACH as f32;
             let dx = ((draw(sim.seed, day, i + 3) * 2.0 - 1.0) * reach).round() as i64;
             let dy = ((draw(sim.seed, day, i + 4) * 2.0 - 1.0) * reach).round() as i64;
@@ -305,9 +307,12 @@ pub fn step(sim: &mut SimState, day: u64) {
                         new.push((c, p));
                     }
                 }
-            } else if draw(sim.seed, day, idx + (1 << 42)) < shore_root {
+            } else if draw(sim.seed, day, idx + (1 << 42)) < shore_root * 2.0 {
                 let c = (x, y);
-                if (is_shore(sim, c) || crate::forestry::moisture_at(sim, c) >= WET_MOISTURE)
+                let soil_f = crate::forestry::soil_fertility_at(sim, c);
+                let fert_boost = if soil_f >= 0.62 { 2.0 } else { crate::forestry::fertility_x(sim, c) };
+                if draw(sim.seed, day, idx + (1 << 44)) < (fert_boost * 0.5).min(1.0)
+                    && (is_shore(sim, c) || crate::forestry::moisture_at(sim, c) >= WET_MOISTURE || (soil_f >= 0.62 && crate::forestry::moisture_at(sim, c) >= UPLAND_MOISTURE))
                     && alone(&crowding.land, c, SEED_REACH)
                 {
                     if let Some(p) = crate::plants::choose(flora(sim), draw(sim.seed, day, idx + (1 << 43)), |p| !p.aquatic() && suits(sim, p, c)) {

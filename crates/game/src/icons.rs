@@ -25,7 +25,7 @@ macro_rules! icons {
 icons! {
     Food, Logs, Sticks, Mud,
     Dam, Lodge, Canal, Pond, Lock,
-    StickPile, FellingCamp,
+    StickPile, FellingCamp, Stockpile,
     RoleForager, RoleFeller, RoleMudDigger, RoleBuilder, RoleHauler,
     ViewWorld, ViewWater, ViewForest,
     ViewElevation, ViewDeposits,
@@ -998,6 +998,11 @@ fn draw(icon: Icon, c: &mut Canvas) {
             c.cut(poly(&[(32.0, 41.0), (46.0, 46.0), (32.0, 51.0), (18.0, 46.0)]));
             c.add(seg(32.0, 6.0, 32.0, 23.0, 7.5));
             c.add(tri_rounded(&[(32.0, 30.0), (19.0, 17.0), (45.0, 17.0)]));
+        }
+        Stockpile => {
+            c.add(polyline(&[(7.0, 24.0), (32.0, 12.0), (57.0, 24.0), (57.0, 43.0), (32.0, 55.0), (7.0, 43.0), (7.0, 24.0)], 3.0));
+            c.add(seg(18.0, 32.0, 37.0, 41.0, 5.0));
+            c.add(seg(24.0, 27.0, 43.0, 36.0, 5.0));
         }
         Building => {
             c.add(rect_c(12.0, 10.0, 21.0, 27.0, 2.0));

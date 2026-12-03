@@ -295,7 +295,7 @@ impl Erosion {
                 let root = water.surface_mod[i].root_binding.max(1.0);
                 let h_eff = hv.max(0.02);
                 let max_conc = 0.08f32;
-                let max_cut = if n > 4096 { 0.004 } else { 0.08 };
+                let max_cut = 0.04f32;
                 let mut eroded_any = false;
                 for m in Material::ALL {
                     let mi = m.idx();
@@ -412,7 +412,7 @@ impl Erosion {
         self.ensure_scratch();
         let dx = self.cell_m;
         let dx_diag = dx * std::f32::consts::SQRT_2;
-        let k_slump = if w * ht > 4096 { 2.0e-6 } else { 0.015 };
+        let k_slump = 0.015f32;
         let rate = (1.0 - (-k_slump * dt_morph).exp()).clamp(0.0, 0.25);
         if rate <= 0.0 {
             return;

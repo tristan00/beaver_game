@@ -10,6 +10,7 @@ pub mod water;
 pub mod weather;
 pub mod worldgen;
 
+pub use env;
 pub use grid::{Grid, HeightGrid, WaterGrid};
 pub use weather::Now as WeatherNow;
 pub use worldgen::World;

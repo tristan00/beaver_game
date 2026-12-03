@@ -77,10 +77,6 @@ pub struct Forestry {
     #[serde(skip)]
     told: crate::grid::Own<crate::grid::Told<f32>>,
     #[serde(skip)]
-    moisture: std::sync::Arc<Vec<f32>>,
-    #[serde(skip)]
-    moisture_nav: Option<u64>,
-    #[serde(skip)]
     ecology_nav: Option<u64>,
     #[serde(skip)]
     surface_span: Option<(f32, f32)>,
@@ -90,7 +86,7 @@ pub struct Forestry {
 
 crate::grid::clone_fields!(Forestry {
     history, vegetation, flood_days, flood_pending_days, told,
-    moisture, moisture_nav, ecology_nav, surface_span, day, rng
+    ecology_nav, surface_span, day, rng
 });
 
 impl Forestry {
@@ -101,8 +97,6 @@ impl Forestry {
             flood_days: Grid::new(size, size, 0.0),
             flood_pending_days: 0.0,
             told: Default::default(),
-            moisture: Default::default(),
-            moisture_nav: None,
             ecology_nav: None,
             surface_span: None,
             day: None,
@@ -189,12 +183,34 @@ pub fn drowning(sim: &SimState, r: &Resource) -> Option<f32> {
 }
 
 pub fn moisture_at(sim: &SimState, cell: Cell) -> f32 {
-    let n = sim.forestry.vegetation.width();
-    if cell.0 < n && cell.1 < n && sim.forestry.moisture.len() == n * n {
-        sim.forestry.moisture[cell.1 * n + cell.0]
+    let w = sim.water.env.width;
+    let h = sim.water.env.height;
+    if cell.0 < w && cell.1 < h {
+        let i = cell.1 * w + cell.0;
+        let gw = sim.water.env.groundwater.moisture[i];
+        let wet = sim.water.depth.as_slice().get(i).is_some_and(|&d| d > crate::tuning::ecology::FLOOD_DEPTH);
+        if wet { 1.0 } else { gw }
     } else {
         sim.world.moisture.get(cell.0, cell.1).copied().unwrap_or(0.0)
     }
+}
+
+pub fn soil_fertility_at(sim: &SimState, cell: Cell) -> f32 {
+    let w = sim.water.env.width;
+    let h = sim.water.env.height;
+    if cell.0 < w && cell.1 < h {
+        sim.water.env.strata.surface_fertility(cell.1 * w + cell.0)
+    } else {
+        0.5
+    }
+}
+
+pub fn fertility_mul(soil_f: f32) -> f32 {
+    0.72 + 0.62 * soil_f
+}
+
+pub fn fertility_x(sim: &SimState, cell: Cell) -> f32 {
+    fertility_mul(soil_fertility_at(sim, cell))
 }
 
 fn growth_for_moisture(m: f32) -> f32 {
@@ -203,7 +219,7 @@ fn growth_for_moisture(m: f32) -> f32 {
 }
 
 pub fn ground_growth(sim: &SimState, cell: Cell) -> f32 {
-    growth_for_moisture(moisture_at(sim, cell))
+    growth_for_moisture(moisture_at(sim, cell)) * fertility_x(sim, cell)
 }
 
 pub fn days_to_next_stage(sim: &SimState, r: &Resource) -> Option<(TreeStage, f32)> {
@@ -242,13 +258,11 @@ pub fn init(sim: &mut SimState) {
         f.flood_days = Grid::new(n, n, 0.0);
     }
     f.day = Some(sim.time_days.floor() as i64);
-    refresh_moisture(sim);
     derive_ecology(sim);
 }
 
 pub fn step(sim: &mut SimState, dt_days: f32) {
-    let n = sim.world.size;
-    if sim.forestry.moisture.len() != n * n {
+    if sim.forestry.day.is_none() {
         init(sim);
     }
     let _ = dt_days;
@@ -310,7 +324,6 @@ fn canopy_counts(sim: &SimState) -> Vec<u8> {
 }
 
 fn daily(sim: &mut SimState, day: i64) {
-    refresh_moisture(sim);
     let growth = sim.water.sky.vegetation_growth(day as f64 - 0.5);
     let n = sim.world.size;
     let canopy = canopy_counts(sim);
@@ -318,6 +331,7 @@ fn daily(sim: &mut SimState, day: i64) {
     let mut seeds: Vec<(Cell, Tree)> = Vec::new();
     let mut grown_changed = false;
     let depth = &sim.water.depth;
+    let env = &sim.water.env;
     let fields = &sim.fields;
     {
         let f = &mut sim.forestry;
@@ -355,8 +369,13 @@ fn daily(sim: &mut SimState, day: i64) {
                     gone.insert(r.id);
                     return;
                 }
-                let m = if x < n && y < n { f.moisture[y * n + x] } else { 0.5 };
-                let mult = field_boost.unwrap_or_else(|| growth_for_moisture(m));
+                let (m, sf) = if x < env.width && y < env.height {
+                    let i = y * env.width + x;
+                    (if dp > crate::tuning::ecology::FLOOD_DEPTH { 1.0 } else { env.groundwater.moisture[i] }, env.strata.surface_fertility(i))
+                } else {
+                    (0.5, 0.5)
+                };
+                let mult = field_boost.unwrap_or_else(|| growth_for_moisture(m) * (0.72 + 0.62 * sf));
                 r.age_days += growth * mult * sp.spec().growth;
             }
             let new_stage = TreeStage::of_age(r.age_days);
@@ -423,7 +442,7 @@ fn daily(sim: &mut SimState, day: i64) {
                 let height = ((sim.world.surface.get(c.0, c.1).copied().unwrap_or(low) - low) / span_h).clamp(0.0, 1.0);
                 let h = crate::trees::Habitat { moisture: m, slope, height, cover: if k == 0 { 30 } else { 10 } };
                 let fit = crate::trees::affinity(mix, sp, h);
-                let germ = (light * fit * growth_for_moisture(m)).min(1.0);
+                let germ = (light * fit * ground_growth(sim, c)).min(1.0);
                 if chance(&mut sim.forestry.rng, germ) {
                     sim.resources.add_tree(c, 0.0, sp);
                     occupied[idx] = true;
@@ -438,60 +457,6 @@ fn daily(sim: &mut SimState, day: i64) {
         sim.forestry.ecology_nav = Some(nav_rev);
     }
     record_history(sim, today);
-}
-
-pub fn refresh_moisture(sim: &mut SimState) {
-    let n = sim.world.size;
-    if n == 0 {
-        return;
-    }
-    let nav_rev = sim.water.nav_revision;
-    if sim.forestry.moisture_nav == Some(nav_rev) && sim.forestry.moisture.len() == n * n {
-        return;
-    }
-    sim.forestry.moisture_nav = Some(nav_rev);
-    let (depth, river, lake) = (sim.water.depth.as_slice(), sim.world.river.as_slice(), sim.world.lake.as_slice());
-    let cap = (MOIST_RANGE * 2) as u16;
-    let mut dist = vec![cap; n * n];
-    for i in 0..n * n {
-        if depth.get(i).is_some_and(|d| *d > crate::tuning::ecology::FLOOD_DEPTH)
-            || river.get(i).copied().unwrap_or(false)
-            || lake.get(i).copied().unwrap_or(false)
-        {
-            dist[i] = 0;
-        }
-    }
-    for y in 0..n {
-        for x in 0..n {
-            let i = y * n + x;
-            let mut d = dist[i];
-            if x > 0 { d = d.min(dist[i - 1].saturating_add(1)); }
-            if y > 0 { d = d.min(dist[i - n].saturating_add(1)); }
-            dist[i] = d;
-        }
-    }
-    for y in (0..n).rev() {
-        for x in (0..n).rev() {
-            let i = y * n + x;
-            let mut d = dist[i];
-            if x + 1 < n { d = d.min(dist[i + 1].saturating_add(1)); }
-            if y + 1 < n { d = d.min(dist[i + n].saturating_add(1)); }
-            dist[i] = d;
-        }
-    }
-    let cell_m = sim.world.cell_m.max(0.1);
-    let base = sim.world.moisture.as_slice();
-    let moisture: Vec<f32> = dist.iter().enumerate().map(|(i, &d)| {
-        let b = base.get(i).copied().unwrap_or(0.0);
-        if d == 0 {
-            1.0
-        } else if d < cap {
-            b.max((0.25 + 0.70 * (-(d as f32) * cell_m / MOIST_REACH_M).exp()).min(1.0))
-        } else {
-            b
-        }
-    }).collect();
-    sim.forestry.moisture = std::sync::Arc::new(moisture);
 }
 
 fn derive_ecology(sim: &mut SimState) {
@@ -526,6 +491,7 @@ fn derive_ecology(sim: &mut SimState) {
             share[y * n + x] = sum / (tall * wide) as f32;
         }
     }
+    sim.water.sync_canopy_binding(g.as_slice());
     sim.forestry.set_forest(&g);
 }
 

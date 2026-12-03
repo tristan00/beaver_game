@@ -36,11 +36,24 @@ pub struct PondInfo {
     pub lodges: Vec<BuildingId>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PondDirective {
+    #[default]
+    Balanced,
+    Grow,
+    Supply(Good),
+    Projects,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Ponds {
     pub leaders: BTreeMap<PondId, BeaverId>,
     pub shore_limits: BTreeMap<(PondId, Job), u16>,
     pub auto_assign: BTreeSet<PondId>,
+    #[serde(default)]
+    pub auto_manage: BTreeSet<PondId>,
+    #[serde(default)]
+    pub directives: BTreeMap<PondId, PondDirective>,
     #[serde(skip)]
     pub manual_free: BTreeSet<BeaverId>,
     #[serde(skip)]
@@ -193,6 +206,41 @@ pub fn auto_assign(sim: &SimState, pond: PondId) -> bool {
 
 pub fn set_auto_assign(sim: &mut SimState, pond: PondId, on: bool) {
     if on { sim.ponds.auto_assign.insert(pond); } else { sim.ponds.auto_assign.remove(&pond); }
+}
+
+pub fn auto_manage(sim: &SimState, pond: PondId) -> bool {
+    sim.ponds.auto_manage.contains(&pond)
+}
+
+pub fn set_auto_manage(sim: &mut SimState, pond: PondId, on: bool) -> Result<(), SimError> {
+    if pond.dam().is_none() || !sim.ponds.water.contains_key(&pond) {
+        return Err(SimError::InvalidCommand("no such pond".into()));
+    }
+    if on {
+        if !sim.ponds.leaders.contains_key(&pond) {
+            return Err(SimError::InvalidCommand("pond needs a leader to auto-manage".into()));
+        }
+        sim.ponds.auto_manage.insert(pond);
+    } else {
+        sim.ponds.auto_manage.remove(&pond);
+    }
+    Ok(())
+}
+
+pub fn directive(sim: &SimState, pond: PondId) -> PondDirective {
+    sim.ponds.directives.get(&pond).copied().unwrap_or_default()
+}
+
+pub fn set_directive(sim: &mut SimState, pond: PondId, d: PondDirective) -> Result<(), SimError> {
+    if pond.dam().is_none() || !sim.ponds.water.contains_key(&pond) {
+        return Err(SimError::InvalidCommand("no such pond".into()));
+    }
+    sim.ponds.directives.insert(pond, d);
+    Ok(())
+}
+
+pub fn pond_water_cells(sim: &SimState, pond: PondId) -> Option<&HashSet<Cell>> {
+    sim.ponds.flooded.get(&pond)
 }
 
 pub fn set_leader(sim: &mut SimState, pond: PondId, beaver: Option<BeaverId>) -> Result<(), SimError> {

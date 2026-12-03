@@ -5,29 +5,28 @@ import bisect
 import numpy as np
 from mathutils import Vector
 
-def fur_layers(skin,species,shade):
-    if species!='bird':return combed_coat(skin,species,shade)
-    rng=random.Random(871+len(species))
+def bird_plumage(skin,shade):
+    rng=random.Random(875)
     verts=[];faces=[];colors=[];weights=[];normals=[]
     candidates=list(skin.data.vertices)
     rng.shuffle(candidates)
-    count=900
+    count=1400
     for v in candidates:
         p=Vector((v.co.x,v.co.z,-v.co.y));n=Vector((v.normal.x,v.normal.z,-v.normal.y))
-        if p.y<.20 or n.y<-.55:
+        if p.y<.20 or p.y>.72 or n.y<-.55:
             continue
         flow=Vector((p.x*.18,-.28,-1.0))
         tangent=flow-n*flow.dot(n)
         if tangent.length<.01:continue
         tangent.normalize();side=n.cross(tangent).normalized()
-        length=rng.uniform(.065,.14)*.65
-        width=length*rng.uniform(.22,.30);lift=length*.16
+        length=rng.uniform(.065,.14)*.25
+        width=length*rng.uniform(.22,.30);lift=length*.07
         base=len(verts)
         local=[(-.30,-1,0),(-.45,0,.08),(-.30,1,0),(.40,.65,.68),(1.0,0,.10),(.40,-.65,.68),(.15,0,1)]
         col=shade(p,n);gain=rng.uniform(.94,1.13)
         groups=[(g.group,g.weight) for g in v.groups if g.weight>.001]
         for along,across,height in local:
-            q=p+tangent*(along*length)+side*(across*width)+n*(height*lift-.008)
+            q=p+tangent*(along*length)+side*(across*width)+n*(height*lift-.001)
             verts.append((q.x,-q.z,q.y));weights.append(groups);normals.append((n.x,-n.z,n.y))
             value=gain*(.91 if across<-.2 else 1.06 if height>.5 else .98)
             colors.append((*[min(1,c*value) for c in col],1))
@@ -44,7 +43,7 @@ def fur_layers(skin,species,shade):
     attr.data.foreach_set('color',[c for color in colors for c in color]);mesh.color_attributes.active_color=attr
     return obj
 
-def combed_coat(skin,species,shade,count=None):
+def combed_coat(skin,species,shade,count=None,eye=None):
     rng=random.Random(1884);skin.data.calc_loop_triangles()
     triangles=list(skin.data.loop_triangles);areas=[];total=0
     for tri in triangles:total+=tri.area;areas.append(total)
@@ -57,6 +56,7 @@ def combed_coat(skin,species,shade,count=None):
         co=sum((v.co*w for v,w in zip(vs,bary)),Vector());normal=sum((v.normal*w for v,w in zip(vs,bary)),Vector()).normalized()
         p=Vector((co.x,co.z,-co.y));n=Vector((normal.x,normal.z,-normal.y))
         if p.y<.10 or n.y<-.65:continue
+        if eye and abs(p.x)>eye[0]*.65 and ((p.y-eye[1])/.060)**2+((p.z-eye[2])/.065)**2<1.3:continue
         face={'beaver':.92,'wolf':1.02,'deer':.84,'rabbit':.36}[species]
         muzzle=max(0,min(1,(p.z-face)/.35))
         flow=Vector((p.x*.28,-.24,-1.0))
@@ -66,9 +66,11 @@ def combed_coat(skin,species,shade,count=None):
         flow.normalize();side=n.cross(flow).normalized()
         length=rng.uniform(.035,.105)*(1-muzzle*.80)*{'beaver':1,'wolf':1.1,'deer':.34,'rabbit':.65}[species]
         length*=min(1,max(.20,(p.y-.08)/.28))
+        if p.y<(.70 if species in ['wolf','deer'] else .25):length*=.35
         width=rng.uniform(.0012,.0045)*(1-muzzle*.6)
         lift=length*rng.uniform(.13,.28)
-        col=shade(p,n);gain=rng.uniform(.67,1.30)
+        if species=='wolf':length*=.65;width*=2.5;lift*=.35
+        col=shade(p,n);gain=rng.uniform(.88,1.15)
         scores={}
         for v,w in zip(vs,bary):
             for g in v.groups:scores[g.group]=scores.get(g.group,0)+g.weight*w
@@ -95,7 +97,7 @@ def combed_coat(skin,species,shade,count=None):
     attr=mesh.color_attributes.new(name='Color',type='FLOAT_COLOR',domain='POINT');attr.data.foreach_set('color',[c for color in colors for c in color]);mesh.color_attributes.active_color=attr
     return obj
 
-def painted_atlas(obj,path,size=1024,woodland=False):
+def painted_atlas(obj,path,size=1024,woodland=False,soft=False):
     bpy.ops.object.select_all(action='DESELECT');obj.select_set(True);bpy.context.view_layer.objects.active=obj
     bpy.ops.object.mode_set(mode='EDIT');bpy.ops.mesh.select_all(action='SELECT')
     bpy.ops.uv.smart_project(angle_limit=1.05,island_margin=.0008)
@@ -118,7 +120,7 @@ def painted_atlas(obj,path,size=1024,woodland=False):
         fine=np.sin(x*145+z*117+np.sin(y*19)*2.4)
         strokes=np.maximum(0,broad*.70+fine*.30)**3
         grain=np.sin(x*320+y*245)*np.sin(z*271-y*107)
-        value=.91-strokes*.24+grain*.025
+        value=.96-strokes*.10+grain*.016 if soft else .91-strokes*.24+grain*.025
         if woodland:
             across=np.arctan2(z-.48,x)*.46
             wave=np.sin(across*230+np.sin(y*38+across*17)*2.4)

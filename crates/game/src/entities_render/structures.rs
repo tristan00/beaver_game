@@ -1,5 +1,5 @@
 use super::meshgen::{hex, mix, Mb, Rng};
-use super::models::{branch, col, mud_lump, site_markers, stake, stick, stick_c, stick_pile};
+use super::models::{col, mud_lump, site_markers, stake, stick, stick_c, stick_pile};
 use crate::palette;
 use bevy::prelude::*;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -145,6 +145,24 @@ pub fn gate_frame(mb: &mut Mb) {
     stick_c(mb, v(-0.5, 0.98, 0.0), v(0.5, 0.98, 0.0), 0.065, peeled());
     stick(mb, v(-0.48, 0.06, -0.14), v(0.48, 0.06, -0.14), 0.075, 0.5);
     stick(mb, v(-0.48, 0.06, 0.14), v(0.48, 0.06, 0.14), 0.075, 0.3);
+}
+
+pub fn switch_frame(mb: &mut Mb, mask: u8) {
+    for sx in [-0.46f32, 0.46] {
+        for sz in [-0.46f32, 0.46] {
+            stick_c(mb, v(sx, -0.35, sz), v(sx, 1.06, sz), 0.075, peeled());
+        }
+    }
+    let plank = |mb: &mut Mb, a: Vec3, b: Vec3| {
+        for k in 0..4 {
+            let y = 0.14 + k as f32 * 0.24;
+            stick(mb, v(a.x, y, a.z), v(b.x, y, b.z), 0.085, 0.25 + k as f32 * 0.12);
+        }
+    };
+    if mask & sim::water::SWITCH_N != 0 { plank(mb, v(-0.46, 0.0, -0.46), v(0.46, 0.0, -0.46)); }
+    if mask & sim::water::SWITCH_S != 0 { plank(mb, v(-0.46, 0.0, 0.46), v(0.46, 0.0, 0.46)); }
+    if mask & sim::water::SWITCH_W != 0 { plank(mb, v(-0.46, 0.0, -0.46), v(-0.46, 0.0, 0.46)); }
+    if mask & sim::water::SWITCH_E != 0 { plank(mb, v(0.46, 0.0, -0.46), v(0.46, 0.0, 0.46)); }
 }
 
 pub fn basin_pebble_rim(mb: &mut Mb) {
@@ -333,7 +351,7 @@ pub fn decay(mb: &mut Mb, hx: f32, hz: f32, far: bool) {
     }
 }
 
-pub fn raft_landing(mb: &mut Mb, f: f32, fill: u8, fill2: u8, season: u8, far: bool) {
+pub fn raft_landing(mb: &mut Mb, f: f32, stock: u32, far: bool) {
     let (hx, hz) = (2.4f32, 2.2f32);
     let done = f >= 1.0;
     let mut r = Rng(8181);
@@ -375,32 +393,13 @@ pub fn raft_landing(mb: &mut Mb, f: f32, fill: u8, fill2: u8, season: u8, far: b
         mud_lump(mb, v(-0.4, deck + 0.12, -hz + 0.15), 1.3);
         mud_lump(mb, v(0.9, deck + 0.1, -hz + 0.18), 1.1);
     }
-    if (f > 0.85 || done) && !far {
-        if fill > 0 {
-            let g = if fill == 1 { 0.55 } else { 1.0 };
-            stick_crib(mb, v(-1.15, deck + 0.04, -0.7), 0.55 * g, &mut r);
-        }
-        if fill2 > 0 {
-            let g2 = if fill2 == 1 { 0.55 } else { 1.0 };
-            mud_mound(mb, v(0.45, deck + 0.02, -0.85), 0.5 * g2, &mut r);
-            food_heap(mb, v(-1.35, deck + 0.02, 0.75), 0.45 * g2, season, &mut r);
+    if done {
+        for (i, good) in sim::buildings::Good::all().enumerate() {
+            super::goods::stored_heap(mb, good, super::goods::stored_count(stock, good), v(if i % 2 == 0 { -1.15 } else { 1.15 }, deck + 0.04, if i < 2 { -0.7 } else { 0.75 }), 1.2);
         }
     }
     if !done && !far {
         site_markers(mb, hx + 0.8, hz + 0.8, 0.0);
-    }
-}
-
-pub(super) fn pebble_cairn(mb: &mut Mb, c: Vec3, grow: f32, r: &mut Rng) {
-    let n = (3.0 + 9.0 * grow) as usize;
-    for i in 0..n {
-        let layer = (i / 5) as f32;
-        let a = i as f32 * 2.2 + r.range(-0.3, 0.3);
-        let e = 0.75 - 0.25 * layer;
-        let p = c + v(a.cos() * 0.55 * e, 0.15 + layer * 0.32, a.sin() * 0.95 * e);
-        let s = r.range(0.24, 0.34);
-        let c = super::rocks::pebble_colour(r, false);
-        mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_y(a), p) * Mat4::from_scale(v(s * 1.25, s * 0.8, s)), 7, 4, mix(c, hex(0x2E2A26), 0.3), c);
     }
 }
 
@@ -424,47 +423,5 @@ pub(super) fn stick_crib(mb: &mut Mb, c: Vec3, grow: f32, r: &mut Rng) {
             let colr = if pick < 0.18 { col(palette::PEELED) } else { mix(col(palette::BARK), col(palette::BARK_LIGHT), r.next()) };
             stick_c(mb, a, b, rad, colr);
         }
-    }
-}
-
-pub(super) fn mud_mound(mb: &mut Mb, c: Vec3, grow: f32, r: &mut Rng) {
-    let (lo, hi) = (col(palette::MUD_WET), col(palette::DAM_MUD));
-    let (rx, ry, rz) = (0.8, 0.25 + 0.9 * grow, 1.35);
-    let start = mb.len();
-    mb.ellipsoid_g(c, v(rx, ry, rz), lo, hi, 14, 8);
-    mb.displace(start, |p| {
-        let q = p - c;
-        let k = 1.0 + 0.07 * (q.x * 5.0 + q.z * 3.0).sin() + 0.05 * (q.z * 7.0).sin();
-        c + v(q.x * k, q.y * (1.0 + 0.06 * (q.x * 4.0 - q.z * 6.0).sin()), q.z * k)
-    });
-    mb.renormal(start);
-    let balls = (2.0 + 5.0 * grow) as usize;
-    for i in 0..balls {
-        let a = i as f32 * 2.4 + r.range(-0.3, 0.3);
-        let e = r.range(0.35, 1.0);
-        let p = c + v(a.cos() * rx * 0.75 * (1.0 - e * 0.5), ry * e, a.sin() * rz * 0.75 * (1.0 - e * 0.5));
-        let s = r.range(0.17, 0.24);
-        mb.ellipsoid_g(p, v(s, s * 0.85, s), hex(0x9A5E36), hex(0xC48A58), 8, 5);
-    }
-}
-
-pub(super) fn food_heap(mb: &mut Mb, c: Vec3, grow: f32, season: u8, r: &mut Rng) {
-    let (rx, top, rz) = (0.85f32, 0.3 + 1.15 * grow, 1.4f32);
-    mb.ellipsoid_g(c, v(rx, top, rz), col(palette::BARK_DARK), mix(col(palette::BARK), hex(0x8a7a3a), 0.4), 12, 7);
-    let (la, lb) = super::models::leaf_palette(season);
-    let leaf = |k: usize| match k % 3 { 0 => la, 1 => mix(la, hex(0xB59A3C), 0.45), _ => lb };
-    let n = (6.0 + 16.0 * grow) as usize;
-    for i in 0..n {
-        let (a, e) = (r.range(0.0, TAU), r.range(0.1, 1.2));
-        let p = c + v(a.cos() * e.cos() * rx, e.sin() * top, a.sin() * e.cos() * rz);
-        let q = p - c;
-        let normal = v(q.x / (rx * rx), q.y / (top * top), q.z / (rz * rz)).normalize();
-        let t = normal.cross(Vec3::Y).normalize_or_zero();
-        let t = if t == Vec3::ZERO { Vec3::X } else { t };
-        let phi = r.range(0.0, TAU);
-        let d = t * phi.cos() + normal.cross(t) * phi.sin();
-        let l = r.range(0.6, 1.1);
-        let m = p + normal * 0.06;
-        branch(mb, m - d * l * 0.5, m + d * l * 0.5, 0.05, leaf(i), 31 + i as u32);
     }
 }

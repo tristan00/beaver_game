@@ -64,6 +64,7 @@ You are a beaver family that found its spot to start a colony. Water is your saf
 | Place Dam / Canal / Dug pond | `Z` / `V` / `G` |
 | Place Lodge / Seedbed / Field / Lookout | `X` / `F` / `T` / `O` |
 | Place Stick pile / Food cache / Pebble heap | `C` / `B` / `N` |
+| Mark a free Ground stockpile | `U` |
 | Place Haul mound / Raft landing | `H` / `P` |
 | Confirm dam or canal line / Step back | `Enter` / `RMB` or `Esc` |
 | Undo unfinished site | `Ctrl+Z` |
@@ -102,6 +103,7 @@ You are a beaver family that found its spot to start a colony. Water is your saf
 | **Canal** | Freeform line | Digging labour | None | — | Open to Builders | Cuts channels to route water or connect ponds for swimming and rafts; can be deepened, widened, extended, or fitted with gates and locks. |
 | **Dug pond** | Freeform box, 25–160 cells | Digging labour | Pebble heap, Raft landing, Canal, 200 beavers | — | Open to Builders | Excavates a canal-fed pond basin; can be pebble-lined to slow silting. |
 | **Lodge** | 3×3 on water | 18 Sticks, 8 Mud | None | 1 family, up to 12 beavers | — | Family home with a 100-cell work and order radius where beavers rest, shelter from cold, and raise kits; can be pebble-faced or reinforced. |
+| **Ground stockpile** | 3×3 on dry land | Free, instant | None | 25 of each good | — | Mark this square before gathering. Beavers bring resources here and builders take supplies from it. Food rots quickly and wildlife can eat it; sticks weather and mud dries out. Protected stores take priority once built, and haulers move exposed stocks into them. |
 | **Stick pile** | 3×3 on water | 16 Sticks, 5 Mud | Lodge | 300 Sticks, 300 Mud | — | Stores sticks and mud gathered by fellers and mud diggers; can be pebble-faced or reinforced. |
 | **Food cache** | 3×3 on water | 14 Sticks, 4 Mud | Lodge | 300 Food | — | Stores food plants and bark for the colony; spoilage pauses during freezes; can be pebble-faced or reinforced. |
 | **Pebble heap** | 2×2 on water | 12 Sticks, 3 Mud | Stick pile | 120 Pebbles | 1 Pebbler | Stores river pebbles and provides a Pebbler seat. |

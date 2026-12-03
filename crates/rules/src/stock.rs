@@ -6,6 +6,10 @@ use crate::ponds::{pond_of_building, PondId};
 use crate::water::Cell;
 use crate::SimState;
 
+pub fn decay_rate(good: Good, exposed: bool, frozen: bool) -> f32 {
+    if frozen { 0.0 } else if exposed { good.row().exposed_decay } else if good.row().edible { crate::tuning::colony::FOOD_SPOILAGE } else { 0.0 }
+}
+
 pub fn dist(c: Cell, b: &Building) -> usize {
     b.cells().map(|q| c.0.abs_diff(q.0) + c.1.abs_diff(q.1)).min().unwrap_or(usize::MAX)
 }
@@ -104,6 +108,16 @@ pub fn balance_move(sim: &SimState, pond: PondId, at: Option<BuildingId>, allow:
         if stores.len() < 2 {
             continue;
         }
+        for from in stores.iter().filter(|b| b.kind.row().exposed) {
+            if sim.buildings.stores.stock_of(from.id, g) - leaving_of(&moving, from.id, g) < 1.0 { continue; }
+            if let Some(to) = stores.iter().filter(|b| !b.kind.row().exposed && allow(from.id, b.id))
+                .filter(|b| sim.buildings.store_space(b.id, g) - incoming_of(&moving, b.id, g) >= 1.0)
+                .min_by_key(|b| (dist(from.pos, b), b.id)) {
+                return Some((from.id, to.id, g));
+            }
+        }
+        let stores: Vec<_> = stores.into_iter().filter(|b| !b.kind.row().exposed).collect();
+        if stores.len() < 2 { continue; }
         let cap = |b: &Building| b.kind.spec().capacity.max(1.0);
         let eff = |b: &Building| (sim.buildings.stores.stock_of(b.id, g) - leaving_of(&moving, b.id, g) + incoming_of(&moving, b.id, g)).max(0.0);
         let total: f32 = stores.iter().map(|b| eff(b)).sum();

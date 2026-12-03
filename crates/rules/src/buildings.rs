@@ -280,6 +280,7 @@ pub enum BuildError {
     TooClose,
     BlocksDoor,
     NeedsWater,
+    NeedsLand,
     TooDeep,
     Stores(StoresError),
     UnknownBuilding(BuildingId),
@@ -296,6 +297,7 @@ impl fmt::Display for BuildError {
             Self::TooClose => write!(f, "Leave a cell between buildings"),
             Self::BlocksDoor => write!(f, "Would block a home's door"),
             Self::NeedsWater => write!(f, "Must touch water"),
+            Self::NeedsLand => write!(f, "Place the ground stockpile on dry land"),
             Self::TooDeep => write!(f, "Water is too deep"),
             Self::Locked(k) => write!(f, "Needs a finished {} first", k.spec().name.to_lowercase()),
             Self::LockedPop(n) => write!(f, "Needs {n} beavers first"),
@@ -381,7 +383,7 @@ impl Buildings {
         if self.buildings.iter().any(|b| if kind.allows_buildings_inside() { b.cells().any(|c| cells.contains(&c)) } else { cells.iter().any(|&c| b.blocks_cell(c)) }) {
             return Err(BuildError::Blocked);
         }
-        let solid = |k: BuildingKind| !k.is_waterworks();
+        let solid = |k: BuildingKind| !k.is_waterworks() && !k.row().exposed;
         if solid(kind) && self.buildings.iter().filter(|b|solid(b.kind)).any(|b|
             b.cells().any(|p|cells.iter().any(|c|p.0.abs_diff(c.0).max(p.1.abs_diff(c.1))<=1))) {
             return Err(BuildError::TooClose);
@@ -419,6 +421,9 @@ impl Buildings {
         if kind.needs_water() && !cells.iter().any(|&(x, y)| terrain.wet(x, y)) {
             return Err(BuildError::NeedsWater);
         }
+        if kind.row().exposed && cells.iter().any(|&(x, y)| terrain.wet(x, y)) {
+            return Err(BuildError::NeedsLand);
+        }
         if solid(kind) && footprint_depth(kind, pos, |x, y| terrain.depth.get(x, y).copied().unwrap_or(0.0)) > MAX_BUILDING_DEPTH {
             return Err(BuildError::TooDeep);
         }
@@ -437,7 +442,8 @@ impl Buildings {
     ) -> Result<BuildingId, BuildError> {
         self.check_ground(kind, pos, terrain)?;
         let id = BuildingId(self.fresh_id());
-        let mut b = Building::new(id, kind, pos, Status::Site);
+        let instant = kind.spec().work == 0.0 && kind.spec().cost.is_empty();
+        let mut b = Building::new(id, kind, pos, if instant { Status::Complete } else { Status::Site });
         b.water_bound = kind.needs_water();
         self.buildings.push(b);
         Ok(id)

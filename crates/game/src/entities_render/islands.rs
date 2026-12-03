@@ -1,6 +1,8 @@
 use super::meshgen::{hex, mix, Mb, Rng};
-use super::models::{branch, col, leaf_palette, mud_lump, site_markers, stick, stick_c};
-use super::structures::{mud_mound, pebble_cairn, stick_crib};
+use super::models::{col, leaf_palette, mud_lump, site_markers, stick, stick_c};
+use super::structures::stick_crib;
+use super::goods::stored_heap;
+use sim::buildings::Good;
 use crate::palette;
 use bevy::prelude::*;
 use std::f32::consts::{PI, TAU};
@@ -8,10 +10,6 @@ use super::meshgen::v;
 
 fn after(f: f32, from: f32) -> f32 {
     ((f - from) / (1.0 - from)).clamp(0.0, 1.0)
-}
-
-fn fill_scale(fill: u8) -> f32 {
-    match fill { 0 => 0.0, 1 => 0.5, _ => 1.0 }
 }
 
 fn island(mb: &mut Mb, rx: f32, rz: f32, h: f32, f: f32, seed: u32, far: bool) {
@@ -78,8 +76,6 @@ pub fn cache_island(mb: &mut Mb, f: f32, sticks: u8, mud: u8, far: bool) {
     let h = 0.45;
     island(mb, 2.6, 1.9, h, f, 11, far);
     let g = after(f, 0.45);
-    let sf = fill_scale(sticks);
-    let mf = fill_scale(mud);
     for (i, x) in [-1.15f32, 1.15].into_iter().enumerate() {
         hood(mb, v(x, h, 0.55), 0.85, (g * 2.0 - i as f32).clamp(0.0, 1.0), &mut r, far);
     }
@@ -90,33 +86,18 @@ pub fn cache_island(mb: &mut Mb, f: f32, sticks: u8, mud: u8, far: bool) {
         for z in [-1.05f32, -0.1] {
             stick_c(mb, v(-1.95, h + 0.14, z), v(-0.3, h + 0.14, z), 0.085, col(palette::PEELED));
         }
-        if sticks > 0 {
-            stick_crib(mb, v(-1.12, h + 0.1, -0.58), (0.25 + 0.75 * sf) * g, &mut r);
-        }
-        if mud == 0 {
-            mud_lump(mb, v(1.12, h + 0.04, -0.58), 0.45 * g);
-        } else {
-            mud_mound(mb, v(1.12, h + 0.02, -0.58), 0.72 * (0.25 + 0.75 * mf) * g, &mut r);
-        }
+        stored_heap(mb, Good::of("Sticks"), sticks, v(-1.12, h + 0.1, -0.58), 1.4);
+        stored_heap(mb, Good::of("Mud"), mud, v(1.12, h + 0.02, -0.58), 1.4);
     }
     if f < 1.0 && !far {
         site_markers(mb, 3.3, 2.6, 0.0);
     }
 }
 
-pub fn feed_pile(mb: &mut Mb, f: f32, fill: u8, season: u8, far: bool) {
+pub fn feed_pile(mb: &mut Mb, f: f32, fill: u8, far: bool) {
     let mut r = Rng(22);
     mb.ellipsoid_g(v(0.0, -0.1, 0.0), v(1.6, 0.25 + 0.1 * f, 1.3), col(palette::MUD_WET), col(palette::DAM_MUD), if far { 8 } else { 12 }, 5);
-    let (la, lb) = leaf_palette(season);
-    let leaf = |k: usize| match k % 3 { 0 => la, 1 => mix(la, hex(0xB59A3C), 0.35), _ => lb };
-    let fl = if f >= 1.0 { 0.35 + 0.65 * fill_scale(fill) } else { f };
-    let n = ((if far { 4.0 } else { 8.0 }) + (if far { 8.0 } else { 32.0 }) * fl) as usize;
-    for i in 0..n {
-        let a = i as f32 * 2.399 + r.range(-0.2, 0.2);
-        let butt = v(a.cos() * 0.5, -0.3, a.sin() * 0.45);
-        let dir = v(a.cos() * 0.8, r.range(0.7, 1.5), a.sin() * 0.8).normalize();
-        branch(mb, butt, butt + dir * r.range(1.3, 2.3) * (0.55 + 0.45 * fl), 0.06, leaf(i), 100 + i as u32);
-    }
+    stored_heap(mb, Good::food(), fill, v(0.0, 0.18, 0.0), 2.0);
     if !far {
         for i in 0..(8.0 * f) as usize {
             let a = i as f32 * TAU / 8.0;
@@ -133,11 +114,6 @@ pub fn stone_cache(mb: &mut Mb, f: f32, fill: u8, far: bool) {
     let mut r = Rng(33);
     let h = 0.4;
     island(mb, 1.6, 1.4, h, f, 33, far);
-    let fl = if f >= 1.0 { 0.25 + 0.75 * fill_scale(fill) } else { after(f, 0.5) };
-    if far {
-        mb.ellipsoid_g(v(0.0, h + 0.12 + 0.3 * fl, 0.0), v(1.15, 0.22 + 0.42 * fl, 0.98), hex(0x888684), hex(0xDAD6CE), 8, 4);
-        return;
-    }
     for ring in 0..2 {
         if f < 0.35 + 0.25 * ring as f32 {
             break;
@@ -150,9 +126,7 @@ pub fn stone_cache(mb: &mut Mb, f: f32, fill: u8, far: bool) {
             mb.ellipsoid_g(v(a.cos() * 1.02, h + s * 0.45 + ring as f32 * 0.22, a.sin() * 0.88), v(s * 1.3, s * 0.7, s), mix(c, hex(0x302C28), 0.32), c, 7, 4);
         }
     }
-    if fl > 0.1 {
-        pebble_cairn(mb, v(0.0, h, 0.0), 0.95 * fl, &mut r);
-    }
+    stored_heap(mb, Good::of("Pebbles"), fill, v(0.0, h, 0.0), 1.8);
     if f >= 1.0 {
         for i in 0..10 {
             let a = i as f32 * TAU / 10.0 + 0.3;

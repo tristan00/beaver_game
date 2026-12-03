@@ -298,8 +298,11 @@ impl Colony {
         slot_jobs: &HashMap<BeaverId, (Job, bool)>,
     ) {
         self.time_days += dt as f64;
-        if self.beavers.is_empty() { return; }
         let sky = self.sky.at(self.time_days);
+        if self.beavers.is_empty() {
+            Self::decay_stores(dt, sky.ground_frozen(), buildings, ponds);
+            return;
+        }
         let cold = crate::weather::cold(sky.feels_c);
         let has_lodge = buildings.buildings.iter().any(|b| b.kind.is_home() && b.is_complete());
         self.holed_up = has_lodge && (sky.bitter() || (self.holed_up && sky.feels_c <= crate::weather::COME_OUT_FEELS_C));
@@ -435,11 +438,19 @@ impl Colony {
             b.mood += (mood_target(b) - b.mood) * (MOOD_RATE * dt).min(1.0);
             b.low_mood_days = if b.mood < LOW_MOOD_BELOW { b.low_mood_days + dt } else { 0.0 };
         }
-        if !ground_frozen {
-            for (owner, amt) in stores.inventory.owners_of(food) {
-                let spoiled = (amt * FOOD_SPOILAGE * dt).min(amt);
+        Self::decay_stores(dt, ground_frozen, buildings, ponds);
+    }
+
+    fn decay_stores(dt: f32, ground_frozen: bool, buildings: &mut Buildings, ponds: &crate::ponds::Ponds) {
+        if ground_frozen { return; }
+        let (blds, stores) = (&buildings.buildings, &mut buildings.stores);
+        for good in Good::all() {
+            for (owner, amt) in stores.inventory.owners_of(good) {
+                let exposed = blds.iter().any(|b| b.id == owner && b.kind.row().exposed);
+                let rate = crate::stock::decay_rate(good, exposed, ground_frozen);
+                let spoiled = amt * (1.0 - (-rate * dt).exp());
                 if spoiled > 0.0 {
-                    stores.withdraw_from_for(owner, ponds.building_pond_of(owner), food, spoiled, Use::Spoiled);
+                    stores.withdraw_from_for(owner, ponds.building_pond_of(owner), good, spoiled, Use::Spoiled);
                 }
             }
         }

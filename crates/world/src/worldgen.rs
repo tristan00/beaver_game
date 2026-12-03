@@ -548,7 +548,7 @@ pub fn from_heights(seed: u64, size: usize, mut raw: Vec<f32>, map: &RealMap) ->
     cfg.climate = map.climate;
     cfg.seed = seed;
     cfg.start_day = 90.0;
-    cfg.morph_scale = 0.08;
+    cfg.morph_scale = 1.0;
     cfg.enable_weather = true;
     cfg.enable_groundwater = true;
     cfg.enable_erosion = true;

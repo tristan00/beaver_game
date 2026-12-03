@@ -152,16 +152,6 @@ pub(super) fn mud_lump(mb: &mut Mb, c: Vec3, s: f32) {
     mb.ellipsoid_g(c, v(0.55 * s, 0.26 * s, 0.45 * s), col(palette::MUD_DARK), hex(0x77573a), 8, 5);
 }
 
-pub(super) fn branch(mb: &mut Mb, a: Vec3, b: Vec3, r: f32, leaf: [f32; 3], seed: u32) {
-    let mut rng = Rng(seed);
-    stick(mb, a, b, r, rng.next());
-    for k in 0..3 {
-        let p = a.lerp(b, 0.45 + 0.22 * k as f32) + v(rng.range(-0.1, 0.1), 0.08, rng.range(-0.1, 0.1));
-        let s = rng.range(0.18, 0.28);
-        mb.ellipsoid_g(p, v(s, s * 0.6, s), mix(leaf, hex(pack(palette::INK)), 0.25), mix(leaf, col(palette::LEAF_LIGHT), 0.5), 7, 4);
-    }
-}
-
 pub fn season_band(phase: f32) -> u8 {
     if crate::seasonal::snow(phase) > 0.35 { 2 } else if crate::seasonal::autumn(phase) > 0.35 { 1 } else { 0 }
 }
@@ -197,22 +187,23 @@ pub fn footing_of(kind: BuildingKind) -> Option<structures::Footing> {
     })
 }
 
-pub fn struct_mesh(kind: BuildingKind, stage: u8, look_bits: u8, far: bool) -> Mesh {
+pub fn struct_mesh(kind: BuildingKind, stage: u8, look_bits: u32, far: bool) -> Mesh {
     let mut mb = Mb::new();
     let dry = stage == DRY_STAGE;
     let f = if dry { 1.0 } else { stage.min(STAGES) as f32 / STAGES as f32 };
-    let season = look_bits & 3;
-    let fill = if stage == STAGES { ((look_bits >> 2) & 3).min(2) } else if dry { 1 } else { 0 };
-    let fill2 = if stage == STAGES { ((look_bits >> 4) & 3).min(2) } else { 0 };
+    let season = (look_bits & 3) as u8;
+    let stock = if stage == STAGES || dry { look_bits } else { 0 };
+    let count = |key| super::goods::stored_count(stock, sim::buildings::Good::of(key));
     match kind.row().model.as_str() {
+        "stockpile" => super::goods::stockpile(&mut mb, look_bits),
         "lodge" => lodge(&mut mb, f, season, far),
-        "cache_island" => islands::cache_island(&mut mb, f, fill, fill2, far),
-        "feed_pile" => islands::feed_pile(&mut mb, f, fill, season, far),
-        "stone_cache" => islands::stone_cache(&mut mb, f, fill, far),
+        "cache_island" => islands::cache_island(&mut mb, f, count("Sticks"), count("Mud"), far),
+        "feed_pile" => islands::feed_pile(&mut mb, f, count("Food"), far),
+        "stone_cache" => islands::stone_cache(&mut mb, f, count("Pebbles"), far),
         "haul_island" => islands::haul_island(&mut mb, f, far),
         "watch_mound" => islands::watch_mound(&mut mb, f, far),
         "seedbed" => islands::seedbed(&mut mb, f, season, far),
-        "raft_landing" => structures::raft_landing(&mut mb, f, fill, fill2, season, far),
+        "raft_landing" => structures::raft_landing(&mut mb, f, stock, far),
         m => panic!("building {}: no model {m}", kind.key()),
     }
     if let Some(fo) = footing_of(kind) {
@@ -370,154 +361,4 @@ fn lodge(mb: &mut Mb, f: f32, season: u8, far: bool) {
     }
 }
 
-pub fn load_mesh(good: sim::buildings::Good) -> Mesh {
-    let mut mb = Mb::new();
-    match good.row().model.as_str() {
-        "sticks" => {
-            for (i, dy) in [-0.03f32, 0.03, 0.09].iter().enumerate() {
-                let k = i as f32 - 1.0;
-                stick(&mut mb, v(-0.52, -0.02 + dy, 0.06 + k * 0.045), v(0.52, 0.01 + dy, 0.06 - k * 0.055), 0.032, 0.3 + 0.3 * i as f32);
-            }
-            mb.ellipsoid(v(0.46, 0.08, 0.03), v(0.085, 0.025, 0.05), col(palette::LEAF_LIGHT));
-            mb.ellipsoid(v(-0.46, 0.08, 0.09), v(0.085, 0.025, 0.05), col(palette::LEAF));
-        }
-        "mud" => {
-            mb.ellipsoid_g(v(0.0, -0.02, 0.02), v(0.2, 0.15, 0.17), col(palette::MUD_DARK), hex(0x80603f), 8, 5);
-        }
-        "pebbles" => {
-            mb.ellipsoid_g(v(0.0, -0.02, 0.02), v(0.18, 0.13, 0.15), hex(0x66666b), hex(0xb5b3ae), 7, 5);
-        }
-        "food" => {
-            let (stem, bark) = (hex(0x52742C), col(palette::BARK));
-            let (la, lb) = (col(palette::LEAF), col(palette::LEAF_LIGHT));
-            let (berry, bloom) = (hex(0xD84C68), hex(0xF294A8));
-            stick_c(&mut mb, v(-0.30, -0.02, 0.05), v(0.28, 0.05, 0.08), 0.020, bark);
-            stick_c(&mut mb, v(-0.26, 0.03, 0.08), v(0.30, -0.01, 0.05), 0.017, stem);
-            for (pos, rot, sc, hi) in [
-                (v(-0.24, 0.03, 0.09), Quat::from_euler(EulerRot::YXZ, 0.55, 0.25, 0.35), v(0.09, 0.022, 0.052), 0.15f32),
-                (v(-0.12, 0.07, 0.08), Quat::from_euler(EulerRot::YXZ, -0.40, -0.15, 0.25), v(0.085, 0.020, 0.048), 0.55),
-                (v(0.06, 0.07, 0.10), Quat::from_euler(EulerRot::YXZ, 0.35, -0.22, -0.20), v(0.095, 0.022, 0.052), 0.80),
-                (v(0.22, 0.04, 0.08), Quat::from_euler(EulerRot::YXZ, -0.55, 0.20, -0.35), v(0.088, 0.020, 0.046), 0.35),
-                (v(0.15, -0.02, 0.09), Quat::from_euler(EulerRot::YXZ, 0.25, 0.35, -0.25), v(0.075, 0.018, 0.042), 0.65),
-                (v(-0.18, -0.03, 0.07), Quat::from_euler(EulerRot::YXZ, -0.30, 0.30, 0.25), v(0.075, 0.018, 0.042), 0.25),
-            ] {
-                mb.ellipsoid_r(pos, sc, rot, mix(la, lb, hi));
-            }
-            for (pos, rad, c) in [
-                (v(-0.26, 0.06, 0.10), 0.032f32, berry),
-                (v(0.24, 0.07, 0.09), 0.034, berry),
-                (v(0.02, 0.09, 0.11), 0.028, bloom),
-            ] {
-                mb.ellipsoid_g(pos, Vec3::splat(rad), mix(c, hex(0x6E1E32), 0.35), c, 6, 4);
-            }
-        }
-        m => panic!("good {}: no model {m}", good.key()),
-    }
-    mb.build()
-}
-
-pub fn paw_load_mesh(good: sim::buildings::Good) -> Mesh {
-    let mut mb = Mb::new();
-    match good.row().model.as_str() {
-        "sticks" => {
-            for k in 0..3 {
-                let y = k as f32 * 0.07 - 0.07;
-                stick(&mut mb, v(-0.45, y, 0.0), v(0.45, y + 0.03, 0.02 * k as f32), 0.04, 0.3 * k as f32);
-            }
-        }
-        "mud" => {
-            let s0 = mb.len();
-            mb.ellipsoid_g(v(0.0, 0.0, 0.0), v(0.26, 0.21, 0.22), col(palette::MUD_WET), col(palette::DAM_MUD), 10, 6);
-            mb.displace(s0, |p| p * (1.0 + 0.09 * (p.x * 16.0).sin() * (p.z * 14.0).cos() + 0.06 * (p.y * 19.0).sin()));
-            mb.renormal(s0);
-            mb.ellipsoid(v(0.09, 0.11, 0.06), v(0.09, 0.06, 0.075), hex(0x5e452e));
-        }
-        "pebbles" => {
-            let mut r = Rng(831);
-            for (pos, rad, yaw) in [
-                (v(0.0, -0.02, 0.0), v(0.16, 0.11, 0.13), 0.3f32),
-                (v(-0.12, 0.06, 0.04), v(0.12, 0.09, 0.10), 1.4),
-                (v(0.11, 0.07, -0.02), v(0.13, 0.085, 0.11), 2.5),
-                (v(0.01, 0.12, 0.04), v(0.10, 0.075, 0.09), 0.9),
-            ] {
-                let c = super::rocks::pebble_colour(&mut r, false);
-                mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), pos) * Mat4::from_scale(rad), 7, 4, mix(c, hex(0x2E2A26), 0.3), c);
-            }
-        }
-        "food" => {
-            let (stem, bark) = (hex(0x4F722A), col(palette::BARK));
-            let (la, lb) = (col(palette::LEAF), col(palette::LEAF_LIGHT));
-            let (berry, bloom, cream) = (hex(0xD84866), hex(0xEE8CA0), hex(0xECE4B4));
-            for (a, b, rad, c) in [
-                (v(-0.28, -0.07, -0.03), v(0.27, 0.08, 0.06), 0.024f32, bark),
-                (v(-0.24, 0.04, 0.05), v(0.26, -0.04, -0.02), 0.021, stem),
-                (v(-0.16, -0.10, 0.04), v(0.18, 0.15, 0.11), 0.019, stem),
-                (v(0.15, -0.09, 0.03), v(-0.18, 0.16, 0.09), 0.019, bark),
-                (v(-0.04, -0.11, -0.01), v(0.05, 0.19, 0.08), 0.018, stem),
-            ] {
-                stick_c(&mut mb, a, b, rad, c);
-            }
-            for (pos, sc, rot, k) in [
-                (v(-0.22, 0.05, 0.08), v(0.105, 0.028, 0.062), Quat::from_euler(EulerRot::YXZ, 0.55, 0.28, 0.42), 0.25f32),
-                (v(0.23, 0.07, 0.07), v(0.105, 0.028, 0.060), Quat::from_euler(EulerRot::YXZ, -0.52, 0.22, -0.38), 0.65),
-                (v(-0.14, 0.14, 0.09), v(0.095, 0.026, 0.055), Quat::from_euler(EulerRot::YXZ, 0.32, -0.34, 0.30), 0.82),
-                (v(0.14, 0.15, 0.09), v(0.095, 0.026, 0.055), Quat::from_euler(EulerRot::YXZ, -0.36, -0.30, -0.28), 0.45),
-                (v(0.0, 0.16, 0.11), v(0.090, 0.025, 0.054), Quat::from_euler(EulerRot::YXZ, 0.10, -0.45, 0.08), 0.90),
-                (v(-0.18, -0.04, 0.10), v(0.085, 0.024, 0.050), Quat::from_euler(EulerRot::YXZ, 0.70, 0.35, 0.22), 0.15),
-                (v(0.17, -0.03, 0.09), v(0.085, 0.024, 0.050), Quat::from_euler(EulerRot::YXZ, -0.68, 0.32, -0.20), 0.55),
-                (v(0.01, 0.04, 0.12), v(0.095, 0.028, 0.058), Quat::from_euler(EulerRot::YXZ, -0.15, 0.18, 0.12), 0.40),
-            ] {
-                mb.ellipsoid_r(pos, sc, rot, mix(la, lb, k));
-            }
-            for (pos, rad, c) in [
-                (v(-0.16, 0.17, 0.11), 0.040f32, berry),
-                (v(-0.11, 0.13, 0.13), 0.032, bloom),
-                (v(0.16, 0.16, 0.11), 0.038, berry),
-                (v(0.04, 0.20, 0.10), 0.036, cream),
-                (v(-0.02, 0.09, 0.14), 0.034, berry),
-            ] {
-                mb.ellipsoid_g(pos, Vec3::splat(rad), mix(c, hex(0x6C1E30), 0.35), c, 6, 4);
-            }
-        }
-        m => panic!("good {}: no model {m}", good.key()),
-    }
-    mb.build()
-}
-
-pub fn heap_mesh(good: sim::buildings::Good) -> Mesh {
-    let mut mb = Mb::new();
-    match good.row().model.as_str() {
-        "sticks" => stick_pile(&mut mb, v(0.0, 0.0, 0.0), 0.4, 7, 11),
-        "mud" => {
-            for (x, z, r, h) in [(0.0f32, 0.0f32, 0.42f32, 0.2f32), (0.3, 0.22, 0.25, 0.14), (-0.28, 0.18, 0.22, 0.12)] {
-                mb.ellipsoid_g(v(x, 0.0, z), v(r, h, r * 0.85), col(palette::MUD_DARK), hex(0x80603f), 9, 5);
-            }
-        }
-        "pebbles" => {
-            let mut r = Rng(649);
-            for (k, (x, z)) in [(0.0f32, 0.0f32), (0.22, 0.12), (-0.2, 0.15), (0.05, -0.22), (-0.15, -0.12), (0.18, -0.12), (-0.06, 0.2)].into_iter().enumerate() {
-                let rad = 0.13 + 0.03 * (k % 2) as f32;
-                let c = super::rocks::pebble_colour(&mut r, false);
-                mb.ellipsoid_m(Mat4::from_rotation_translation(Quat::from_rotation_y(r.range(0.0, TAU)), v(x, rad * 0.55, z)) * Mat4::from_scale(v(rad * 1.15, rad * 0.7, rad * 0.9)), 7, 4, mix(c, hex(0x2E2A26), 0.32), c);
-            }
-        }
-        "food" => {
-            let mut r = Rng(77);
-            for k in 0..5 {
-                let a = k as f32 * 0.62 + r.range(-0.35, 0.35);
-                let len = r.range(0.28, 0.42);
-                let (dx, dz) = (len * a.cos(), len * a.sin());
-                let (ox, oz) = (r.range(-0.1, 0.1), r.range(-0.1, 0.1));
-                let y = 0.04 + 0.032 * k as f32;
-                let c = mix(col(palette::BARK_DARK), col(palette::BARK), r.next());
-                stick_c(&mut mb, v(ox - dx, y, oz - dz), v(ox + dx, y + r.range(-0.02, 0.05), oz + dz), r.range(0.024, 0.034), c);
-            }
-            let dark = mix(col(palette::LEAF), col(palette::BARK_DARK), 0.28);
-            for (x, z, y, k) in [(0.02f32, 0.01f32, 0.17f32, 1.0f32), (0.16, 0.06, 0.12, 0.78), (-0.15, 0.09, 0.11, 0.82), (0.04, -0.14, 0.11, 0.74), (-0.07, -0.06, 0.22, 0.62), (0.11, -0.08, 0.16, 0.58)] {
-                mb.ellipsoid_g(v(x, y, z), v(0.17 * k, 0.095 * k, 0.14 * k), dark, col(palette::LEAF_LIGHT), 7, 5);
-            }
-        }
-        m => panic!("good {}: no model {m}", good.key()),
-    }
-    mb.build()
-}
+pub use super::goods::{load_mesh, heap_mesh};

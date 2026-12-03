@@ -4,8 +4,9 @@ mod construction;
 pub use command::{Command, DamGrowth};
 pub use canals::CanalGrowth;
 pub use gates::GateSetting;
+pub use ponds::PondDirective;
 
-pub use world::{calendar, content, fog, grid, maps, plants, trees, tuning, water, weather, worldgen};
+pub use world::{calendar, content, env, fog, grid, maps, plants, trees, tuning, water, weather, worldgen};
 pub use agent_state as agents;
 pub use predator_state as predators;
 pub use wildlife_state as wildlife;
@@ -32,6 +33,7 @@ pub mod maintenance;
 pub mod names;
 pub mod nav;
 pub mod piles;
+pub mod pond_ai;
 pub mod ponds;
 pub mod predator_state;
 pub mod raft_landing;
@@ -205,7 +207,7 @@ impl SimState {
         let new_day = day > (self.time_days - dt_days as f64).floor();
         fields::step(self, dt_days, new_day);
         let growth = self.water.sky.vegetation_growth(self.time_days - dt_days as f64 * 0.5);
-        self.resources.step(dt_days, growth, &self.fields).expect("dt validated above");
+        self.resources.step(dt_days, growth, &self.fields, &self.water).expect("dt validated above");
         forestry::step(self, dt_days);
         if new_day {
             wetland::seed_water_plants(self);
@@ -221,6 +223,9 @@ impl SimState {
         dams::step(self);
         canals::step(self);
         raft_landing::step(self);
+        if new_day {
+            pond_ai::step(self);
+        }
         self.explore();
         self.society.step_expired(self.time_days, &mut self.colony, &self.buildings);
         if self.society.should_ask(dt_days, self.time_days, &self.colony) {

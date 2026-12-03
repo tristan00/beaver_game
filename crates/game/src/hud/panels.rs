@@ -69,6 +69,11 @@ pub(super) fn staple(g: Good) -> bool {
     g.row().edible || BuildingKind::all().any(|k| k.spec().cost.iter().any(|c| c.0 == g))
 }
 
+pub(super) fn storage_decay(s: &sim::SimState, kind: BuildingKind, good: Good) -> String {
+    let rate = sim::stock::decay_rate(good, kind.row().exposed, s.water.sky.at(s.time_days).ground_frozen());
+    format!("{:.1}%/d", rate * 100.0)
+}
+
 fn qty_str(have: f32, cap: f32) -> String {
     if cap < 0.5 { format!("{}", have.round() as i64) } else { format!("{}/{}", have.round() as i64, cap.round() as i64) }
 }
@@ -81,12 +86,12 @@ pub fn pond_good_tip(s: &sim::SimState, pid: sim::ponds::PondId, g: Good) -> Tip
     let mut t = Tip::titled(Some((good_icon(g), good_color(g))), title).with_value(format!("{}/{}", total.round() as i64, cap.round() as i64));
     if ground >= 0.5 { t.push(TipLine::new("On the ground", num(ground))); }
     if cap <= 0.0 {
-        let hint = BuildingKind::store_for(g).map_or_else(|| "Build a store".into(), |k| format!("Build a {}", k.name().to_lowercase()));
+        let hint = "Mark a free ground stockpile (U)";
         t.push(TipLine::new(if pid.dam().is_some() { "No storage in pond" } else { "No storage" }, hint).icon(Icon::Warn, BAD).color(BAD));
     }
-    if g == Good::food() {
-        let rate = sim::hud::food_spoilage(s);
-        t.push(TipLine::new("Spoils", if rate <= 0.0 { "Frozen (0%/d)".into() } else { format!("{:.1}%/d", rate * 100.0) }));
+    if g.row().edible || g.row().exposed_decay > 0.0 {
+        let rate = sim::hud::stored_decay(s, Some(pid), g);
+        t.push(TipLine::new("Decay rate", format!("{:.1}%/d", rate * 100.0)));
     }
     if !s.ledger.has_data() {
         t.push(TipLine::new("Per day", "-"));
@@ -129,12 +134,12 @@ pub fn good_tip(s: &sim::SimState, g: Good) -> Tip {
     let mut t = Tip::titled(Some((good_icon(g), good_color(g))), g.name()).with_value(format!("{}/{}", total.round() as i64, st.capacity(g).round() as i64));
     if ground >= 0.5 { t.push(TipLine::new("On the ground", num(ground))); }
     if st.capacity(g) <= 0.0 {
-        let hint = BuildingKind::store_for(g).map_or_else(|| "Build a store".into(), |k| format!("Build a {}", k.name().to_lowercase()));
+        let hint = "Mark a free ground stockpile (U)";
         t.push(TipLine::new("No place to store goods", hint).icon(Icon::Warn, BAD).color(BAD));
     }
-    if g == Good::food() {
-        let rate = sim::hud::food_spoilage(s);
-        t.push(TipLine::new("Spoils", if rate <= 0.0 { "Frozen (0%/d)".into() } else { format!("{:.1}%/d", rate * 100.0) }));
+    if g.row().edible || g.row().exposed_decay > 0.0 {
+        let rate = sim::hud::stored_decay(s, None, g);
+        t.push(TipLine::new("Decay rate", format!("{:.1}%/d", rate * 100.0)));
     }
     if !s.ledger.has_data() {
         t.push(TipLine::new("Per day", "-"));
@@ -673,7 +678,13 @@ fn item_tip(kind: BuildingKind) -> Tip {
     let cost = if kind.is_dam() { build_logic::path_cost(kind, 1) } else { spec.cost.to_vec() };
     for (g, a) in cost { t.push(TipLine::new(g.name(), num(a)).icon(good_icon(g), good_color(g)).sub()); }
     if kind.is_canal() {
-        if let Some(g) = sim::canals::spoil_good() { t.push(TipLine::new(g.name(), "+").icon(good_icon(g), good_color(g)).color(GOOD).sub()); }
+        if let Some(g) = sim::canals::spoil_good() {
+            if kind.excavation().is_some_and(|e| e.raise) {
+                t.push(TipLine::new(g.name(), format!("{} / step", num(sim::canals::FILL_MUD_PER_STEP))).icon(good_icon(g), good_color(g)).sub());
+            } else {
+                t.push(TipLine::new(g.name(), "+").icon(good_icon(g), good_color(g)).color(GOOD).sub());
+            }
+        }
     }
     t
 }
@@ -698,6 +709,7 @@ pub fn bottom(c: &Ctx) -> Vec<VNode> {
         let (icon, label) = match o {
             super::Opening::Gate => (Icon::Lock, "Place gate"),
             super::Opening::Lock => (Icon::LockGates, "Place lock"),
+            super::Opening::Switch => (Icon::Push, "Place switch"),
         };
         out.push(bar(76.0, |u| {
             u.icon(icon, 18.0, ACCENT);
@@ -832,7 +844,7 @@ pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
                 Ok(()) => {
                     v.skin(Skin::Plate);
                     ui.icon(Icon::Check, 14.0, GOOD);
-                    ui.bold(match o { super::Opening::Gate => "Place gate", super::Opening::Lock => "Place lock" }, 12.0, INK);
+                    ui.bold(match o { super::Opening::Gate => "Place gate", super::Opening::Lock => "Place lock", super::Opening::Switch => "Place switch" }, 12.0, INK);
                 }
                 Err(why) => {
                     v.skin(Skin::PlateBad);
@@ -988,10 +1000,12 @@ pub fn status_line(s: &sim::SimState, id: BuildingId) -> Option<(Option<Icon>, S
             else { (Some(Icon::Drop), "Holding".into(), vec![], GOOD) });
     }
     if let Some(k) = b.canal.as_deref() {
+        let raise = b.kind.excavation().is_some_and(|e| e.raise);
         let work = sim::canals::has_work_for(s, id, false);
         let wet = k.status.as_ref().is_some_and(|st| st.wet > 0);
         let wet_word = if b.kind.is_pond_excavation() { "Holding" } else { "Flowing" };
-        return Some(if work { (Some(Icon::Hammer), "Digging".into(), vec![], GOOD) }
+        return Some(if work { (Some(Icon::Hammer), if raise { "Raising" } else { "Digging" }.into(), vec![], GOOD) }
+            else if raise { (Some(Icon::Rise), "Raised".into(), vec![], GOOD) }
             else if wet { (Some(Icon::Drop), wet_word.into(), vec![], GOOD) }
             else { (Some(Icon::Drop), "Dry".into(), vec![], WARN) });
     }

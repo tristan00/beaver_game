@@ -138,6 +138,11 @@ pub fn ordered_f32(v: f32) -> u32 {
 pub const SHOW_MIN_M: f32 = 0.003;
 pub const LONE_FILM_M: f32 = 0.02;
 pub const DAM_FILM_M: f32 = 0.12;
+pub const SWITCH_N: u8 = 1 << 0;
+pub const SWITCH_E: u8 = 1 << 1;
+pub const SWITCH_S: u8 = 1 << 2;
+pub const SWITCH_W: u8 = 1 << 3;
+pub const SWITCH_ALL: u8 = SWITCH_N | SWITCH_E | SWITCH_S | SWITCH_W;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Water {
@@ -170,6 +175,8 @@ pub struct Water {
     dam_cells: Vec<u32>,
     #[serde(default)]
     env_dam_z: Vec<f32>,
+    #[serde(default)]
+    pub switches: std::collections::BTreeMap<Cell, (u8, f32)>,
     pub ice_any: bool,
     since_ice: f64,
     hyd_accum: f32,
@@ -222,6 +229,7 @@ impl Clone for Water {
             base_inflows: self.base_inflows.clone(),
             dam_cells: self.dam_cells.clone(),
             env_dam_z: self.env_dam_z.clone(),
+            switches: self.switches.clone(),
             ice_any: self.ice_any,
             since_ice: self.since_ice,
             hyd_accum: self.hyd_accum,
@@ -268,6 +276,7 @@ impl Clone for Water {
         self.base_inflows.clone_from(&src.base_inflows);
         self.dam_cells.clone_from(&src.dam_cells);
         self.env_dam_z.clone_from(&src.env_dam_z);
+        self.switches.clone_from(&src.switches);
         self.ice_any = src.ice_any;
         self.since_ice = src.since_ice;
         self.hyd_accum = src.hyd_accum;
@@ -376,6 +385,7 @@ impl Water {
             base_inflows,
             dam_cells: Vec::new(),
             env_dam_z: vec![0.0; nn],
+            switches: std::collections::BTreeMap::new(),
             ice_any: false,
             since_ice: 0.0,
             hyd_accum: 0.0,
@@ -411,7 +421,7 @@ impl Water {
                 cfg.climate = world.climate;
                 cfg.seed = world.seed;
                 cfg.start_day = 90.0;
-                cfg.morph_scale = 0.08;
+                cfg.morph_scale = 1.0;
                 cfg.threads = std::thread::available_parallelism().map(|t| t.get().clamp(2, 4)).unwrap_or(2);
                 let mut e = EnvWorld::from_dem(n, n, world.height.as_slice(), cfg);
                 e.set_all_borders(BorderCondition::Open);
@@ -513,11 +523,91 @@ impl Water {
         }
     }
 
-    fn clear_face_controls_around(&mut self, x: usize, y: usize) {
+    fn sync_faces_around(&mut self, cell: Cell) {
         let open = FaceControl::open(self.cell_m);
-        for dir in [FaceDir::East, FaceDir::West, FaceDir::South, FaceDir::North] {
-            self.env.set_face_control(x, y, dir, open);
+        let n = self.n;
+        let mine = self.switches.get(&cell).copied();
+        let dirs = [
+            (SWITCH_N, SWITCH_S, FaceDir::North, (0isize, -1isize)),
+            (SWITCH_E, SWITCH_W, FaceDir::East, (1, 0)),
+            (SWITCH_S, SWITCH_N, FaceDir::South, (0, 1)),
+            (SWITCH_W, SWITCH_E, FaceDir::West, (-1, 0)),
+        ];
+        for (bit_a, bit_b, dir, (dx, dy)) in dirs {
+            let mut fc = open;
+            let mut crest = f32::NEG_INFINITY;
+            if let Some((m, z)) = mine && m & bit_a != 0 {
+                crest = crest.max(z);
+            }
+            let (nx, ny) = (cell.0 as isize + dx, cell.1 as isize + dy);
+            if nx >= 0 && ny >= 0 && (nx as usize) < n && (ny as usize) < n {
+                if let Some((m, z)) = self.switches.get(&(nx as usize, ny as usize)).copied() && m & bit_b != 0 {
+                    crest = crest.max(z);
+                }
+            }
+            if crest.is_finite() {
+                fc.crest_z = crest;
+                fc.aperture = 0.0;
+            }
+            self.env.set_face_control(cell.0, cell.1, dir, fc);
         }
+    }
+
+    pub fn set_switch(&mut self, cell: Cell, blocked_mask: u8, top_z: f32) -> Result<(), WaterError> {
+        let _ = self.check(cell.0, cell.1)?;
+        let mask = blocked_mask & SWITCH_ALL;
+        if !top_z.is_finite() {
+            return Err(WaterError::InvalidValue { what: "switch crest", value: top_z });
+        }
+        self.switches.insert(cell, (mask, top_z));
+        self.sync_faces_around(cell);
+        self.revision = self.revision.wrapping_add(1);
+        self.nav_revision = self.nav_revision.wrapping_add(1);
+        self.topology_revision = self.topology_revision.wrapping_add(1);
+        self.topology_dirty = true;
+        Ok(())
+    }
+
+    pub fn clear_switch(&mut self, cell: Cell) -> Result<(), WaterError> {
+        let _ = self.check(cell.0, cell.1)?;
+        if self.switches.remove(&cell).is_some() {
+            self.sync_faces_around(cell);
+            self.revision = self.revision.wrapping_add(1);
+            self.nav_revision = self.nav_revision.wrapping_add(1);
+            self.topology_revision = self.topology_revision.wrapping_add(1);
+            self.topology_dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn sync_switches(&mut self) {
+        let items: Vec<Cell> = self.switches.keys().copied().collect();
+        for c in items {
+            self.sync_faces_around(c);
+        }
+    }
+
+    pub fn switch_mask(&self, cell: Cell) -> u8 {
+        self.switches.get(&cell).map_or(0, |&(m, _)| m)
+    }
+
+    pub fn face_blocked(&self, a: Cell, b: Cell) -> bool {
+        if self.switches.is_empty() {
+            return false;
+        }
+        let dx = b.0 as isize - a.0 as isize;
+        let dy = b.1 as isize - a.1 as isize;
+        if dx.abs() + dy.abs() != 1 {
+            return false;
+        }
+        let (ba, bb) = match (dx, dy) {
+            (0, -1) => (SWITCH_N, SWITCH_S),
+            (1, 0) => (SWITCH_E, SWITCH_W),
+            (0, 1) => (SWITCH_S, SWITCH_N),
+            (-1, 0) => (SWITCH_W, SWITCH_E),
+            _ => return false,
+        };
+        (self.switch_mask(a) & ba != 0) || (self.switch_mask(b) & bb != 0)
     }
 
     fn apply_dam_z(&mut self, i: usize, new_h: f32) {
@@ -526,12 +616,11 @@ impl Water {
         let dh = new_h - old_h;
         let x = i % self.n;
         let y = i / self.n;
-        self.clear_face_controls_around(x, y);
+        self.sync_faces_around((x, y));
         if dh.abs() <= 1.0e-6 {
             return;
         }
-        self.env.strata.bedrock[i] += dh;
-        self.env.strata.recompute_z(i);
+        self.env.shift_bedrock(x, y, dh);
         self.env_dam_z[i] = new_h;
         self.env.water.surface_mod[i].root_binding = if new_h > 0.0 { 100.0 } else { 1.0 };
         if dh > 0.0 {
@@ -624,7 +713,8 @@ impl Water {
 
     pub fn clear_structure(&mut self, cell: Cell) -> Result<(), WaterError> {
         let i = self.check(cell.0, cell.1)?;
-        if self.dam_height.as_slice()[i] <= 0.0 && !self.gate.as_slice()[i] {
+        let had_switch = self.switches.remove(&cell).is_some();
+        if self.dam_height.as_slice()[i] <= 0.0 && !self.gate.as_slice()[i] && !had_switch {
             return Ok(());
         }
         self.dam_height[i] = 0.0;
@@ -737,10 +827,10 @@ impl Water {
                 for k in 0..4 {
                     total[k] += got[k];
                 }
-                if self.env.strata.z[i] > target_z {
-                    self.env.strata.bedrock[i] = (self.env.strata.bedrock[i] - (self.env.strata.z[i] - target_z)).max(-50.0);
-                    self.env.strata.recompute_z(i);
-                }
+                self.env.lower_bedrock_to(x, y, target_z);
+            }
+            if self.dam_height.as_slice()[i] <= 0.0 && self.env.water.surface_mod[i].root_binding < 4.0 {
+                self.env.water.surface_mod[i].root_binding = 1.0;
             }
             if mark_canal {
                 self.canal[i] = true;
@@ -749,6 +839,38 @@ impl Water {
         }
         self.bed_version = Some(height.version());
         Ok(total)
+    }
+
+    pub fn raise_terrain(&mut self, height: &mut HeightGrid, cell: Cell, material: env::Material, dz: f32) -> Result<(), WaterError> {
+        let i = self.check(cell.0, cell.1)?;
+        Self::check_positive("earthwork lift", dz)?;
+        self.ensure_env_dam_z();
+        self.env.deposit(cell.0, cell.1, material, dz);
+        if self.dam_height.as_slice()[i] <= 0.0 && self.env.water.surface_mod[i].root_binding < 4.0 {
+            self.env.water.surface_mod[i].root_binding = 1.0;
+        }
+        height[i] = self.env.strata.z[i] - self.env_dam_z[i];
+        self.bed_version = Some(height.version());
+        self.revision = self.revision.wrapping_add(1);
+        self.nav_revision = self.nav_revision.wrapping_add(1);
+        self.topology_revision = self.topology_revision.wrapping_add(1);
+        self.topology_dirty = true;
+        Ok(())
+    }
+
+    pub fn sync_canopy_binding(&mut self, cover: &[f32]) {
+        let nn = self.n * self.n;
+        if cover.len() != nn {
+            return;
+        }
+        let dam = self.dam_height.as_slice();
+        let mods = &mut self.env.water.surface_mod;
+        for i in 0..nn {
+            if dam[i] > 0.0 || mods[i].root_binding >= 4.0 {
+                continue;
+            }
+            mods[i].root_binding = 1.0 + 1.5 * cover[i].clamp(0.0, 1.0);
+        }
     }
 
     pub fn clear_navigation_changes(&mut self) {
@@ -779,8 +901,7 @@ impl Water {
         for i in 0..self.n * self.n {
             let dz = (hs[i] + self.env_dam_z[i]) - self.env.strata.z[i];
             if dz.abs() > 1.0e-4 {
-                self.env.strata.bedrock[i] += dz;
-                self.env.strata.recompute_z(i);
+                self.env.shift_bedrock(i % self.n, i / self.n, dz);
                 any = true;
             }
         }

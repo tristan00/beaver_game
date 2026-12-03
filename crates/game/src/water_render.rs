@@ -19,8 +19,9 @@ impl Plugin for WaterRenderPlugin {
         bevy::asset::embedded_asset!(app, "water.wesl");
         app.add_plugins(MaterialPlugin::<WaterMaterial>::default())
             .init_resource::<WaterChunks>()
+            .init_resource::<WaterfallRender>()
             .add_systems(Startup, setup_water)
-            .add_systems(Update, (update_water_chunks, update_water_style, hide_water_under_lens));
+            .add_systems(Update, (update_water_chunks, update_waterfalls, update_water_style, hide_water_under_lens));
     }
 }
 
@@ -60,6 +61,15 @@ struct WSlot {
 struct WaterChunks {
     slots: Vec<WSlot>,
     material: Handle<WaterMaterial>,
+}
+
+#[derive(Resource, Default)]
+struct WaterfallRender {
+    entity: Option<Entity>,
+    mesh: Handle<Mesh>,
+    hash: u64,
+    instance: u64,
+    timer: f32,
 }
 
 fn style_for(p: &Palette, flow_t: f32, overcast: f32) -> WaterStyle {
@@ -579,4 +589,159 @@ fn update_water_chunks(
     }
     *settled = Some(stamps);
     backlog.water = rebuilt;
+}
+
+fn waterfall_hash(s: &SimState) -> u64 {
+    let mut h = 0xcbf29ce484222325u64 ^ s.fog.revision;
+    for wf in &s.water.env.water.waterfalls {
+        for v in [
+            wf.origin_x as u64,
+            wf.origin_y as u64,
+            wf.landing_x as u64,
+            wf.landing_y as u64,
+            (wf.crest_z * 20.0) as i32 as u64,
+            (wf.landing_z * 20.0) as i32 as u64,
+            (wf.discharge_m3_s * 100.0) as u64,
+        ] {
+            h = (h ^ v).wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn build_waterfalls_mesh(s: &SimState) -> Option<Mesh> {
+    let wfs = &s.water.env.water.waterfalls;
+    if wfs.is_empty() {
+        return None;
+    }
+    let mut pos: Vec<[f32; 3]> = Vec::new();
+    let mut norm: Vec<[f32; 3]> = Vec::new();
+    let mut uv0: Vec<[f32; 2]> = Vec::new();
+    let mut uv1: Vec<[f32; 2]> = Vec::new();
+    let mut col: Vec<[f32; 4]> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+
+    for wf in wfs {
+        if wf.drop_m < 0.25 || wf.discharge_m3_s < 1e-3 || crate::fog_render::unexplored(s, (wf.origin_x, wf.origin_y)) {
+            continue;
+        }
+        let dir2 = match wf.dir {
+            sim::env::FaceDir::North => Vec2::new(0.0, -1.0),
+            sim::env::FaceDir::South => Vec2::new(0.0, 1.0),
+            sim::env::FaceDir::West => Vec2::new(-1.0, 0.0),
+            sim::env::FaceDir::East => Vec2::new(1.0, 0.0),
+        };
+        let side2 = Vec2::new(-dir2.y, dir2.x);
+        let p0 = crate::flow::cell_xz(&s.height, (wf.origin_x as f32 + 0.5, wf.origin_y as f32 + 0.5)) + dir2 * (CELL_SIZE * 0.42);
+        let raw_p1 = crate::flow::cell_xz(&s.height, (wf.landing_x as f32 + 0.5, wf.landing_y as f32 + 0.5));
+        let fwd_dist = (raw_p1 - p0).dot(dir2).max(CELL_SIZE * 0.45);
+        let p1 = p0 + dir2 * fwd_dist;
+        let y0 = wf.crest_z + 0.04;
+        let y1 = wf.landing_z - 0.04;
+        let dy = (y0 - y1).max(0.25);
+        let half_w = (0.36 + (wf.discharge_m3_s * 0.45).sqrt().min(0.48)) * 0.5 * CELL_SIZE;
+        let depth_c = (0.28 + wf.discharge_m3_s.sqrt() * 0.28).clamp(0.25, 0.9);
+        let speed_v = [dir2.x * 2.6, dir2.y * 2.6];
+
+        const SEGS: usize = 8;
+        let base = pos.len() as u32;
+        for step in 0..=SEGS {
+            let t = step as f32 / SEGS as f32;
+            let xz = p0.lerp(p1, t);
+            let y = y0 - dy * t * t;
+            let tan = Vec3::new(p1.x - p0.x, -2.0 * dy * t, p1.y - p0.y).normalize_or(Vec3::NEG_Y);
+            let side3 = Vec3::new(side2.x, 0.0, side2.y);
+            let n = side3.cross(tan).normalize_or(Vec3::new(dir2.x, 0.2, dir2.y).normalize());
+            let w_t = half_w * (1.0 + 0.28 * t);
+            let foam = (0.52 + 0.44 * t * t).clamp(0.45, 0.98);
+            for &sgn in &[-1.0f32, 1.0] {
+                let p = Vec3::new(xz.x + side2.x * sgn * w_t, y, xz.y + side2.y * sgn * w_t);
+                pos.push(p.to_array());
+                norm.push(n.to_array());
+                uv0.push([sgn * w_t, t * (dy + fwd_dist)]);
+                uv1.push(speed_v);
+                col.push([depth_c, foam, 0.0, 1.0]);
+            }
+        }
+        for step in 0..SEGS as u32 {
+            let a = base + step * 2;
+            let b = a + 1;
+            let c = a + 2;
+            let d = a + 3;
+            idx.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+
+        let r = half_w * 1.45;
+        let py = wf.landing_z + 0.03;
+        let pb = pos.len() as u32;
+        for (sx, sz) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let px = p1.x + side2.x * sx * r + dir2.x * sz * r * 0.75;
+            let pz = p1.y + side2.y * sx * r + dir2.y * sz * r * 0.75;
+            pos.push([px, py, pz]);
+            norm.push([0.0, 1.0, 0.0]);
+            uv0.push([px, pz]);
+            uv1.push(speed_v);
+            col.push([depth_c * 0.65, 0.92, 0.0, 1.0]);
+        }
+        idx.extend_from_slice(&[pb, pb + 1, pb + 2, pb, pb + 2, pb + 3]);
+    }
+    if pos.is_empty() {
+        return None;
+    }
+    Some(
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, norm)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv0)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv1)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
+            .with_inserted_indices(Indices::U32(idx)),
+    )
+}
+
+fn update_waterfalls(
+    mut commands: Commands,
+    sim: Res<Sim>,
+    time: Res<Time>,
+    water: Res<WaterChunks>,
+    mut wf: ResMut<WaterfallRender>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let s = &sim.0;
+    wf.timer -= time.delta_secs();
+    if wf.instance == s.instance && wf.timer > 0.0 {
+        return;
+    }
+    wf.timer = 0.2;
+    let hash = waterfall_hash(s);
+    if wf.instance == s.instance && wf.hash == hash {
+        return;
+    }
+    wf.instance = s.instance;
+    wf.hash = hash;
+    match (build_waterfalls_mesh(s), wf.entity) {
+        (Some(m), Some(_)) => {
+            let _ = meshes.insert(&wf.mesh, m);
+        }
+        (Some(m), None) => {
+            wf.mesh = meshes.add(m);
+            wf.entity = Some(
+                commands
+                    .spawn((
+                        WaterSurface,
+                        Mesh3d(wf.mesh.clone()),
+                        MeshMaterial3d(water.material.clone()),
+                        Transform::IDENTITY,
+                        bevy::camera::visibility::NoFrustumCulling,
+                        bevy::light::NotShadowCaster,
+                    ))
+                    .id(),
+            );
+        }
+        (None, Some(e)) => {
+            commands.entity(e).despawn();
+            wf.entity = None;
+        }
+        (None, None) => {}
+    }
 }

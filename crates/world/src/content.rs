@@ -44,7 +44,7 @@ impl ResourceKind {
 pub enum Refit { Repair, Reinforce, Facing }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum CanalGrowth { Deepen, Raftable, Widen, Extend }
+pub enum CanalGrowth { Deepen, Raftable, Widen, Extend, Raise }
 
 static CONTENT: OnceLock<Content> = OnceLock::new();
 
@@ -180,6 +180,7 @@ pub struct GoodRow {
     pub model: String,
     #[serde(default)] pub held_in_paws: bool,
     #[serde(default)] pub worked_in_paws: bool,
+    #[serde(default)] pub exposed_decay: f32,
 }
 
 #[derive(Clone, PartialEq)]
@@ -300,6 +301,7 @@ pub struct Spec {
     #[serde(default)] pub requires_pop: usize,
     #[serde(default)] pub stores: Vec<Good>,
     #[serde(default)] pub stores_all: bool,
+    #[serde(default)] pub exposed: bool,
     #[serde(default)] pub refits: BTreeMap<Refit, RefitRow>,
     #[serde(default)] pub reinforced_repair: Vec<Amount>,
     #[serde(default)] pub built_as: BuiltAs,
@@ -332,7 +334,16 @@ pub struct Excavation {
     #[serde(default)] pub gates: bool,
     #[serde(default)] pub pond: bool,
     #[serde(default)] pub allow_buildings: bool,
+    #[serde(default)] pub allow_water: bool,
+    #[serde(default)] pub raise: bool,
+    #[serde(default)] pub max_cut: f32,
+    #[serde(default)] pub max_cells: usize,
     #[serde(default)] pub grow: Vec<CanalGrowth>,
+}
+
+impl Excavation {
+    pub fn cut_limit(&self) -> f32 { if self.max_cut > 0.0 { self.max_cut } else { crate::tuning::canals::MAX_CUT } }
+    pub fn cell_limit(&self) -> usize { if self.max_cells > 0 { self.max_cells } else { crate::tuning::canals::MAX_CELLS } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
@@ -399,8 +410,8 @@ impl BuildingKind {
     pub fn is_seedbed(self) -> bool { self.row().seedbed }
     pub fn balances(self) -> bool { self.seats(Duty::Haul) }
     pub fn balances_rafts(self) -> bool { self.seats(Duty::Raft) }
-    pub fn store_for(g: Good) -> Option<BuildingKind> { Self::all().find(|k| !k.docks_rafts() && k.row().stores.contains(&g)) }
-    pub fn needs_water(self) -> bool { !self.is_waterworks() }
+    pub fn store_for(g: Good) -> Option<BuildingKind> { Self::all().find(|k| !k.docks_rafts() && !k.row().exposed && k.row().stores.contains(&g)) }
+    pub fn needs_water(self) -> bool { !self.is_waterworks() && !self.row().exposed }
     pub fn is_waterworks(self) -> bool { self.is_dam() || self.is_canal() }
     pub fn work_area_at(self, c: (usize, usize)) -> Option<Area> {
         self.spec().area.map(|(w, h)| Area {
@@ -415,6 +426,7 @@ impl BuildingKind {
 pub struct Works {
     pub gate: Vec<Amount>,
     pub lock: Vec<Amount>,
+    #[serde(default)] pub switch: Vec<Amount>,
     #[serde(default)] pub gate_needs: Option<BuildingKind>,
     #[serde(default)] pub lock_needs: Option<BuildingKind>,
 }

@@ -95,9 +95,11 @@ pub struct NavGrid {
     current: Vec<(f32, f32)>,
     #[serde(skip)]
     fastest: [f32; 2],
+    #[serde(skip)]
+    switches: Vec<u8>,
 }
 
-crate::grid::clone_fields!(NavGrid { surface, lodge, region, regions_ok, labelled, labelled_lodge, refresh_key, dry_surface, wet_surface, floating, current, fastest });
+crate::grid::clone_fields!(NavGrid { surface, lodge, region, regions_ok, labelled, labelled_lodge, refresh_key, dry_surface, wet_surface, floating, current, fastest, switches });
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Scratch {
@@ -183,7 +185,33 @@ impl NavGrid {
             floating: vec![false;width*height],
             current: Vec::new(),
             fastest: [0.0; 2],
+            switches: Vec::new(),
         }
+    }
+
+    fn switch_face_blocked(&self, a: Cell, b: Cell) -> bool {
+        if self.switches.is_empty() { return false; }
+        let w = self.surface.width();
+        let dx = b.0 as isize - a.0 as isize;
+        let dy = b.1 as isize - a.1 as isize;
+        let (ba, bb) = match (dx, dy) {
+            (0, -1) => (crate::water::SWITCH_N, crate::water::SWITCH_S),
+            (1, 0) => (crate::water::SWITCH_E, crate::water::SWITCH_W),
+            (0, 1) => (crate::water::SWITCH_S, crate::water::SWITCH_N),
+            (-1, 0) => (crate::water::SWITCH_W, crate::water::SWITCH_E),
+            _ => return false,
+        };
+        (self.switches[a.1 * w + a.0] & ba != 0) || (self.switches[b.1 * w + b.0] & bb != 0)
+    }
+
+    fn switch_blocked(&self, from: Cell, to: Cell) -> bool {
+        if self.switches.is_empty() { return false; }
+        if from.0 == to.0 || from.1 == to.1 {
+            return self.switch_face_blocked(from, to);
+        }
+        let (c1, c2) = ((to.0, from.1), (from.0, to.1));
+        (self.switch_face_blocked(from, c1) || self.switch_face_blocked(c1, to))
+            && (self.switch_face_blocked(from, c2) || self.switch_face_blocked(c2, to))
     }
 
     fn min_step(&self) -> u32 {
@@ -414,7 +442,7 @@ impl NavGrid {
         }
         for b in &sim.buildings.buildings {
             match b.kind {
-                k if k.is_waterworks()=>{}
+                k if k.is_waterworks() || k.row().exposed=>{}
                 k if k.is_home() && b.is_complete()=>{
                     self.add_lodge(b.pos);
                     for (x,y) in b.cells().chain(std::iter::once(lodge_entrance(b.pos))) {
@@ -446,6 +474,19 @@ impl NavGrid {
         }
         let ice=sim.water.ice.as_slice();
         for (i,&d) in depth.iter().enumerate() {self.surface.as_mut_slice()[i]=self.surface_now(i,d,ice[i]);}
+        let had_sw = !self.switches.is_empty();
+        if sim.water.switches.is_empty() {
+            self.switches.clear();
+            if had_sw { self.labelled.clear(); }
+        } else {
+            self.switches.resize(depth.len(), 0);
+            self.switches.fill(0);
+            for (&(x, y), &(mask, _)) in &sim.water.switches {
+                let i = y * w + x;
+                if i < self.switches.len() { self.switches[i] = mask; }
+            }
+            self.labelled.clear();
+        }
         self.label_regions();self.refresh_key=Some(Self::key(sim));
         self.take_currents(&sim.water,true);
     }
@@ -522,6 +563,9 @@ impl NavGrid {
     fn can_step_surf(&self, a: Surface, b: Surface, from: Cell, to: Cell) -> bool {
         use Surface::*;
         if b == Solid {
+            return false;
+        }
+        if !self.switches.is_empty() && self.switch_blocked(from, to) {
             return false;
         }
         let same_lodge = || self.lodge.get(from.0, from.1) == self.lodge.get(to.0, to.1);
@@ -654,6 +698,9 @@ impl NavGrid {
                     let Some((c, gait)) = Self::step_cost(sj) else { continue };
                     let to = (tx, ty);
                     if !allow(to) {
+                        continue;
+                    }
+                    if !self.switches.is_empty() && self.switch_blocked(cur, to) {
                         continue;
                     }
                     if (matches!(si, Surface::LodgeInside | Surface::LodgeEntrance) || matches!(sj, Surface::LodgeInside | Surface::LodgeEntrance))

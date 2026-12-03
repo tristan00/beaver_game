@@ -501,7 +501,7 @@ pub fn felled_tree_mesh(t: Tree, season: Season, logs: u8, branches: bool, snag:
         }
     }
     if branches {
-        let crown_x = if n > 0 { end_x + 0.04 } else { 0.52 };
+        let crown_x = 0.44 + 3.0 * (seg_len + 0.05) - 0.03 + 0.04;
         let from = mb.len();
         if snag {
             let (g0, g1) = (hex(0x6e675d), hex(0x9a9283));
@@ -513,7 +513,7 @@ pub fn felled_tree_mesh(t: Tree, season: Season, logs: u8, branches: bool, snag:
             let (dark, light) = foliage(t, season);
             let phase = season.phase();
             let snow = crate::seasonal::snow(phase);
-            let scale = if n == 0 { v(0.72, 0.30, 0.85) } else { v(1.0, 0.52, 1.0) };
+            let scale = v(1.0, 0.52, 1.0);
             match style {
                 TreeStyle::Tufted => {
                     mb.cyl(v(0.0, 2.2, 0.0), v(0.0, 5.4, 0.0), sh.trunk_r * 0.55, 0.05, bark, bark, 5);

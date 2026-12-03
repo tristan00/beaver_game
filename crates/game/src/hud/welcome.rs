@@ -6,9 +6,8 @@ use bevy::prelude::*;
 const W: f32 = 860.0;
 
 const TITLE: &str = "Welcome to your new colony";
-const LINES: [&str; 4] = [
+const LINES: [&str; 3] = [
     "You and your family found this stream and chose it for your new home.",
-    "Before next winter you will need stores of food and sticks, a lodge to live in, and a dam to hold the water.",
     "Select beavers (click one, or drag a box) and right-click a tree, plant or mud bank to set them collecting, or give them a job in the colony (Tab). Buildings are placed from the bar at the bottom.",
     "Water is your safety and your road. Stay close to it, and use dams and canals to spread your territory safely.",
 ];

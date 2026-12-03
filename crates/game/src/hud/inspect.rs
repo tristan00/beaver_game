@@ -104,6 +104,7 @@ pub(super) fn activity(s: &sim::SimState, b: &sim::colony::Beaver) -> (Icon, Col
         return match w {
             Wait::Good(g) => (good_icon(g), WARN, good_phrase("Waiting for", g)),
             Wait::Frozen => (Icon::Winter, WARN, "Ground frozen"),
+            Wait::NoStorage => (Icon::Stockpile, WARN, "Mark a ground stockpile (U)"),
             Wait::StoreFull(g) => (good_icon(g), WARN, "Stores full"),
             Wait::Paused => (Icon::Pause, WARN, "Job paused"),
             Wait::NoWork => (Icon::Idle, WARN, "No work"),
@@ -295,7 +296,7 @@ fn store_section(s: &sim::SimState, u: &mut Ui, id: BuildingId, kind: BuildingKi
     for g in Good::all().filter(|&g| sim::agents::accepts(kind, g)) {
         let have = s.buildings.stores.stock_of(id, g);
         u.row(10.0, |r| { r.icon(good_icon(g), 18.0, good_color(g)); r.ticks(have / cap, 8, 170.0, 12.0, ACCENT); r.spacer(); r.bold(format!("{}", have.round() as i64), 14.0, INK); })
-            .tip(Tip::name(g.name()).with_value(format!("{} / {}", have.round() as i64, cap.round() as i64)));
+            .tip(Tip::name(g.name()).with_value(format!("{} / {}", have.round() as i64, cap.round() as i64)).line("Decay rate", super::panels::storage_decay(s, kind, g)));
     }
     let on = s.work.fills.contains(&id);
     toggle_row(u, Icon::Up, on, Tip::name("Fill").line("Haulers bring it from stores in this pond", ""), HudAction::Cmd(sim::Command::FillStore { store: id, on: !on }), "Stop filling", "Fill");
@@ -546,9 +547,12 @@ fn resource(c: &Ctx, id: sim::resources::ResourceId) -> Option<VNode> {
     let mut amount = Tip::name(good.name()).with_value(format!("{} / {}", num(r.amount), num(r.max_amount)));
     if r.kind.is_food_plant() {
         let growth = s.water.sky.vegetation_growth(s.time_days);
-        let boost = r.plant.and_then(|p| s.fields.plant_boost(r.cell, p)).unwrap_or(1.0);
+        let soil_x = if r.kind.aquatic() { 1.0 } else { sim::forestry::fertility_x(s, r.cell) };
+        let field_boost = r.plant.and_then(|p| s.fields.plant_boost(r.cell, p));
+        let boost = field_boost.unwrap_or(soil_x);
         amount = amount.line("A day", format!("{:+.2}", sim::resources::plant_regrow(r, growth) * boost - sim::resources::plant_decay(growth) * r.amount));
-        if (boost - 1.0).abs() > 0.005 { amount = amount.line("Field", format!("×{boost:.2}")); }
+        if let Some(fb) = field_boost.filter(|&b| (b - 1.0).abs() > 0.005) { amount = amount.line("Field", format!("×{fb:.2}")); }
+        else if (soil_x - 1.0).abs() > 0.005 { amount = amount.line("Soil", format!("×{soil_x:.2}")); }
         if !r.wet { amount = amount.line("Dry ground", "×0"); } else if (growth - 1.0).abs() > 0.005 { amount = amount.line("Season", format!("×{growth:.2}")); }
     }
     let name = r.plant.map_or(resource_name(r.kind), |p| p.name());

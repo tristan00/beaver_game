@@ -275,6 +275,26 @@ impl EnvWorld {
         self.cum_manual_sed_m3[material.idx()] += dz as f64 * self.cell_area();
     }
 
+    pub fn shift_bedrock(&mut self, x: usize, y: usize, dz: f32) {
+        if x >= self.width || y >= self.height || !dz.is_finite() || dz == 0.0 {
+            return;
+        }
+        let i = y * self.width + x;
+        self.strata.bedrock[i] = (self.strata.bedrock[i] + dz).max(-50.0);
+        self.strata.recompute_z(i);
+    }
+
+    pub fn lower_bedrock_to(&mut self, x: usize, y: usize, target_z: f32) {
+        if x >= self.width || y >= self.height || !target_z.is_finite() {
+            return;
+        }
+        let i = y * self.width + x;
+        if self.strata.z[i] > target_z {
+            self.strata.bedrock[i] = (self.strata.bedrock[i] - (self.strata.z[i] - target_z)).max(-50.0);
+            self.strata.recompute_z(i);
+        }
+    }
+
     pub fn fertility_at(&self, x: usize, y: usize) -> f32 {
         let i = y * self.width + x;
         let soil_f = self.strata.surface_fertility(i);

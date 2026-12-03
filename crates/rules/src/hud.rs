@@ -61,8 +61,19 @@ pub fn good_out_breakdown(sim: &SimState, g: Good) -> Breakdown {
     Breakdown::new(-sim.ledger.out_per_day(g), rows)
 }
 
-pub fn food_spoilage(sim: &SimState) -> f32 {
-    if sim.water.sky.at(sim.time_days).ground_frozen() { 0.0 } else { crate::tuning::colony::FOOD_SPOILAGE }
+pub fn food_spoilage(sim: &SimState, pond: Option<crate::ponds::PondId>) -> f32 {
+    stored_decay(sim, pond, Good::food())
+}
+
+pub fn stored_decay(sim: &SimState, pond: Option<crate::ponds::PondId>, good: Good) -> f32 {
+    if sim.water.sky.at(sim.time_days).ground_frozen() { return 0.0; }
+    let (mut total, mut loss) = (0.0, 0.0);
+    for b in sim.buildings.buildings.iter().filter(|b| pond.is_none_or(|p| crate::ponds::pond_of_building(sim, b.id) == p)) {
+        let amount = sim.buildings.stores.stock_of(b.id, good);
+        total += amount;
+        loss += amount * crate::stock::decay_rate(good, b.kind.row().exposed, false);
+    }
+    if total > 0.0 { loss / total } else { 0.0 }
 }
 
 pub fn available_good(sim: &SimState, g: Good) -> f32 {
@@ -76,13 +87,13 @@ pub fn pond_food_need_per_day(sim: &SimState, pond: crate::ponds::PondId) -> f32
 
 pub fn pond_food_days_left(sim: &SimState, pond: crate::ponds::PondId) -> f32 {
     let (stock, _) = crate::ponds::pond_stock(sim, pond, Good::food());
-    food_runout_days(stock, pond_food_need_per_day(sim, pond), sim.ledger.pond_in_per_day(pond, Good::food()), food_spoilage(sim))
+    food_runout_days(stock, pond_food_need_per_day(sim, pond), sim.ledger.pond_in_per_day(pond, Good::food()), food_spoilage(sim, Some(pond)))
 }
 
 pub fn pond_food_days_breakdown(sim: &SimState, pond: crate::ponds::PondId) -> Breakdown {
     let (stock, _) = crate::ponds::pond_stock(sim, pond, Good::food());
     let (stored, _) = crate::ponds::pond_stored(sim, pond, Good::food());
-    let (need, gain, rate) = (pond_food_need_per_day(sim, pond), sim.ledger.pond_in_per_day(pond, Good::food()), food_spoilage(sim));
+    let (need, gain, rate) = (pond_food_need_per_day(sim, pond), sim.ledger.pond_in_per_day(pond, Good::food()), food_spoilage(sim, Some(pond)));
     let mut rows = vec![row("Stock", stock, Source::None), row("In / day", gain, Source::None)];
     for (st, label) in [(Stage::Adult, "Adults"), (Stage::Yearling, "Yearlings"), (Stage::Kit, "Kits")] {
         let eat: f32 = sim.colony.beavers.iter()
@@ -349,7 +360,7 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
         if pop == 0 { continue; }
         let mut missing_stores = Vec::new();
         for g in [crate::dams::material(), Good::food()] {
-            if crate::ponds::pond_stored(sim, pid, g).1 <= crate::work::EPS && let Some(k) = BuildingKind::store_for(g) && !missing_stores.contains(&k) {
+            if crate::ponds::pond_stored(sim, pid, g).1 <= crate::work::EPS && let Some(k) = BuildingKind::all().find(|k| k.row().exposed) && !missing_stores.contains(&k) {
                 missing_stores.push(k);
             }
         }

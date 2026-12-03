@@ -73,8 +73,8 @@ pub fn falls(clock: Res<super::RenderClock>, mut commands: Commands, mut q: Quer
             commands.entity(e).despawn();
             continue;
         }
-        tr.translation = f.from.lerp(f.to, k * k);
-        tr.rotation = Quat::from_rotation_x(0.9 * k);
+        tr.translation = f.from.lerp(f.to, k) + Vec3::Y * (0.12 * 4.0 * k * (1.0 - k));
+        tr.rotation = Quat::from_rotation_x(0.30 * k * k);
     }
 }
 

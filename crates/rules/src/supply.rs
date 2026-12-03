@@ -63,13 +63,14 @@ fn add(out: &mut Vec<Amount>, good: Good, amount: f32) {
 pub fn needs(sim: &SimState, s: Spot) -> Vec<Amount> {
     let mut out = Vec::new();
     if let Some(cell) = s.cell {
-        if let Some(built) = sim.buildings.building(s.building).and_then(|b| b.gates().iter().find(|g| g.cell == cell)).map(|g| g.built) {
-            if !built {
-                for &(g, a) in &crate::content::content().works.gate {
+        if let Some(gt) = sim.buildings.building(s.building).and_then(|b| b.gates().iter().find(|g| g.cell == cell)) {
+            if !gt.built {
+                let mats = if gt.switch { &crate::content::content().works.switch } else { &crate::content::content().works.gate };
+                for &(g, a) in mats {
                     add(&mut out, g, a);
                 }
             }
-            if crate::locks::pending(sim, cell) {
+            if !gt.switch && crate::locks::pending(sim, cell) {
                 for &(g, a) in &crate::content::content().works.lock {
                     add(&mut out, g, a);
                 }

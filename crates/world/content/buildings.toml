@@ -1,5 +1,21 @@
 repair_fallback = [["Sticks", 1.0]]
-works = { gate = [["Sticks", 6.0]], lock = [["Sticks", 12.0], ["Mud", 4.0]], gate_needs = "HaulMound", lock_needs = "RaftLanding" }
+works = { gate = [["Sticks", 6.0]], lock = [["Sticks", 12.0], ["Mud", 4.0]], switch = [["Sticks", 8.0], ["Mud", 4.0]], gate_needs = "HaulMound", lock_needs = "RaftLanding" }
+
+[[building]]
+key = "Stockpile"
+name = "Ground stockpile"
+summary = "Free, instant land storage."
+footprint = [3, 3]
+work = 0.0
+capacity = 25.0
+stores_all = true
+exposed = true
+wear = 0.0
+model = "stockpile"
+icon = "Stockpile"
+hotkey = "U"
+menu = 0
+category = "Stores"
 
 [[building]]
 key = "Dam"
@@ -77,20 +93,70 @@ menu = 1
 category = "Waterworks"
 
 [[building]]
+key = "Earthworks"
+name = "Earthworks yard"
+summary = "Unlocks hills, dug ponds, and pond reshaping"
+footprint = [3, 3]
+work = 50.0
+requires_all = ["HaulMound", "PebbleHeap"]
+cost = [["Sticks", 90.0], ["Mud", 50.0], ["Pebbles", 24.0]]
+wear = 0.00065
+model = "stone_cache"
+footing = "mound"
+footing_size = [2.8, 2.5]
+icon = "Hammer"
+hotkey = "K"
+menu = 2
+category = "Waterworks"
+
+[[building]]
 key = "Pond"
 name = "Dug pond"
 summary = "Excavates a canal-fed pond basin"
 footprint = [1, 1]
 work = 0.3
 built_as = "Canal"
-excavation = { shape = "Rect", min_cells = 25, min_side = 3, default_depth = 1.0, pond = true, allow_buildings = true, grow = ["Deepen"] }
-requires_all = ["PebbleHeap", "RaftLanding", "Canal"]
-requires_pop = 200
+excavation = { shape = "Rect", min_cells = 25, min_side = 3, default_depth = 1.0, max_cut = 6.0, max_cells = 400, pond = true, allow_buildings = true, grow = ["Deepen", "Raise"] }
+requires = "Earthworks"
 wear = 0.00065
 model = "canal"
 icon = "Pond"
 hotkey = "G"
-menu = 2
+menu = 3
+category = "Waterworks"
+refits.Facing = { per_cell = [["Pebbles", 1.5]], labour_per_cell = 0.5, min_labour = 2.0, lasts = 2.5 }
+
+[[building]]
+key = "Hill"
+name = "Earthworks hill"
+summary = "Raises mud into hills, berms, or causeways"
+footprint = [1, 1]
+work = 0.3
+built_as = "Canal"
+excavation = { shape = "Rect", min_cells = 9, min_side = 3, default_depth = 0.75, max_cut = 6.0, max_cells = 400, raise = true, allow_water = true, allow_buildings = true, grow = ["Raise", "Deepen"] }
+requires = "Earthworks"
+wear = 0.00065
+model = "canal"
+icon = "Rise"
+hotkey = "Y"
+menu = 4
+category = "Waterworks"
+refits.Facing = { per_cell = [["Pebbles", 1.5]], labour_per_cell = 0.5, min_labour = 2.0, lasts = 2.5 }
+
+[[building]]
+key = "Reshape"
+name = "Reshape pond"
+summary = "Deepens or raises existing ponds and shorelines"
+footprint = [1, 1]
+work = 0.3
+built_as = "Canal"
+excavation = { shape = "Rect", min_cells = 9, min_side = 3, default_depth = 0.5, max_cut = 6.0, max_cells = 400, allow_water = true, allow_buildings = true, grow = ["Deepen", "Raise"] }
+requires = "Earthworks"
+wear = 0.00065
+model = "canal"
+icon = "Area"
+hotkey = "R"
+menu = 5
 category = "Waterworks"
 refits.Facing = { per_cell = [["Pebbles", 1.5]], labour_per_cell = 0.5, min_labour = 2.0, lasts = 2.5 }
 
@@ -141,9 +207,9 @@ key = "Seedbed"
 name = "Seedbed"
 summary = "Tends species planting fields"
 footprint = [3, 3]
-work = 7.0
+work = 36.0
 requires = "Lodge"
-cost = [["Sticks", 14.0], ["Mud", 6.0]]
+cost = [["Sticks", 60.0], ["Mud", 36.0]]
 seedbed = true
 wear = 0.00065
 model = "seedbed"
@@ -174,9 +240,9 @@ key = "HaulMound"
 name = "Haul mound"
 summary = "Hauls goods between stores"
 footprint = [2, 2]
-work = 6.0
+work = 28.0
 requires = "StickPile"
-cost = [["Sticks", 10.0], ["Mud", 3.0]]
+cost = [["Sticks", 48.0], ["Mud", 24.0]]
 slots = ["Hauler"]
 wear = 0.00065
 model = "haul_island"
@@ -210,10 +276,10 @@ key = "RaftLanding"
 name = "Raft landing"
 summary = "Stores and rafts goods between ponds"
 footprint = [3, 3]
-work = 10.0
+work = 48.0
 capacity = 120.0
 requires = "HaulMound"
-cost = [["Sticks", 22.0], ["Mud", 6.0]]
+cost = [["Sticks", 84.0], ["Mud", 42.0]]
 slots = ["Rafter"]
 stores_all = true
 docks_rafts = true

@@ -253,8 +253,11 @@ fn build(c: &Ctx, u: &mut Ui, id: BuildingId, o: &Offers, fix: Fix) {
             };
             r.big_button(BigButton { icon, word, cost, action, tip, hint: fix == f, on: false });
         }
+    });
+    u.row(6.0, |r| {
         works::opening_button(c, r, id, Opening::Gate);
         works::opening_button(c, r, id, Opening::Lock);
+        works::opening_button(c, r, id, Opening::Switch);
     });
 }
 
