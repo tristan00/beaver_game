@@ -11,6 +11,7 @@ use crate::{SimError, SimState};
 
 const EPS: f32 = 1e-3;
 const APPROACH_CELLS: usize = 15;
+pub const FILL_MUD_PER_STEP: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CanalCell { pub cell: Cell, pub target: f32, pub ground: f32, pub row: u8, pub done: bool }
@@ -84,7 +85,7 @@ impl Plan {
     }
 }
 
-fn visits_for(from: f32, target: f32) -> usize { ((from - target).max(0.0) / DIG_STEP - EPS).ceil().max(0.0) as usize }
+fn visits_for(from: f32, target: f32) -> usize { ((from - target).abs() / DIG_STEP - EPS).ceil().max(0.0) as usize }
 fn owned(sim: &SimState, c: Cell, except: Option<BuildingId>) -> bool { cell_taken(sim, c, except, true) }
 
 fn water_building(sim: &SimState, c: Cell, except: Option<BuildingId>) -> Option<&Building> {
@@ -97,35 +98,42 @@ pub fn plan_area(sim: &SimState, kind: BuildingKind, area: Area) -> Result<Plan,
     let max = (area.min.0.max(area.max.0), area.min.1.max(area.max.1));
     let (w, h) = (max.0 - min.0 + 1, max.1 - min.1 + 1);
     let count = w * h;
+    let max_cells = exc.cell_limit();
+    let max_cut = exc.cut_limit();
     if w < exc.min_side || h < exc.min_side || count < exc.min_cells {
         return Err(format!("Too small (min {} cells, at least {}×{})", exc.min_cells, exc.min_side, exc.min_side));
     }
-    if count > MAX_CELLS {
-        return Err(format!("Too large (max {MAX_CELLS} cells)"));
+    if count > max_cells {
+        return Err(format!("Too large (max {max_cells} cells)"));
     }
     let mut coords = Vec::with_capacity(count);
     for y in min.1..=max.1 {
         for x in min.0..=max.0 {
             let c = (x, y);
             check_cell_open(sim, c, None, true)?;
-            if is_water(sim, c) {
+            if !exc.allow_water && is_water(sim, c) {
                 return Err("Dig on dry land beside water".into());
             }
             coords.push(c);
         }
     }
-    let min_g = coords.iter().map(|&c| ground(sim, c)).fold(f32::INFINITY, f32::min);
-    let target = min_g - exc.default_depth;
+    let ref_g = if exc.raise {
+        coords.iter().map(|&c| ground(sim, c)).fold(f32::NEG_INFINITY, f32::max)
+    } else {
+        coords.iter().map(|&c| ground(sim, c)).fold(f32::INFINITY, f32::min)
+    };
+    let target = if exc.raise { ref_g + exc.default_depth } else { ref_g - exc.default_depth };
     let (mut cells, mut too_deep) = (Vec::with_capacity(count), Vec::new());
     for cell in coords {
         let g = ground(sim, cell);
-        if g - target > MAX_CUT + EPS {
+        if (g - target).abs() > max_cut + EPS {
             too_deep.push(cell);
         }
-        cells.push(CanalCell { cell, target, ground: g, row: 0, done: g <= target + EPS });
+        let done = if exc.raise { g >= target - EPS } else { g <= target + EPS };
+        cells.push(CanalCell { cell, target, ground: g, row: 0, done });
     }
     let anchor = cells[cells.len() / 2].cell;
-    Ok(Plan { kind, cells, source: anchor, level: min_g, through: false, too_deep, expected: Vec::new(), gate: anchor })
+    Ok(Plan { kind, cells, source: anchor, level: ref_g, through: false, too_deep, expected: Vec::new(), gate: anchor })
 }
 
 fn canal_water(sim: &SimState, c: Cell, except: Option<BuildingId>) -> bool {
@@ -323,7 +331,7 @@ fn span_for(k: &Canal, g: Cell) -> Vec<Cell> {
 pub fn seal_gate(sim: &mut SimState, id: BuildingId, cell: Cell) {
     let Some(k) = canal(sim, id) else { return };
     let Some(g) = k.gates.iter().find(|g| g.cell == cell).copied() else { return };
-    if g.lock != crate::gates::LockState::None || !g.built { return; }
+    if g.switch || g.lock != crate::gates::LockState::None || !g.built { return; }
     let route: Vec<Cell> = k.route().map(|c| c.cell).collect();
     let Some(gi) = route.iter().position(|&c| c == cell) else { return };
     if gi + 1 >= route.len() { return; }
@@ -388,8 +396,10 @@ fn approach_channel(sim: &SimState, from: Cell, bed: f32, avoid: &[Cell]) -> Vec
 
 pub fn check(plan: &Plan) -> Result<(), String> {
     if plan.too_deep.is_empty() { return Ok(()); }
-    let over = plan.cells.iter().map(|c| c.ground - c.target - MAX_CUT).fold(0.0, f32::max);
-    Err(format!("Land {:.1} m too high", (over * 10.0).ceil().max(1.0) / 10.0))
+    let limit = plan.kind.excavation().map_or(MAX_CUT, |e| e.cut_limit());
+    let over = plan.cells.iter().map(|c| (c.ground - c.target).abs() - limit).fold(0.0, f32::max);
+    let why = if plan.kind.excavation().is_some_and(|e| e.raise) { "Slope" } else { "Land" };
+    Err(format!("{why} {:.1} m past earthwork limit", (over * 10.0).ceil().max(1.0) / 10.0))
 }
 
 pub fn place(sim: &mut SimState, drawn: &[Cell]) -> Result<BuildingId, SimError> {
@@ -427,7 +437,28 @@ fn occupied(sim: &SimState, b: &Building, cell: Cell) -> bool {
 fn cell_work(sim: &SimState, b: &Building, k: &Canal, c: &CanalCell) -> bool {
     if occupied(sim, b, c.cell) { return false; }
     let h = ground(sim, c.cell);
-    if !c.done { h > c.target + EPS } else { k.upkeep && h > c.target + SILT_TOLERANCE }
+    let raise_site = c.target > c.ground + EPS;
+    if !c.done {
+        if h > c.target + EPS { return true; }
+        h < c.target - EPS && (raise_site || b.kind.excavation().is_some_and(|e| e.raise || e.grow.contains(&CanalGrowth::Raise)))
+    } else if k.upkeep {
+        if raise_site { h < c.target - SILT_TOLERANCE } else { h > c.target + SILT_TOLERANCE }
+    } else {
+        false
+    }
+}
+
+pub fn cell_raises(sim: &SimState, id: BuildingId, cell: Cell) -> bool {
+    let Some(b) = sim.buildings.building(id) else { return false };
+    let Some(k) = b.canal.as_deref() else { return false };
+    let Some(c) = k.cells.iter().find(|c| c.cell == cell) else { return false };
+    ground(sim, cell) < c.target - EPS && (c.target > c.ground + EPS || !c.done)
+}
+
+pub fn has_raise_work(sim: &SimState, id: BuildingId, upkeep: bool) -> bool {
+    let Some(b) = sim.buildings.building(id) else { return false };
+    let Some(k) = b.canal.as_deref() else { return false };
+    k.cells.iter().any(|c| cell_task(sim, b, k, c, upkeep) && cell_raises(sim, id, c.cell))
 }
 fn cell_task(sim: &SimState, b: &Building, k: &Canal, c: &CanalCell, upkeep: bool) -> bool { cell_work(sim, b, k, c) && c.done == upkeep }
 pub fn cell_needs_work(sim: &SimState, id: BuildingId, cell: Cell, upkeep: bool) -> bool {
@@ -510,7 +541,30 @@ pub fn plan_gate(sim: &SimState, id: BuildingId, cell: Cell) -> Result<f32, Stri
     Ok(crate::content::content().works.gate.iter().map(|c| c.1).sum())
 }
 
-pub fn add_gate(sim: &mut SimState, id: BuildingId, cell: Cell) -> Result<(), SimError> {
+pub fn fill(
+    sim: &mut SimState,
+    id: BuildingId,
+    cell: Cell,
+    mud: f32,
+    pond: crate::ponds::PondId,
+    fresh: Option<crate::buildings::Producer>,
+    use_kind: crate::buildings::Use,
+) -> f32 {
+    let Some(c) = canal(sim, id).and_then(|k| k.cells.iter().find(|c| c.cell == cell).copied()) else { return 0.0 };
+    let need_dz = (c.target - ground(sim, cell)).max(0.0);
+    if need_dz <= EPS { mark_done(sim, id, cell); return 0.0; }
+    let share = (mud / FILL_MUD_PER_STEP).clamp(0.0, 1.0);
+    let step = (DIG_STEP * share).min(need_dz);
+    if step <= EPS || sim.water.raise_terrain(&mut sim.height, cell, world::env::Material::Mud, step).is_err() { return 0.0; }
+    let used = (FILL_MUD_PER_STEP * (step / DIG_STEP)).min(mud);
+    if let Some(g) = spoil_good() {
+        sim.buildings.stores.book_delivery(pond, g, used, fresh, use_kind);
+    }
+    if ground(sim, cell) >= c.target - EPS { mark_done(sim, id, cell); }
+    used
+}
+
+fn insert_opening(sim: &mut SimState, id: BuildingId, cell: Cell, switch_mask: Option<u8>) -> Result<(), SimError> {
     plan_gate(sim, id, cell).map_err(invalid)?;
     let (floor, top) = {
         let k = canal(sim, id).ok_or_else(|| invalid("no such canal"))?;
@@ -518,10 +572,22 @@ pub fn add_gate(sim: &mut SimState, id: BuildingId, cell: Cell) -> Result<(), Si
         let lvl = k.status.as_ref().map_or(surface(sim, k.source), |st| st.source_level).max(surface(sim, cell));
         (cc.target, cc.ground.max(lvl + GATE_FREEBOARD))
     };
+    let g = match switch_mask {
+        Some(m) => Gate::new_switch(cell, floor, top, m),
+        None => Gate::new(cell, floor, top),
+    };
     let k = canal_mut(sim, id)?;
-    k.gates.push(Gate::new(cell, floor, top));
+    k.gates.push(g);
     k.invalidate_status();
     Ok(())
+}
+
+pub fn add_switch(sim: &mut SimState, id: BuildingId, cell: Cell, mask: u8) -> Result<(), SimError> {
+    insert_opening(sim, id, cell, Some(mask))
+}
+
+pub fn add_gate(sim: &mut SimState, id: BuildingId, cell: Cell) -> Result<(), SimError> {
+    insert_opening(sim, id, cell, None)
 }
 
 pub fn turn_gate(sim: &mut SimState, id: BuildingId, cell: Cell) -> Result<(), SimError> {
@@ -595,15 +661,24 @@ pub fn plan_growth(sim: &SimState, id: BuildingId, growth: CanalGrowth, cells: &
     let exc = b.kind.excavation().ok_or("not an excavation")?;
     if !exc.grow.contains(&growth) { return Err("not supported".into()); }
     let k = b.canal.as_deref().ok_or("no such excavation")?;
+    let max_cut = exc.cut_limit();
     let (mut out, mut through) = (k.cells.clone(), k.through);
     match growth {
         CanalGrowth::Deepen => {
             let mut any = false;
             for c in out.iter_mut().filter(|c| (cells.is_empty() || cells.contains(&c.cell)) && !occupied(sim, b, c.cell)) {
                 let t = c.target - DIG_STEP;
-                if c.ground - t <= MAX_CUT + EPS { (c.target, c.done, any) = (t, false, true); }
+                if c.ground - t <= max_cut + EPS { (c.target, c.done, any) = (t, false, true); }
             }
-            if !any { return Err(format!("Already {MAX_CUT} m deep")); }
+            if !any { return Err(format!("Already {max_cut} m deep")); }
+        }
+        CanalGrowth::Raise => {
+            let mut any = false;
+            for c in out.iter_mut().filter(|c| (cells.is_empty() || cells.contains(&c.cell)) && !occupied(sim, b, c.cell)) {
+                let t = c.target + DIG_STEP;
+                if t - c.ground <= max_cut + EPS { (c.target, c.done, any) = (t, false, true); }
+            }
+            if !any { return Err(format!("Already {max_cut} m high")); }
         }
         CanalGrowth::Raftable => {
             let raft_goal = crate::raft_landing::RAFT_DEPTH + SILT_TOLERANCE;
@@ -617,12 +692,12 @@ pub fn plan_growth(sim: &SimState, id: BuildingId, growth: CanalGrowth, cells: &
                 if w - c.target >= raft_goal - EPS { continue; }
                 need = true;
                 let mut t = c.target;
-                while w - t < raft_goal - EPS && c.ground - (t - DIG_STEP) <= MAX_CUT + EPS {
+                while w - t < raft_goal - EPS && c.ground - (t - DIG_STEP) <= max_cut + EPS {
                     t -= DIG_STEP;
                 }
                 if t < c.target - EPS { (c.target, c.done, any) = (t, false, true); }
             }
-            if !any { return Err(if need { format!("Already {MAX_CUT} m deep") } else { "Already raftable".into() }); }
+            if !any { return Err(if need { format!("Already {max_cut} m deep") } else { "Already raftable".into() }); }
         }
         CanalGrowth::Widen => {
             if k.width() as usize >= MAX_WIDTH { return Err("Already as wide as it goes".into()); }
@@ -756,5 +831,12 @@ fn measure(sim: &SimState, k: &Canal) -> CanalStatus {
 
 pub fn health(sim: &SimState, k: &Canal) -> f32 {
     let done: Vec<&CanalCell> = k.cells.iter().filter(|c| c.done).collect();
-    if done.is_empty() { 1.0 } else { done.iter().filter(|c| ground(sim, c.cell) <= c.target + SILT_TOLERANCE).count() as f32 / done.len() as f32 }
+    if done.is_empty() {
+        1.0
+    } else {
+        done.iter().filter(|c| {
+            let h = ground(sim, c.cell);
+            if c.target > c.ground + EPS { h >= c.target - SILT_TOLERANCE } else { h <= c.target + SILT_TOLERANCE }
+        }).count() as f32 / done.len() as f32
+    }
 }

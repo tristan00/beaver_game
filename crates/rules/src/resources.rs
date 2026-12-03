@@ -429,7 +429,7 @@ impl ResourceWorld {
         self.nav_revision = self.nav_revision.wrapping_add(1);
     }
 
-    pub fn step(&mut self, dt_days: f32, growth: f32, fields: &crate::fields::Fields) -> Result<(), ResourceError> {
+    pub fn step(&mut self, dt_days: f32, growth: f32, fields: &crate::fields::Fields, water: &crate::water::Water) -> Result<(), ResourceError> {
         if !dt_days.is_finite() || dt_days < 0.0 { return Err(ResourceError::InvalidAmount); }
         self.pending_days += dt_days;
         if self.pending_days < 0.125 { return Ok(()); }
@@ -449,6 +449,8 @@ impl ResourceWorld {
             self.non_trees_valid = true;
         }
         let has_fields = !fields.items.is_empty();
+        let strata = &water.env.strata;
+        let (sw, sh) = (strata.width, strata.height);
         let (items, changes, non_trees) = (&mut self.items, &mut self.changes, &self.non_trees);
         let mut grew = |r: &Resource, was: f32, grown_out: bool| {
             let steps = r.kind.row().fill_steps as f32;
@@ -462,7 +464,14 @@ impl ResourceWorld {
                     r.amount *= stress_survival;
                     grew(r, was, false);
                 } else if decay > 1e-7 || r.amount < r.max_amount || r.seedling {
-                    let boost = if has_fields { r.plant.and_then(|p| fields.plant_boost(r.cell, p)).unwrap_or(1.0) } else { 1.0 };
+                    let soil_x = if r.kind.aquatic() {
+                        1.0
+                    } else if r.cell.0 < sw && r.cell.1 < sh {
+                        crate::forestry::fertility_mul(strata.surface_fertility(r.cell.1 * sw + r.cell.0))
+                    } else {
+                        1.0
+                    };
+                    let boost = if has_fields { r.plant.and_then(|p| fields.plant_boost(r.cell, p)).unwrap_or(soil_x) } else { soil_x };
                     let (was, rate) = (r.amount, plant_regrow(r, growth) * boost + decay * plant_winter_floor(r));
                     r.amount = (if decay > 1e-7 { r.amount * survival + rate / decay * (1.0 - survival) } else { r.amount + rate * dt_days }).clamp(0.0, r.max_amount);
                     let grown_out = r.seedling && r.amount >= SEEDLING_GROWN * r.max_amount;

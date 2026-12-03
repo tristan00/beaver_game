@@ -359,12 +359,17 @@ fn cell_water_x(sim: &SimState, sp: Species, irrigated: bool, c: Cell) -> f32 {
     }
 }
 
+fn cell_soil_x(sim: &SimState, sp: Species, c: Cell) -> f32 {
+    if sp.aquatic() { 1.0 } else { 0.82 + 0.36 * crate::forestry::soil_fertility_at(sim, c) }
+}
+
 fn update_boosts(sim: &SimState, f: &mut Field) {
     let tended_x = 1.0 + f.tended * TENDED_BONUS;
     for fc in &mut f.cells {
         let wx = cell_water_x(sim, f.species, f.irrigated, fc.cell);
+        let sx = cell_soil_x(sim, f.species, fc.cell);
         let loam_x = if f.species.aquatic() { 1.0 } else { 1.0 + fc.loam * LOAM_BONUS };
-        fc.boost = wx * loam_x * tended_x;
+        fc.boost = wx * sx * loam_x * tended_x;
     }
 }
 
@@ -592,8 +597,8 @@ pub fn wild_count(sim: &SimState, sp: Species) -> usize {
     sim.resources.items().iter().filter(|r| is_wild_source(sim, sp, r)).count()
 }
 
-fn breakdown(water_x: f32, loam_avg: f32, tended: f32, irrigated: bool) -> GrowthBreakdown {
-    let total = water_x * (1.0 + loam_avg * LOAM_BONUS) * (1.0 + tended * TENDED_BONUS);
+fn breakdown(water_x: f32, soil_x: f32, loam_avg: f32, tended: f32, irrigated: bool) -> GrowthBreakdown {
+    let total = water_x * soil_x * (1.0 + loam_avg * LOAM_BONUS) * (1.0 + tended * TENDED_BONUS);
     let moist = !irrigated && water_x >= (MOIST_GROWTH + DRY_GROWTH) * 0.5;
     GrowthBreakdown { total, water_x, loam_avg, tended, irrigated, moist }
 }
@@ -602,13 +607,15 @@ pub fn cell_breakdown(sim: &SimState, cell: Cell, sp: Species) -> Option<(FieldI
     let (f, fc) = sim.fields.at(cell)?;
     if f.species != sp { return None; }
     let water_x = cell_water_x(sim, f.species, f.irrigated, cell);
+    let soil_x = cell_soil_x(sim, f.species, cell);
     let loam_avg = if f.species.aquatic() { 0.0 } else { fc.loam };
-    Some((f.id, breakdown(water_x, loam_avg, f.tended, f.irrigated)))
+    Some((f.id, breakdown(water_x, soil_x, loam_avg, f.tended, f.irrigated)))
 }
 
 pub fn growth_breakdown(sim: &SimState, f: &Field) -> GrowthBreakdown {
     let n = f.cells.len().max(1) as f32;
     let water_x = f.cells.iter().map(|fc| cell_water_x(sim, f.species, f.irrigated, fc.cell)).sum::<f32>() / n;
+    let soil_x = f.cells.iter().map(|fc| cell_soil_x(sim, f.species, fc.cell)).sum::<f32>() / n;
     let loam_avg = if f.species.aquatic() { 0.0 } else { f.avg_loam() };
-    breakdown(water_x, loam_avg, f.tended, f.irrigated)
+    breakdown(water_x, soil_x, loam_avg, f.tended, f.irrigated)
 }

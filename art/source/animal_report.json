@@ -1,72 +1,5 @@
 [
   {
-    "name": "wolf",
-    "vertices": 131108,
-    "triangles": 106860,
-    "lod_triangles": 8529,
-    "bones": 22,
-    "clips": [
-      "Attack",
-      "Caught",
-      "Dead",
-      "Forage",
-      "Howl",
-      "Idle",
-      "Rest",
-      "Run",
-      "Walk"
-    ]
-  },
-  {
-    "name": "deer",
-    "vertices": 67127,
-    "triangles": 58175,
-    "lod_triangles": 4652,
-    "bones": 22,
-    "clips": [
-      "Caught",
-      "Dead",
-      "Forage",
-      "Idle",
-      "Rest",
-      "Run",
-      "Walk"
-    ]
-  },
-  {
-    "name": "rabbit",
-    "vertices": 85983,
-    "triangles": 69412,
-    "lod_triangles": 5550,
-    "bones": 22,
-    "clips": [
-      "Caught",
-      "Dead",
-      "Forage",
-      "Idle",
-      "Rest",
-      "Run",
-      "Walk"
-    ]
-  },
-  {
-    "name": "bird",
-    "vertices": 10070,
-    "triangles": 12788,
-    "lod_triangles": 2034,
-    "bones": 16,
-    "clips": [
-      "Caught",
-      "Dead",
-      "Fly",
-      "Forage",
-      "Idle",
-      "Rest",
-      "Run",
-      "Walk"
-    ]
-  },
-  {
     "name": "beaver",
     "vertices": 69344,
     "triangles": 75692,
@@ -75,6 +8,7 @@
     "clips": [
       "Buck",
       "Carry",
+      "CarryMouth",
       "Caught",
       "Climb",
       "Court",
@@ -89,11 +23,79 @@
       "Push",
       "Rest",
       "Run",
+      "SetDown",
       "Slap",
       "Swim",
       "Walk",
       "Watch",
       "Work"
+    ]
+  },
+  {
+    "name": "rabbit",
+    "vertices": 60930,
+    "triangles": 59644,
+    "lod_triangles": 7132,
+    "bones": 23,
+    "clips": [
+      "Caught",
+      "Dead",
+      "Forage",
+      "Idle",
+      "Rest",
+      "Run",
+      "Walk"
+    ]
+  },
+  {
+    "name": "wolf",
+    "vertices": 61374,
+    "triangles": 63658,
+    "lod_triangles": 7612,
+    "bones": 23,
+    "clips": [
+      "Attack",
+      "Caught",
+      "Dead",
+      "Forage",
+      "Howl",
+      "Idle",
+      "Rest",
+      "Run",
+      "Walk"
+    ]
+  },
+  {
+    "name": "deer",
+    "vertices": 59826,
+    "triangles": 61728,
+    "lod_triangles": 7407,
+    "bones": 23,
+    "clips": [
+      "Caught",
+      "Dead",
+      "Forage",
+      "Idle",
+      "Rest",
+      "Run",
+      "Walk"
+    ]
+  },
+  {
+    "name": "bird",
+    "vertices": 16909,
+    "triangles": 22012,
+    "lod_triangles": 5282,
+    "bones": 17,
+    "clips": [
+      "Caught",
+      "Dead",
+      "Fly",
+      "Forage",
+      "Idle",
+      "Rest",
+      "Run",
+      "Walk"
     ]
   }
 ]

@@ -57,7 +57,7 @@ const REFRESH_SECS: f32 = 0.1;
 pub(crate) const REMOVE_ARM_SECS: f32 = 3.0;
 pub const POP_SECS: f32 = 2.4;
 pub const NOTICE_SECS: f32 = 7.0;
-pub const JOURNAL_KEPT: usize = 200;
+pub const JOURNAL_KEPT: usize = 400;
 const UI_DESIGN_WIDTH: f32 = 1600.0;
 const UI_DESIGN_HEIGHT: f32 = 900.0;
 const UI_FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/FiraSans-Regular.ttf");
@@ -91,7 +91,7 @@ impl Tool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Opening { Gate, Lock }
+pub enum Opening { Gate, Lock, Switch }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DamTab { #[default] Status, History }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +170,7 @@ pub struct HudState {
     pub only_empty_lodges: bool,
     pub peek: Option<BeaverId>,
     pub journal_open: bool,
+    pub journal_expanded: std::collections::HashSet<(i64, String)>,
     pub lenses_open: bool,
     pub paths_only: Option<Option<Job>>,
     pub ecology_only: Option<sim::fields::Species>,
@@ -211,7 +212,7 @@ pub enum PopAt { Screen(Vec2), Cell((f32, f32)) }
 #[derive(Resource, Default)]
 pub struct Pops(pub Vec<Pop>);
 #[derive(Clone, Debug)]
-pub struct Notice { pub icons: Vec<(Icon, Color)>, pub text: String, pub born: f32, pub day: f64, pub focus: Option<NoticeAt> }
+pub struct Notice { pub icons: Vec<(Icon, Color)>, pub text: String, pub born: f32, pub day: f64, pub focus: Option<NoticeAt>, pub group: Option<String> }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NoticeAt { Beaver(BeaverId), Building(BuildingId), Spot((f32, f32)), Wolf(Option<(f32, f32)>), Pond(sim::ponds::PondId) }
 #[derive(Resource, Default)]
@@ -266,6 +267,7 @@ pub enum HudAction {
     Span(Span),
     Sort(BeaverCol),
     Journal(bool),
+    JournalExpand(i64, String),
     GoTo(NoticeAt),
     Follow(BeaverId),
     Badge(String),
@@ -295,7 +297,7 @@ pub enum HudAction {
 pub fn reset_for_new_game(world: &mut World) {
     world.insert_resource(HudState::default());
     world.insert_resource(MapLens::default());
-    if let Some(mut n) = world.get_resource_mut::<Notices>() { n.0.clear(); }
+    if let Some(mut n) = world.get_resource_mut::<Notices>() { n.0.clear(); n.1 = 0.0; }
     if let Some(mut s) = world.get_resource_mut::<Selection>() { *s = Selection::None; }
 }
 
@@ -421,8 +423,14 @@ impl HudState {
 impl Notices {
     pub fn push(&mut self, icons: Vec<(Icon, Color)>, text: impl Into<String>, now: f32) { self.push_at(icons, text, now, None); }
     pub fn push_at(&mut self, icons: Vec<(Icon, Color)>, text: impl Into<String>, now: f32, focus: Option<NoticeAt>) {
+        self.push_entry(icons, text, now, focus, None);
+    }
+    pub fn push_grouped(&mut self, icons: Vec<(Icon, Color)>, text: impl Into<String>, now: f32, focus: Option<NoticeAt>, group: impl Into<String>) {
+        self.push_entry(icons, text, now, focus, Some(group.into()));
+    }
+    fn push_entry(&mut self, icons: Vec<(Icon, Color)>, text: impl Into<String>, now: f32, focus: Option<NoticeAt>, group: Option<String>) {
         let text = text.into();
-        self.0.push(Notice { icons, text, born: now, day: self.1, focus });
+        self.0.push(Notice { icons, text, born: now, day: self.1, focus, group });
         if self.0.len() > JOURNAL_KEPT { self.0.remove(0); }
     }
 }
@@ -435,7 +443,7 @@ fn notice_wolf(time: Res<Time>, sim: Res<Sim>, mut notices: ResMut<Notices>, mut
     for w in sim::predators::seen(s) {
         if !told.1.iter().any(|(id, _)| *id == w.id) {
             told.1.push((w.id, s.time_days));
-            notices.push_at(vec![(Icon::Wolf, BAD)], "Wolf sighted", time.elapsed_secs(), Some(NoticeAt::Wolf(Some(w.pos))));
+            notices.push_grouped(vec![(Icon::Wolf, BAD)], "Wolf sighted", time.elapsed_secs(), Some(NoticeAt::Wolf(Some(w.pos))), "wolf");
             cues.sighted += 1;
         }
     }
@@ -451,13 +459,13 @@ fn notice_buildings(time: Res<Time>, sim: Res<Sim>, mut notices: ResMut<Notices>
         let t = time.elapsed_secs();
         for (&id, &(kind, done, _)) in &now {
             if done && before.get(&id).is_some_and(|b| !b.1) {
-                notices.push_at(vec![(building_icon(kind), INK), (Icon::Check, GOOD)], format!("{} built", kind.spec().name.as_str()), t, Some(NoticeAt::Building(id)));
+                notices.push_grouped(vec![(building_icon(kind), INK), (Icon::Check, GOOD)], format!("{} built", kind.spec().name.as_str()), t, Some(NoticeAt::Building(id)), "built");
             }
         }
         for (&id, &(kind, done, pos)) in before {
             if done && !now.contains_key(&id) {
                 let how = if s.buildings.wrecked.contains(&id) { "fell apart" } else { "lost" };
-                notices.push_at(vec![(building_icon(kind), INK), (Icon::Cross, BAD)], format!("{} {how}", kind.spec().name.as_str()), t, Some(NoticeAt::Spot(pos)));
+                notices.push_grouped(vec![(building_icon(kind), INK), (Icon::Cross, BAD)], format!("{} {how}", kind.spec().name.as_str()), t, Some(NoticeAt::Spot(pos)), "lost");
             }
         }
     }
@@ -473,7 +481,7 @@ fn notice_floods(time: Res<Time>, sim: Res<Sim>, mut notices: ResMut<Notices>, m
         let flooded = sim::buildings::flooded(b, &s.water.depth);
         let (before, mut told_at) = was.2.get(&b.id).copied().unwrap_or((flooded || fresh, f64::NEG_INFINITY));
         if flooded && !before && s.time_days - told_at >= 3.0 {
-            notices.push_at(vec![(building_icon(b.kind), INK), (Icon::Flood, BAD)], format!("{} flooded", b.kind.spec().name.as_str()), time.elapsed_secs(), Some(NoticeAt::Building(b.id)));
+            notices.push_grouped(vec![(building_icon(b.kind), INK), (Icon::Flood, BAD)], format!("{} flooded", b.kind.spec().name.as_str()), time.elapsed_secs(), Some(NoticeAt::Building(b.id)), "flooded");
             told_at = s.time_days;
             floods.0 = floods.0.wrapping_add(1);
         }

@@ -534,7 +534,7 @@ pub struct ResourceSync {
 pub struct BuildingSync {
     time: f64,
     season: u8,
-    bld: SyncedMap<BuildingId, (Entity, (BuildingKind, (usize, usize), u8, u8, bool, bool))>,
+    bld: SyncedMap<BuildingId, (Entity, (BuildingKind, (usize, usize), u8, u32, bool, bool))>,
     anchors: HashMap<BuildingId, f32>,
     wear: HashMap<BuildingId, (u8, f32, f32)>,
 }
@@ -769,6 +769,7 @@ pub fn build_progress(sim: &sim::SimState, b: &sim::buildings::Building) -> f32 
 }
 
 pub(super) fn building_yaw(sim: &sim::SimState, b: &sim::buildings::Building) -> f32 {
+    if b.kind.row().exposed { return 0.0; }
     let m = b.kind.row().model.as_str();
     if matches!(m, "raft_landing" | "haul_island" | "cache_island" | "watch_mound") {
         let (w, h) = b.kind.spec().footprint;
@@ -788,23 +789,12 @@ pub(super) fn building_yaw(sim: &sim::SimState, b: &sim::buildings::Building) ->
     hash01(b.pos.0, b.pos.1, 41) * std::f32::consts::TAU
 }
 
-fn fill_bucket(amount: f32, cap: f32) -> u8 {
-    let r = amount / cap.max(1.0);
-    if r < 0.08 { 0 } else if r < 0.45 { 1 } else { 2 }
-}
-
-fn stock_fill(sim: &sim::SimState, b: &sim::buildings::Building) -> (u8, u8) {
-    let cap = b.kind.spec().capacity;
-    if !b.is_complete() || cap <= 0.0 { return (0, 0); }
-    let of = |model: &str| sim::buildings::Good::all().filter(|g| g.row().model == model).map(|g| sim.buildings.stores.stock_of(b.id, g)).sum::<f32>();
-    match b.kind.row().model.as_str() {
-        "cache_island" => (fill_bucket(of("sticks"), cap * 0.5), fill_bucket(of("mud"), cap * 0.5)),
-        "raft_landing" => (fill_bucket(of("sticks"), cap), fill_bucket(of("mud") + of("food"), cap)),
-        _ => {
-            let total: f32 = sim::buildings::Good::all().map(|g| sim.buildings.stores.stock_of(b.id, g)).sum();
-            (fill_bucket(total, cap), 0)
-        }
-    }
+fn stock_fill(sim: &sim::SimState, b: &sim::buildings::Building) -> u32 {
+    if !b.is_complete() || b.kind.spec().capacity <= 0.0 { return 0; }
+    sim::buildings::Good::all().fold(0, |bits, g| {
+        let count = super::goods::count(sim.buildings.stores.stock_of(b.id, g), b.kind.spec().capacity, super::goods::PILE_ITEMS);
+        bits | ((count as u32) << (2 + g.index() * 5))
+    })
 }
 
 fn building_transform(sim: &sim::SimState, b: &sim::buildings::Building, anchor: Option<f32>) -> Transform {
@@ -824,6 +814,17 @@ fn building_transform(sim: &sim::SimState, b: &sim::buildings::Building, anchor:
 
 fn wear_band(condition: f32) -> u8 {
     if condition >= 0.75 { 0 } else if condition >= 0.5 { 1 } else if condition >= 0.25 { 2 } else { 3 }
+}
+
+fn stockpile_mesh(sim: &sim::SimState, kind: sim::buildings::BuildingKind, bits: u32, tr: &Transform) -> Mesh {
+    let mut mesh = models::struct_mesh(kind, models::STAGES, bits, false);
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(vertices)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
+        for p in vertices {
+            let world = tr.transform_point(Vec3::from_array(*p));
+            p[1] += (height_at_world(&sim.height, world.x, world.z) - tr.translation.y) / tr.scale.y;
+        }
+    }
+    mesh
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -849,8 +850,7 @@ pub(super) fn sync_sim_buildings(
     for b in sim.buildings.buildings.iter().filter(|b| !b.kind.is_waterworks()) {
         live.insert(b.id);
         let stage = if sim.buildings.stranded(b, &sim.water.depth) { models::DRY_STAGE } else { models::stage_of(build_progress(sim, b)) };
-        let (f1, f2) = stock_fill(sim, b);
-        let look_bits = sband | (f1 << 2) | (f2 << 4);
+        let look_bits = sband as u32 | stock_fill(sim, b);
         let sig = (b.kind, b.pos, stage, look_bits, b.reinforced, b.pebbled);
         let band = if b.is_complete() { wear_band(b.condition) } else { 0 };
         let (was_band, was_cond, mut puffed) = st.wear.get(&b.id).copied().unwrap_or((band, b.condition, -100.0));
@@ -879,11 +879,15 @@ pub(super) fn sync_sim_buildings(
             }
             continue;
         }
-        let replaced = st.bld.map.remove(&b.id).map(|(old, _)| commands.entity(old).despawn()).is_some();
+        let rebuilt = st.bld.map.remove(&b.id).is_some_and(|(old, sig)| { commands.entity(old).despawn(); sig.2 != stage });
         let mut tr = building_transform(sim, b, st.anchors.get(&b.id).copied());
         st.anchors.insert(b.id, tr.translation.y);
         tr.scale.y *= sag;
-        let mesh = models.structs.entry((b.kind, stage, look_bits, false)).or_insert_with(|| meshes.add(models::struct_mesh(b.kind, stage, look_bits, false))).clone();
+        let mesh = if b.kind.row().exposed {
+            meshes.add(stockpile_mesh(sim, b.kind, look_bits, &tr))
+        } else {
+            models.structs.entry((b.kind, stage, look_bits, false)).or_insert_with(|| meshes.add(models::struct_mesh(b.kind, stage, look_bits, false))).clone()
+        };
         let mat = wear_mat(&models, band);
         let e = commands.spawn((
             Target::Building(b.id),
@@ -898,7 +902,7 @@ pub(super) fn sync_sim_buildings(
             let handle = models.reinforcements.entry((b.kind, pebbled)).or_insert_with(|| meshes.add(if pebbled { models::pebble_facing_mesh(b.kind) } else { models::reinforcement_mesh(b.kind) })).clone();
             commands.spawn((Target::Building(b.id), Mesh3d(handle), MeshMaterial3d(mat.clone()), Transform::IDENTITY, ChildOf(e)));
         }
-        if replaced || (!b.is_complete() && stage == 0) {
+        if rebuilt || (!b.is_complete() && stage == 0) {
             commands.entity(e).insert(super::effects::Grow { base: tr.scale, from: Vec3::new(1.02, 0.8, 1.02), since: clock.0, secs: 0.6 });
             puffs.push((tr.translation + Vec3::new(0.0, 0.3, 0.0), 1.8));
         }
@@ -1046,13 +1050,13 @@ fn dams_key(sim: &sim::SimState) -> ((u64, u64), (u64, u64), u64) {
                 add(c.target.to_bits() as u64);
             }
             for g in &d.gates {
-                add(g.cell.0 as u64 ^ (g.cell.1 as u64) << 24 ^ (g.built as u64) << 48 ^ (g.lock as u64) << 50);
+                add(g.cell.0 as u64 ^ (g.cell.1 as u64) << 24 ^ (g.built as u64) << 48 ^ (g.lock as u64) << 50 ^ (g.switch as u64) << 53 ^ (g.active_switch_mask() as u64) << 56);
             }
         }
         if let Some(k) = b.canal.as_deref() {
             for g in &k.gates {
                 let span = sim::canals::gate_cells(k, g.cell).len() as u64;
-                add(b.id.0 ^ (g.cell.0 as u64) << 8 ^ (g.cell.1 as u64) << 24 ^ (g.built as u64) << 48 ^ (g.lock as u64) << 50 ^ (span << 54));
+                add(b.id.0 ^ (g.cell.0 as u64) << 8 ^ (g.cell.1 as u64) << 24 ^ (g.built as u64) << 48 ^ (g.lock as u64) << 50 ^ (g.switch as u64) << 53 ^ (span << 54) ^ (g.active_switch_mask() as u64) << 58);
             }
             if b.pebbled {
                 add(b.id.0 ^ (k.cells.len() as u64) << 32 ^ 0x55AA);
@@ -1183,29 +1187,41 @@ pub(super) fn sync_sim_dams(
                 });
                 let fwd = Vec2::new(flow_yaw.sin(), flow_yaw.cos());
                 let right = Vec2::new(fwd.y, -fwd.x);
-                let yq = (flow_yaw * 100.0).round() as i32;
+                let yq = if g.switch { 0 } else { (flow_yaw * 100.0).round() as i32 };
                 let cells = sim::gates::gate_cells(sim, b.id, g.cell);
                 let h = (g.top - g.floor).max(0.45);
                 let hq = (h * 20.0).round() as i32;
-                let state = (yq, hq, cells.len() as u8);
+                let mask = if g.switch { g.active_switch_mask() } else { 0 };
+                let state = (yq, hq, if g.switch { 0x80 | mask } else { cells.len() as u8 });
                 live_gates.insert(g.cell);
                 if st.gates.map.get(&g.cell).is_some_and(|(_, s)| *s == state) { continue; }
                 if let Some((old, _)) = st.gates.map.remove(&g.cell) { commands.entity(old).despawn(); }
-                let pts: Vec<Vec2> = cells.iter().map(|&c| cell_mid(sim, c)).collect();
-                let p = pts.iter().copied().sum::<Vec2>() / pts.len().max(1) as f32;
-                let span_of = |axis: Vec2| {
-                    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                    for &q in &pts {
-                        let d = (q - p).dot(axis);
-                        lo = lo.min(d);
-                        hi = hi.max(d);
-                    }
-                    (1.0 + (hi - lo).max(0.0)).max(1.0)
+                let (mesh, tr) = if g.switch {
+                    let p = cell_mid(sim, g.cell);
+                    (
+                        models.switch_frames[(mask & 0x0f) as usize].clone(),
+                        Transform::from_xyz(p.x, g.floor, p.y).with_scale(Vec3::new(1.0, h, 1.0)),
+                    )
+                } else {
+                    let pts: Vec<Vec2> = cells.iter().map(|&c| cell_mid(sim, c)).collect();
+                    let p = pts.iter().copied().sum::<Vec2>() / pts.len().max(1) as f32;
+                    let span_of = |axis: Vec2| {
+                        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for &q in &pts {
+                            let d = (q - p).dot(axis);
+                            lo = lo.min(d);
+                            hi = hi.max(d);
+                        }
+                        (1.0 + (hi - lo).max(0.0)).max(1.0)
+                    };
+                    (
+                        models.gate_frame.clone(),
+                        Transform::from_xyz(p.x, g.floor, p.y)
+                            .with_rotation(Quat::from_rotation_y(flow_yaw))
+                            .with_scale(Vec3::new(span_of(right), h, span_of(fwd))),
+                    )
                 };
-                let tr = Transform::from_xyz(p.x, g.floor, p.y)
-                    .with_rotation(Quat::from_rotation_y(flow_yaw))
-                    .with_scale(Vec3::new(span_of(right), h, span_of(fwd)));
-                let e = commands.spawn((Target::Building(b.id), Mesh3d(models.gate_frame.clone()), MeshMaterial3d(white.clone()), tr)).id();
+                let e = commands.spawn((Target::Building(b.id), Mesh3d(mesh), MeshMaterial3d(white.clone()), tr)).id();
                 st.gates.map.insert(g.cell, (e, state));
             }
         }
@@ -1289,7 +1305,8 @@ pub(super) fn sync_dam_ghosts(
         if st.building.is_none() {
             let tmp = sim::buildings::Building::new(BuildingId(0), kind, pos, Status::Complete);
             let tr = building_transform(sim, &tmp, None);
-            let mesh = models.structs.entry((kind, models::STAGES, 0, false)).or_insert_with(|| meshes.add(models::struct_mesh(kind, models::STAGES, 0, false))).clone();
+            let mesh = if kind.row().exposed { meshes.add(stockpile_mesh(sim, kind, 0, &tr)) }
+                else { models.structs.entry((kind, models::STAGES, 0, false)).or_insert_with(|| meshes.add(models::struct_mesh(kind, models::STAGES, 0, false))).clone() };
             let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(if bad { no } else { ok }), tr, bevy::light::NotShadowCaster)).id();
             st.building = Some((e, (kind, pos, bad)));
         }
@@ -1317,11 +1334,12 @@ pub(super) fn sync_ground_goods(
         let good = p.good;
         let rot = (1.0 - p.days_left(s.time_days) / sim::piles::SPOIL_DAYS) as f32;
         let band = if rot < 0.45 { 0 } else if rot < 0.8 { 1 } else { 2 };
-        let scale = (p.amount / 4.0).cbrt().clamp(0.5, 1.8) * (1.0 - 0.25 * rot.clamp(0.0, 1.0));
+        let count = super::goods::count(p.amount, sim::agents::load_size(good) * 4.0, super::goods::PILE_ITEMS);
+        if count == 0 { continue; }
         live.insert(key);
         let depth = s.water.depth.get(cell.0, cell.1).copied().unwrap_or(0.0);
         let float_y = if depth > 0.12 && !matches!(good.row().model.as_str(), "mud" | "pebbles") { depth - 0.03 } else { 0.0 };
-        let sig = (cell, ((scale * 20.0).round() as u8, band | ((float_y > 0.0) as u8) << 4));
+        let sig = (cell, (count, band | ((float_y > 0.0) as u8) << 4));
         if st.drawn.map.get(&key).is_some_and(|d| d.1 == sig) { continue; }
         let mat = if band == 0 { models.white.clone() } else { models.rot[(band - 1) as usize].clone() };
         let mid = cell_mid(s, cell);
@@ -1332,23 +1350,21 @@ pub(super) fn sync_ground_goods(
             if let Some((e, btr, _)) = beavers.iter().find(|(_, _, b)| by.contains(&b.id)) {
                 commands.entity(e).insert(super::SetDown { until: clock.0 + 1.0 });
                 let from = btr.translation + Vec3::Y * 0.8 * btr.scale.y + btr.rotation * Vec3::Z * 0.6 * btr.scale.z;
-                commands.spawn((Mesh3d(models.loads[good.index()].clone()), MeshMaterial3d(models.white.clone()),
+                commands.spawn((Mesh3d(models.loads[good.index()][(count.min(super::goods::LOAD_ITEMS) - 1) as usize].clone()), MeshMaterial3d(models.white.clone()),
                     Transform::from_translation(from).with_scale(btr.scale * super::LOAD_LOOK),
                     super::effects::Fall { from, to: ground + Vec3::Y * 0.05, since: clock.0 + 0.3, secs: 0.35 }));
             }
             super::effects::puff(&mut commands, &mut meshes, &mut materials, &mut puff_mesh, ground, 0.7);
         }
-        let tr = Transform::from_translation(ground).with_rotation(Quat::from_rotation_y(hash01(cell.0, cell.1, 23) * std::f32::consts::TAU)).with_scale(Vec3::splat(scale));
-        let mesh = models.heaps[good.index()].clone();
+        let tr = Transform::from_translation(ground).with_rotation(Quat::from_rotation_y(hash01(cell.0, cell.1, 23) * std::f32::consts::TAU));
+        let mesh = models.heaps[good.index()][(count - 1) as usize].clone();
         match st.drawn.map.get(&key) {
-            Some(&(e, (_, (old_scale, _)))) => {
-                let from = (old_scale as f32 / 20.0 / scale.max(0.01)).clamp(0.2, 5.0);
-                commands.entity(e).insert((tr, MeshMaterial3d(mat), super::effects::Grow { base: tr.scale, from: Vec3::splat(from), since: clock.0, secs: 0.8 }));
+            Some(&(e, _)) => {
+                commands.entity(e).insert((Mesh3d(mesh), tr, MeshMaterial3d(mat)));
                 st.drawn.map.insert(key, (e, sig));
             }
             None => {
                 let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(mat), tr)).id();
-                if dropped { commands.entity(e).insert(super::effects::Grow { base: tr.scale, from: Vec3::splat(0.05), since: clock.0 + 0.6, secs: 0.5 }); }
                 st.drawn.map.insert(key, (e, sig));
             }
         }

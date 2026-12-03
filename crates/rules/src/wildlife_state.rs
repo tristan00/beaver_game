@@ -67,6 +67,7 @@ pub enum Food {
     Plant(crate::resources::ResourceId),
     Seedling(crate::resources::ResourceId),
     Pile(u64),
+    Stockpile(crate::buildings::BuildingId),
 }
 
 #[derive(Clone, Debug, Default)]

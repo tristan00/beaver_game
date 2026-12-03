@@ -6,6 +6,7 @@ pace = 0.5
 land_pace = 0.5
 floats = true
 edible = true
+exposed_decay = 0.20
 icon = "Food"
 colour = [0.9, 0.42, 0.5]
 model = "food"
@@ -21,6 +22,7 @@ floats = true
 icon = "Sticks"
 colour = [0.88, 0.76, 0.52]
 model = "sticks"
+exposed_decay = 0.04
 
 [[good]]
 key = "Mud"
@@ -32,6 +34,7 @@ floats = true
 icon = "Mud"
 colour = [0.66, 0.6, 0.42]
 model = "mud"
+exposed_decay = 0.025
 held_in_paws = true
 worked_in_paws = true
 

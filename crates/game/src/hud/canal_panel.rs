@@ -46,12 +46,16 @@ enum Fix {
 }
 
 fn status(s: &sim::SimState, id: BuildingId, b: &Building, k: &Canal, deepen_ok: bool) -> (&'static str, Color, &'static str, Fix) {
+    let raise = b.kind.excavation().is_some_and(|e| e.raise);
     let waiting = sim::canals::has_work_for(s, id, false);
     if waiting && !works::has_builders(s, id) {
-        return ("No diggers", WARN, "Work is waiting and nobody is on it", Fix::Assign);
+        return (if raise { "No builders" } else { "No diggers" }, WARN, "Work is waiting and nobody is on it", Fix::Assign);
     }
     if waiting {
-        return ("Digging", WARN, "Diggers are at work on it", Fix::None);
+        return (if raise { "Raising" } else { "Digging" }, WARN, if raise { "Builders are packing mud onto it" } else { "Diggers are at work on it" }, Fix::None);
+    }
+    if raise {
+        return ("Raised", GOOD, "Earthwork is built to target height", Fix::None);
     }
     let rect = b.kind.excavation().is_some_and(|e| e.shape == DigShape::Rect);
     match k.status.as_ref() {
@@ -190,6 +194,7 @@ fn build(c: &Ctx, u: &mut Ui, id: BuildingId, b: &Building, picks: &[Cell], fix:
     let picked = !picks.is_empty();
     let row1: Vec<_> = [
         (Icon::Down, "Deepen", CanalGrowth::Deepen, if picked { "The picked cells, a step deeper" } else { "A step deeper all along" }),
+        (Icon::Rise, "Raise", CanalGrowth::Raise, if picked { "Raise picked cells with mud" } else { "Raise earthwork a step with mud" }),
         (Icon::Raft, "Raft depth", CanalGrowth::Raftable, if picked { "Deepen picked cells until a raft can pass" } else { "Deepen until a raft can pass through" }),
         (Icon::Widen, "Widen", CanalGrowth::Widen, if picked { "A row wider at the picked cells" } else { "A row wider all along" }),
     ].into_iter()
@@ -218,6 +223,7 @@ fn build(c: &Ctx, u: &mut Ui, id: BuildingId, b: &Building, picks: &[Cell], fix:
             if exc.gates {
                 works::opening_button(c, r, id, Opening::Gate);
                 works::opening_button(c, r, id, Opening::Lock);
+                works::opening_button(c, r, id, Opening::Switch);
             }
         });
     }
@@ -264,11 +270,14 @@ pub fn canal_panel(c: &Ctx, id: BuildingId, b: &Building, k: &Canal) -> VNode {
             return;
         }
         if rect {
+            let raise = b.kind.excavation().is_some_and(|e| e.raise);
             u.node(Node { width: Val::Px(VIEW_W), padding: UiRect::all(Val::Px(10.0)), flex_direction: FlexDirection::Column, row_gap: Val::Px(6.0), border_radius: BorderRadius::all(Val::Px(5.0)), ..default() }, |box_ui| {
                 box_ui.row(8.0, |r| {
                     r.bold(word, 13.0, col).tip(state_tip);
                     r.spacer();
-                    if let Some(st) = k.status.as_ref() {
+                    if raise {
+                        r.text(format!("{} cells", k.cells.len()), 12.0, INK);
+                    } else if let Some(st) = k.status.as_ref() {
                         r.text(format!("{}/{} wet", st.wet, st.cells), 12.0, WATER);
                         r.text(format!("{:.1} m", st.mean_depth), 12.0, INK);
                     } else {
@@ -277,7 +286,7 @@ pub fn canal_panel(c: &Ctx, id: BuildingId, b: &Building, k: &Canal) -> VNode {
                 });
                 let done = k.cells.iter().filter(|c| c.done).count();
                 box_ui.row(8.0, |r| {
-                    r.text("Excavated", 11.0, MUTED);
+                    r.text(if raise { "Built" } else { "Excavated" }, 11.0, MUTED);
                     r.ticks(done as f32 / k.cells.len().max(1) as f32, 10, 140.0, 10.0, ACCENT);
                     r.spacer();
                     r.bold(format!("{done}/{}", k.cells.len()), 11.0, INK);

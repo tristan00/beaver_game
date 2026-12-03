@@ -576,12 +576,24 @@ pub fn health(sim: &SimState, d: &Dam) -> f32 {
     if b.is_empty() { 1.0 } else { b.iter().sum::<f32>() / b.len() as f32 }
 }
 
-pub fn add_gate(sim: &mut SimState, id: BuildingId, cell: Cell) -> Result<(), SimError> {
+fn insert_opening(sim: &mut SimState, id: BuildingId, cell: Cell, switch_mask: Option<u8>) -> Result<(), SimError> {
     plan_gate(sim, id, cell).map_err(invalid)?;
     let g = ground(sim, cell);
     let target = dam(sim, id).and_then(|d| d.line().find(|c| c.cell == cell)).map_or(0.0, |c| c.target);
-    dam_mut(sim, id)?.gates.push(Gate::new(cell, g, g + target));
+    let gate = match switch_mask {
+        Some(m) => Gate::new_switch(cell, g, g + target, m),
+        None => Gate::new(cell, g, g + target),
+    };
+    dam_mut(sim, id)?.gates.push(gate);
     Ok(())
+}
+
+pub fn add_gate(sim: &mut SimState, id: BuildingId, cell: Cell) -> Result<(), SimError> {
+    insert_opening(sim, id, cell, None)
+}
+
+pub fn add_switch(sim: &mut SimState, id: BuildingId, cell: Cell, mask: u8) -> Result<(), SimError> {
+    insert_opening(sim, id, cell, Some(mask))
 }
 
 pub fn plan_gate(sim: &SimState, id: BuildingId, cell: Cell) -> Result<f32, String> {

@@ -50,7 +50,26 @@ fn update(sim:Res<crate::state::Sim>,time:Res<Time>,orbit:Res<crate::camera::Orb
             }
         }
         spray.sources.sort_by(|a,b|a.0.distance_squared(camera.translation()).total_cmp(&b.0.distance_squared(camera.translation())));
-        spray.sources.truncate(96);
+        spray.sources.truncate(80);
+        for wf in &s.water.env.water.waterfalls {
+            if wf.drop_m < 0.25 || wf.discharge_m3_s < 1e-3 || crate::fog_render::unexplored(s, (wf.origin_x, wf.origin_y)) {
+                continue;
+            }
+            let dx = wf.landing_x as f32 - center.0;
+            let dy = wf.landing_y as f32 - center.1;
+            if dx * dx + dy * dy > 85.0 * 85.0 { continue; }
+            let xz = crate::flow::cell_xz(&s.height, (wf.landing_x as f32 + 0.5, wf.landing_y as f32 + 0.5));
+            let dir = match wf.dir {
+                sim::env::FaceDir::North => Vec2::new(0.0, -1.0),
+                sim::env::FaceDir::South => Vec2::new(0.0, 1.0),
+                sim::env::FaceDir::West => Vec2::new(-1.0, 0.0),
+                sim::env::FaceDir::East => Vec2::new(1.0, 0.0),
+            };
+            let strength = (0.5 + wf.drop_m * 0.25 + wf.discharge_m3_s * 0.35).clamp(0.5, 1.0);
+            spray.sources.push((Vec3::new(xz.x, wf.landing_z + 0.08, xz.y), dir * (0.9 + wf.drop_m * 0.35), strength));
+            spray.sources.push((Vec3::new(xz.x, wf.landing_z + 0.14, xz.y), -dir * 0.45, strength * 0.85));
+        }
+        spray.sources.truncate(120);
     }
     if paused && spray.refresh<0.3 {return;}
     let right=camera.right().as_vec3();let up=camera.up().as_vec3();let normal=-camera.forward().as_vec3();

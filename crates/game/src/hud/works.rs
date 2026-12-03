@@ -88,7 +88,16 @@ fn setting_name(st: GateSetting) -> &'static str {
         GateSetting::Shut => "Shut",
         GateSetting::Level(_) => "Level",
         GateSetting::Open => "Open",
+        GateSetting::Direct(_) => "Switch",
     }
+}
+
+fn switch_label(mask: u8) -> String {
+    let mut s = String::new();
+    for (bit, ch) in [(sim::water::SWITCH_N, 'N'), (sim::water::SWITCH_E, 'E'), (sim::water::SWITCH_S, 'S'), (sim::water::SWITCH_W, 'W')] {
+        if mask & bit == 0 { s.push(ch); }
+    }
+    if s.is_empty() { "Shut".into() } else { s }
 }
 
 pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::Gate, pond: Option<f32>, show_lock: bool, usable: Result<(), &str>) {
@@ -98,41 +107,65 @@ pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::G
         GateSetting::Level(e) => e,
         _ => pond.unwrap_or(g.sill()),
     };
-    let lock = sim::locks::is_lock(s, g.cell);
+    let lock = !g.switch && sim::locks::is_lock(s, g.cell);
     let asl = s.world.sea_level_m;
     let (col, tip) = if g.built && g.pending.is_none() {
-        (WOOD, Tip::name(setting_name(g.setting)).line("Sill", format!("{:.2} m", g.sill() + asl)))
+        if g.switch {
+            (WOOD, Tip::name("Directional switch").line("Open sides", switch_label(g.switch_mask())))
+        } else {
+            (WOOD, Tip::name(setting_name(g.setting)).line("Sill", format!("{:.2} m", g.sill() + asl)))
+        }
     } else if g.built {
-        (WARN, Tip::name(format!("To be {}", setting_name(wanted))).line("A builder will set it", ""))
+        (WARN, Tip::name(format!("To be {}", if g.switch { switch_label(g.switch_mask()) } else { setting_name(wanted).into() })).line("A builder will set it", ""))
     } else {
-        (WARN, Tip::name("Not built yet").line("A builder brings its sticks", "").line("Then", setting_name(wanted)))
+        (WARN, Tip::name("Not built yet").line("A builder brings its materials", "").line("Then", if g.switch { switch_label(g.switch_mask()) } else { setting_name(wanted).into() }))
     };
     let row = u.row(5.0, |r| {
-        r.icon(if lock { Icon::LockGates } else { Icon::Lock }, 15.0, col).tip(tip);
+        r.icon(if g.switch { Icon::Push } else if lock { Icon::LockGates } else { Icon::Lock }, 15.0, col).tip(tip);
         if let Some((got, need)) = brought {
             r.bold(format!("{}/{}", got.floor() as i64, need.round() as i64), 12.0, WARN).tip(Tip::name("Brought").line("Of what it needs", ""));
         }
-        for setting in [GateSetting::Shut, GateSetting::Level(level_at), GateSetting::Open] {
-            let on = std::mem::discriminant(&wanted) == std::mem::discriminant(&setting);
-            let tip = match setting {
-                GateSetting::Shut => Tip::name("Shut").line("No water gets through", ""),
-                GateSetting::Level(_) => Tip::name("Level").line("Holds the pond at the sill", "").line("Sill", format!("{:.2} m", g.sill_of(setting) + asl)),
-                GateSetting::Open => Tip::name("Open").line("Lets the pond down", "").line("Floor", format!("{:.2} m", g.floor + asl)),
-            };
-            let look = if on { Small::On } else { Small::Idle };
-            match usable {
-                Ok(()) => r.small_button(None, Some(setting_name(setting)), Some(HudAction::Cmd(sim::Command::SetGate { building: id, cell: g.cell, setting })), tip, look),
-                Err(why) => r.small_button(None, Some(setting_name(setting)), None, tip.line(why, ""), look),
-            };
-        }
-        if matches!(wanted, GateSetting::Level(_)) {
-            sill_steps(r, id, g, level_at, asl);
+        if g.switch {
+            let mask = g.switch_mask();
+            for (bit, label, name) in [
+                (sim::water::SWITCH_N, "N", "North"),
+                (sim::water::SWITCH_E, "E", "East"),
+                (sim::water::SWITCH_S, "S", "South"),
+                (sim::water::SWITCH_W, "W", "West"),
+            ] {
+                let open = mask & bit == 0;
+                let next = GateSetting::Direct(mask ^ bit);
+                let tip = Tip::name(format!("{name} face")).line(if open { "Open · click to block" } else { "Blocked · click to open" }, "");
+                let look = if open { Small::On } else { Small::Idle };
+                match usable {
+                    Ok(()) => r.small_button(None, Some(label), Some(HudAction::Cmd(sim::Command::SetGate { building: id, cell: g.cell, setting: next })), tip, look),
+                    Err(why) => r.small_button(None, Some(label), None, tip.line(why, ""), look),
+                };
+            }
+        } else {
+            for setting in [GateSetting::Shut, GateSetting::Level(level_at), GateSetting::Open] {
+                let on = std::mem::discriminant(&wanted) == std::mem::discriminant(&setting);
+                let tip = match setting {
+                    GateSetting::Shut => Tip::name("Shut").line("No water gets through", ""),
+                    GateSetting::Level(_) => Tip::name("Level").line("Holds the pond at the sill", "").line("Sill", format!("{:.2} m", g.sill_of(setting) + asl)),
+                    GateSetting::Open => Tip::name("Open").line("Lets the pond down", "").line("Floor", format!("{:.2} m", g.floor + asl)),
+                    GateSetting::Direct(_) => Tip::name("Switch"),
+                };
+                let look = if on { Small::On } else { Small::Idle };
+                match usable {
+                    Ok(()) => r.small_button(None, Some(setting_name(setting)), Some(HudAction::Cmd(sim::Command::SetGate { building: id, cell: g.cell, setting })), tip, look),
+                    Err(why) => r.small_button(None, Some(setting_name(setting)), None, tip.line(why, ""), look),
+                };
+            }
+            if matches!(wanted, GateSetting::Level(_)) {
+                sill_steps(r, id, g, level_at, asl);
+            }
         }
         r.spacer();
-        if show_lock {
+        if show_lock && !g.switch {
             lock_button(r, s, id, g);
         }
-        let what = if lock || sim::locks::pending(s, g.cell) { "Remove the gate and its lock" } else { "Remove the gate" };
+        let what = if g.switch { "Remove the switch" } else if lock || sim::locks::pending(s, g.cell) { "Remove the gate and its lock" } else { "Remove the gate" };
         r.small_button(Some(Icon::Remove), None, Some(HudAction::Cmd(sim::Command::RemoveGate { building: id, cell: g.cell })), Tip::name(what).line("What was brought goes back", ""), Small::Danger);
     });
     row.node.padding = UiRect::axes(Val::Px(6.0), Val::Px(4.0));
@@ -230,6 +263,7 @@ pub fn place_opening(s: &mut sim::SimState, hud: &mut super::HudState, id: Build
             let c = match o {
                 Opening::Gate => sim::Command::AddDamGate { dam: id, cell },
                 Opening::Lock => sim::Command::UpgradeLock { building: id, cell },
+                Opening::Switch => sim::Command::AddSwitch { building: id, cell, mask: sim::water::SWITCH_E | sim::water::SWITCH_W },
             };
             match s.apply(c) {
                 Ok(_) => {
@@ -245,8 +279,8 @@ pub fn place_opening(s: &mut sim::SimState, hud: &mut super::HudState, id: Build
 
 pub fn opening_fits(s: &sim::SimState, id: BuildingId, cell: Cell, o: Opening) -> Result<(), String> {
     match o {
-        Opening::Gate if sim::canals::canal(s, id).is_some() => sim::canals::plan_gate(s, id, cell).map(|_| ()).map_err(|e| cap(&e)),
-        Opening::Gate => sim::dams::plan_gate(s, id, cell).map(|_| ()).map_err(|e| cap(&e)),
+        Opening::Gate | Opening::Switch if sim::canals::canal(s, id).is_some() => sim::canals::plan_gate(s, id, cell).map(|_| ()).map_err(|e| cap(&e)),
+        Opening::Gate | Opening::Switch => sim::dams::plan_gate(s, id, cell).map(|_| ()).map_err(|e| cap(&e)),
         Opening::Lock => sim::locks::check_order(s, id, cell).map_err(|e| cap(&e)),
     }
 }
@@ -268,6 +302,7 @@ pub fn opening_button(c: &Ctx, r: &mut Ui, id: BuildingId, o: Opening) {
     let (icon, word, cost, tip) = match o {
         Opening::Gate => (Icon::Lock, "Gate", w.gate.clone(), Tip::name("Gate").line("Let water through here", "")),
         Opening::Lock => (Icon::LockGates, "Lock", super::words::cost_sum(&w.gate, &w.lock), Tip::name("Lock").line("A gate beavers and rafts get past", "")),
+        Opening::Switch => (Icon::Push, "Switch", w.switch.clone(), Tip::name("Directional switch").line("Routes water and rafts by cardinal face", "")),
     };
     let tip = super::words::cost_lines(tip, &cost);
     let tip = if ok { tip.line("Click a lit cell", "").line("Shift", "place more").key("Esc") } else { tip.line(why, "") };
@@ -282,16 +317,17 @@ pub fn chips(c: &Ctx, u: &mut Ui, id: BuildingId, gates: &[sim::gates::Gate], ro
     let shown = if gates.len() > fit { fit - 1 } else { gates.len() };
     u.node(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(4.0), ..default() }, |r| {
         for g in &gates[..shown] {
-            let lock = sim::locks::has(s, g.cell);
+            let lock = !g.switch && sim::locks::has(s, g.cell);
             let brought = supplied(s, id, g.cell);
             let busy = s.agents.by_id.values().any(|a| matches!(a.task, sim::agents::Task::Work { site, cell: Some(cell), kind: sim::agents::WorkKind::Gate, .. } if site == id && cell == g.cell));
             let (text, col) = match brought {
                 Some((got, need)) => (format!("{}/{}", got.floor() as i64, need.round() as i64), WARN),
+                None if g.switch => (switch_label(g.switch_mask()), INK),
                 None => (format!("{} m", num(g.sill() - g.floor)), INK),
             };
             let picked = c.hud.gate_sel == Some((id, g.cell));
             let v = r.row(3.0, |x| {
-                x.icon(if lock { Icon::LockGates } else { Icon::Lock }, 12.0, col);
+                x.icon(if g.switch { Icon::Push } else if lock { Icon::LockGates } else { Icon::Lock }, 12.0, col);
                 x.bold(text, 11.0, col);
                 if busy {
                     x.icon(Icon::Beaver, 11.0, FUR);
@@ -301,9 +337,10 @@ pub fn chips(c: &Ctx, u: &mut Ui, id: BuildingId, gates: &[sim::gates::Gate], ro
             v.node.padding = UiRect::axes(Val::Px(6.0), Val::Px(0.0));
             v.node.flex_shrink = 0.0;
             v.skin(if picked { Skin::PebbleOn } else { Skin::Pebble });
-            let name = if lock { "Lock" } else { "Gate" };
+            let name = if g.switch { "Switch" } else if lock { "Lock" } else { "Gate" };
             let tip = match brought {
                 Some(_) => Tip::name(name).line("Brought", "of what it needs"),
+                None if g.switch => Tip::name(name).line("Open sides", switch_label(g.switch_mask())),
                 None => Tip::name(name).line(setting_name(g.setting), format!("sill {:.2} m", g.sill() + s.world.sea_level_m)),
             };
             v.tip(tip).action(HudAction::GateChip(id, g.cell));

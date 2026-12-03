@@ -140,6 +140,11 @@ pub fn thing_tip(s: &sim::SimState, t: Selection) -> Tip {
                     tip.push(TipLine::new(sp.name(), format!("{have}")).icon(species_icon(sp), species_color(sp)).sub());
                 }
             }
+            if b.is_complete() && sim::agents::is_store(b.kind) {
+                for g in Good::all().filter(|&g| sim::agents::accepts(b.kind, g) && (g.row().edible || g.row().exposed_decay > 0.0)) {
+                    tip.push(TipLine::new(format!("{} decay", g.name()), super::panels::storage_decay(s, b.kind, g)).icon(good_icon(g), good_color(g)));
+                }
+            }
             for (g, r) in s.ledger.building_rates(id) {
                 tip.push(TipLine::new(g.name(), format!("{}/d", num(r))).icon(good_icon(g), good_color(g)).color(GOOD));
             }

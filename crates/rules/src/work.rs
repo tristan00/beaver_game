@@ -232,11 +232,15 @@ pub enum Order {
 }
 
 pub fn keeps_load(sim: &SimState, b: BuildingId, load: Load) -> bool {
-    sim.buildings.building(b).is_some_and(|bd| bd.dam.is_some()) && !sim.maintenance.jobs.contains_key(&b) && load.good == crate::dams::material()
+    if sim.maintenance.jobs.contains_key(&b) { return false; }
+    let Some(bd) = sim.buildings.building(b) else { return false };
+    (bd.dam.is_some() && load.good == crate::dams::material())
+        || (bd.canal.is_some() && Some(load.good) == crate::canals::spoil_good())
 }
 
-pub fn carry_want(target: Option<BuildingId>, cap: f32) -> f32 {
+pub fn carry_want(sim: &SimState, target: Option<BuildingId>, cap: f32) -> f32 {
     match target {
+        Some(id) if sim.buildings.building(id).is_some_and(|b| b.canal.is_some()) => crate::canals::FILL_MUD_PER_STEP.min(cap),
         Some(_) => crate::dams::sticks_per_step().min(cap),
         None => (cap / crate::fields::MUD_PER_CELL).floor().max(1.0) * crate::fields::MUD_PER_CELL,
     }
@@ -267,8 +271,14 @@ pub fn wait_reason(sim: &SimState, p: &Workplace, upkeep: bool) -> Option<crate:
         let mat = crate::dams::material();
         if !crate::agents::has_good_source(sim, pond, mat) { return Some(Wait::Good(mat)); }
     }
-    if bd.canal.is_some() && crate::agents::frozen(sim) && crate::canals::has_work_for(sim, p.building, upkeep) {
-        return Some(Wait::Frozen);
+    if bd.canal.is_some() && crate::canals::has_work_for(sim, p.building, upkeep) {
+        if crate::agents::frozen(sim) { return Some(Wait::Frozen); }
+        if crate::canals::has_raise_work(sim, p.building, upkeep)
+            && let Some(mat) = crate::canals::spoil_good()
+            && !crate::agents::has_good_source(sim, pond, mat)
+        {
+            return Some(Wait::Good(mat));
+        }
     }
     None
 }
@@ -285,7 +295,7 @@ pub fn urgency(sim: &SimState, b: BuildingId) -> f32 {
     if let Some(k) = bd.canal.as_deref() {
         let worst = k.cells.iter()
             .filter(|c| crate::canals::cell_needs_work(sim, b, c.cell, true))
-            .map(|c| ((sim.height.get(c.cell.0, c.cell.1).copied().unwrap_or(c.target) - c.target) / crate::canals::DIG_STEP).clamp(0.0, 1.0))
+            .map(|c| ((sim.height.get(c.cell.0, c.cell.1).copied().unwrap_or(c.target) - c.target).abs() / crate::canals::DIG_STEP).clamp(0.0, 1.0))
             .fold(0.0f32, f32::max);
         return (0.15 + 0.55 * worst).clamp(0.05, 0.75);
     }
@@ -338,7 +348,17 @@ pub fn orders(sim: &SimState, site: BuildingId, ag: &Agent, upkeep: bool) -> Vec
             }
         }
         if let Some((c, false)) = job && !crate::agents::frozen(sim) {
-            out.push(Order::Work { cell: Some(c), kind: WorkKind::Dig });
+            if crate::canals::cell_raises(sim, site, c) {
+                if let Some(mat) = crate::canals::spoil_good() {
+                    if ag.load.is_some_and(|l| l.good == mat) {
+                        out.push(Order::Work { cell: Some(c), kind: WorkKind::Dig });
+                    } else {
+                        out.push(Order::Carry { good: mat, want: crate::canals::FILL_MUD_PER_STEP, target: c });
+                    }
+                }
+            } else {
+                out.push(Order::Work { cell: Some(c), kind: WorkKind::Dig });
+            }
         }
         return out;
     }
@@ -390,6 +410,10 @@ pub fn validate_work(sim: &SimState, ag: &mut Agent, on_site: bool, is_mend: boo
         WorkKind::Dig | WorkKind::Gate => {
             if !on_site || (kind == WorkKind::Dig && crate::agents::frozen(sim)) { crate::agents::abandon(ag); return false; }
             let c = cell.expect("waterworks cell");
+            if kind == WorkKind::Dig && crate::canals::cell_raises(sim, site, c) {
+                let mat = crate::canals::spoil_good();
+                if ag.load.filter(|l| Some(l.good) == mat).is_none() { ag.path = None; ag.task = Task::Idle; return false; }
+            }
             let still = if kind == WorkKind::Gate {
                 crate::canals::gate_owner(sim, c) == Some(site) && crate::gates::ready_at(sim, site, c)
             } else {
@@ -465,7 +489,21 @@ pub fn apply_labour(sim: &mut SimState, ag: &mut Agent, site: BuildingId, cell: 
             let need = k.spec().work;
             let p = progress + labour;
             if p + EPS < need { ag.task = Task::Work { site, cell, kind, progress: p }; return true; }
-            let ok = crate::canals::dig(sim, site, c).is_ok();
+            let ok = if crate::canals::cell_raises(sim, site, c) {
+                let Some(load) = ag.load else { ag.task = Task::Idle; return false; };
+                let src = (!load.booked).then(|| crate::agents::producer(sim, ag));
+                let use_kind = if spend == Spend::Upkeep { Use::Repairs } else { Use::Sites };
+                let pond = crate::ponds::pond_of_beaver(sim, ag.id);
+                let used = crate::canals::fill(sim, site, c, load.amount, pond, src, use_kind);
+                if used > 0.0 {
+                    crate::works::note(sim, site, spend, 0.0, Some((load.good, used)));
+                    crate::agents::record_carry_deeds(sim, ag, site, load.good, used, load.booked);
+                }
+                ag.load = (load.amount - used > EPS).then_some(Load { amount: load.amount - used, ..load });
+                used > 0.0
+            } else {
+                crate::canals::dig(sim, site, c).is_ok()
+            };
             if ok {
                 credit(sim, Some(k), need);
                 if spend == Spend::Build {

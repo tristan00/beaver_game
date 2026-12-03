@@ -3,8 +3,10 @@ pub mod foliage;
 pub mod vegetation_review;
 mod authored;
 pub mod review;
+pub mod work_review;
 mod effects;
 mod fields;
+mod goods;
 mod islands;
 mod meshgen;
 mod models;
@@ -103,19 +105,19 @@ struct Models {
     chips: Handle<Mesh>,
     dig_clods: Handle<Mesh>,
     forage_bits: Handle<Mesh>,
-    loads: Vec<Handle<Mesh>>,
-    paw_loads: Vec<Handle<Mesh>>,
-    heaps: Vec<Handle<Mesh>>,
+    loads: Vec<Vec<Handle<Mesh>>>,
+    heaps: Vec<Vec<Handle<Mesh>>>,
     felled: HashMap<(sim::trees::Tree, Season, u8, bool, bool), Handle<Mesh>>,
     plants: Vec<Handle<Mesh>>,
     boulders: Vec<Handle<Mesh>>,
     damp: Handle<StandardMaterial>,
     wake: Handle<Mesh>,
     blob: Handle<Mesh>,
-    structs: HashMap<(sim::buildings::BuildingKind, u8, u8, bool), Handle<Mesh>>,
+    structs: HashMap<(sim::buildings::BuildingKind, u8, u32, bool), Handle<Mesh>>,
     reinforcements: HashMap<(sim::buildings::BuildingKind, bool), Handle<Mesh>>,
     dams: HashMap<(u8, u32, u32, structures::DamStage, bool, u8, bool), Handle<Mesh>>,
     gate_frame: Handle<Mesh>,
+    switch_frames: Vec<Handle<Mesh>>,
     basin_rim: Handle<Mesh>,
 }
 
@@ -139,7 +141,7 @@ impl Models {
 struct TreeLod { stage: sim::forestry::TreeStage, species: sim::trees::Tree, lod: u8, season: Season, cutaway: bool }
 
 #[derive(Component)]
-pub(super) struct BuildingLod { pub kind: sim::buildings::BuildingKind, pub stage: u8, pub look_bits: u8, pub far: bool }
+pub(super) struct BuildingLod { pub kind: sim::buildings::BuildingKind, pub stage: u8, pub look_bits: u32, pub far: bool }
 
 #[derive(Component)]
 pub(super) struct DamLod { pub steps: u8, pub len: u32, pub variant: u32, pub stage: structures::DamStage, pub faced: bool, pub season: u8, pub far: bool }
@@ -250,9 +252,8 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
         forage_bits: build_mesh(&mut meshes, models::forage_bits),
         wake: build_mesh(&mut meshes, models::wake),
         blob: build_mesh(&mut meshes, models::blob_shadow),
-        loads: sim::buildings::Good::all().map(|g| meshes.add(models::load_mesh(g))).collect(),
-        paw_loads: sim::buildings::Good::all().map(|g| meshes.add(models::paw_load_mesh(g))).collect(),
-        heaps: sim::buildings::Good::all().map(|g| meshes.add(models::heap_mesh(g))).collect(),
+        loads: sim::buildings::Good::all().map(|g| (1..=goods::LOAD_ITEMS).map(|n| meshes.add(models::load_mesh(g, n))).collect()).collect(),
+        heaps: sim::buildings::Good::all().map(|g| (1..=goods::PILE_ITEMS).map(|n| meshes.add(models::heap_mesh(g, n))).collect()).collect(),
         felled: HashMap::new(),
         plants: sim::plants::Plant::all().flat_map(|p| Season::all().map(move |s| (p, s))).map(|(p, s)| meshes.add(plants::plant_mesh(p, s))).collect(),
         boulders: (0..rocks::BOULDER_VARIANTS).map(|v| meshes.add(rocks::boulder_mesh(v))).collect(),
@@ -260,6 +261,7 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
         reinforcements: HashMap::new(),
         dams: HashMap::new(),
         gate_frame: build_mesh(&mut meshes, structures::gate_frame),
+        switch_frames: (0..16u8).map(|m| build_mesh(&mut meshes, |mb| structures::switch_frame(mb, m))).collect(),
         basin_rim: build_mesh(&mut meshes, structures::basin_pebble_rim),
     });
 }
@@ -394,6 +396,7 @@ fn update_structure_lod(
     }
     *last_cam = Some(cam_q);
     for (t, mut lod, mut mesh) in &mut set.p1() {
+        if lod.kind.row().exposed { continue; }
         let want = t.translation.distance_squared(c) >= d2_lim;
         if want != lod.far {
             lod.far = want;

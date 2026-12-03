@@ -534,7 +534,7 @@ pub(super) fn sync_locks(
 }
 
 #[derive(Default)]
-pub(super) struct RaftSync { drawn: SyncedMap<u32, (Entity, Entity, Entity, Option<sim::buildings::Good>, f32)> }
+pub(super) struct RaftSync { drawn: SyncedMap<u32, (Entity, Entity, Entity, Option<(sim::buildings::Good, u8)>, f32)> }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_rafts(
@@ -544,14 +544,14 @@ pub(super) fn sync_rafts(
     mut tr: Query<(&mut Transform, &mut Visibility), With<RaftMark>>,
 ) {
     let (Some(m), Some(hm)) = (models, hm) else { return };
-    let despawn_raft = |c: &mut Commands, (e, ..): (Entity, Entity, Entity, Option<sim::buildings::Good>, f32)| { c.entity(e).despawn(); };
+    let despawn_raft = |c: &mut Commands, (e, ..): (Entity, Entity, Entity, Option<(sim::buildings::Good, u8)>, f32)| { c.entity(e).despawn(); };
     let s = &sim.0;
     st.drawn.reset_if(s.instance, &mut commands, despawn_raft);
     st.drawn.retain_keys(|id| s.fleet.get(*id).is_some(), &mut commands, despawn_raft);
     for b in &s.fleet.rafts {
         let entry = st.drawn.map.entry(b.id).or_insert_with(|| {
             let e = commands.spawn((Mesh3d(hm.raft.clone()), MeshMaterial3d(m.white.clone()), Transform::default(), Visibility::Inherited, RaftMark)).id();
-            let h = commands.spawn((Mesh3d(m.heaps[0].clone()), MeshMaterial3d(m.white.clone()), Transform::from_xyz(0.0, 0.16, -0.08).with_scale(Vec3::splat(1.25)), Visibility::Hidden, RaftMark, ChildOf(e))).id();
+            let h = commands.spawn((Mesh3d(m.heaps[0][0].clone()), MeshMaterial3d(m.white.clone()), Transform::from_xyz(0.0, 0.16, -0.08).with_scale(Vec3::splat(1.25)), Visibility::Hidden, RaftMark, ChildOf(e))).id();
             let w = commands.spawn((Mesh3d(m.wake.clone()), MeshMaterial3d(m.wake_mat.clone()), Transform::from_xyz(0.0, 0.04, 1.45).with_scale(Vec3::new(1.15, 1.0, 1.1)), Visibility::Hidden, bevy::light::NotShadowCaster, RaftMark, ChildOf(e))).id();
             let dock_yaw = s.buildings.buildings.iter().find(|bd| bd.kind.docks_rafts() && bd.cells().any(|c| c.0.abs_diff(b.cell.0).max(c.1.abs_diff(b.cell.1)) <= 2))
                 .map_or(0.0, |bd| super::sim_sync::building_yaw(s, bd));
@@ -575,15 +575,15 @@ pub(super) fn sync_rafts(
         if let Ok((mut t, _)) = tr.get_mut(e) {
             *t = Transform::from_translation(pos + Vec3::Y * bob).with_rotation(Quat::from_rotation_y(yaw) * Quat::from_rotation_z(0.03 * (clock.0 * 1.1 + b.id as f32).sin())).with_scale(Vec3::splat(0.55));
         }
-        let good = pushed.and_then(|(_, a)| a.load.map(|l| l.good));
-        if entry.3 != good {
-            entry.3 = good;
-            if let Some(g) = good {
-                commands.entity(h).insert(Mesh3d(m.heaps[g.index()].clone()));
+        let cargo = pushed.and_then(|(_, a)| a.load.map(|l| (l.good, super::goods::count(l.amount, sim::raft_landing::RAFT_LOADS * sim::agents::load_size(l.good), super::goods::PILE_ITEMS)))).filter(|(_, n)| *n > 0);
+        if entry.3 != cargo {
+            entry.3 = cargo;
+            if let Some((g, count)) = cargo {
+                commands.entity(h).insert(Mesh3d(m.heaps[g.index()][(count - 1) as usize].clone()));
             }
         }
         if let Ok((_, mut v)) = tr.get_mut(h) {
-            v.set_if_neq(if good.is_some() { Visibility::Inherited } else { Visibility::Hidden });
+            v.set_if_neq(if cargo.is_some() { Visibility::Inherited } else { Visibility::Hidden });
         }
         if let Ok((mut wt, mut v)) = tr.get_mut(w) {
             let on = drawn_hauler.is_some();

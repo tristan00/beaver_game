@@ -24,7 +24,7 @@ fn step_move(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, from: Opt
                     Some(b) => matches!(duty, Duty::Build(x) | Duty::Mend(x) if *x == b) && rules::work::needs_work(sim, b, ag.is_mender()),
                     None => matches!(duty, Duty::Farm) && !frozen(sim),
                 };
-                (ok, rules::work::carry_want(target, cap))
+                (ok, rules::work::carry_want(sim, target, cap))
             }
             Dest::Work(spot) => {
                 let out = rules::supply::missing(sim, spot, good) - promised(sim, to, good, Some(ag.id));
@@ -109,14 +109,15 @@ fn step_move(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, from: Opt
                 (true, Duty::Haul(mound)) => rules::ponds::pond_of_building(sim, *mound),
                 _ => rules::ponds::pond_of_beaver(sim, ag.id),
             };
-            if rules::ponds::pond_store_space(sim, pond, load.good) <= EPS { return drop_load(sim, ag); }
+            if rules::ponds::pond_store_space(sim, pond, load.good) <= EPS { ag.path = None; return note(ag, true); }
             let target = if open_stores_in_pond(sim, pond, load.good).any(|b| b.id == dest && sim.buildings.store_space(b.id, load.good) > WORK_EPS && place_in_lodge_range(sim, ag.id, b.id) && !rules::predators::building_in_view(sim, b.id)) {
                 dest
             } else {
                 let clear: Vec<_> = open_stores_in_pond(sim, pond, load.good)
                     .filter(|b| sim.buildings.store_space(b.id, load.good) > WORK_EPS && place_in_lodge_range(sim, ag.id, b.id) && !rules::predators::building_in_view(sim, b.id) && reaches_place(sim, ag.id, ag.cell, b.id))
                     .map(|b| (b.id, b.cells().collect::<Vec<_>>())).collect();
-                if let Some((id, path)) = nearest_by_route(sim, ag, &[], clear.into_iter()) {
+                let protected = clear.iter().filter(|(id, _)| sim.buildings.building(*id).is_some_and(|b| !b.kind.row().exposed)).cloned();
+                if let Some((id, path)) = nearest_by_route(sim, ag, &[], protected).or_else(|| nearest_by_route(sim, ag, &[], clear.into_iter())) {
                     (ag.task, ag.path) = (Task::Move { from: None, to: Dest::Store(id), good: load.good, haul }, Some(path));
                     id
                 } else {
@@ -146,7 +147,7 @@ fn step_move(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, from: Opt
             record_carry_deeds(sim, ag, target, load.good, taken, haul);
             match res {
                 Ok(got) if got >= load.amount - WORK_EPS => { ag.load = None; ag.task = Task::Idle; note(ag, true); }
-                Ok(got) if got > WORK_EPS => { ag.load = Some(Load { amount: load.amount - got, ..load }); drop_load(sim, ag); }
+                Ok(got) if got > WORK_EPS => { ag.load = Some(Load { amount: load.amount - got, ..load }); ag.task = carry_task(ag.load); }
                 _ => drop_load(sim, ag),
             }
         }

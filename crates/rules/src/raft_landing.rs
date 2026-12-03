@@ -80,6 +80,8 @@ pub struct Fleet {
     #[serde(skip)]
     wet: Vec<bool>,
     #[serde(skip)]
+    had_switches: bool,
+    #[serde(skip)]
     regions_key: Option<(u64, u64, u64)>,
     #[serde(skip)]
     pub recent_routes: Vec<(f64, Vec<Cell>)>,
@@ -201,7 +203,11 @@ pub fn route(sim: &SimState, from: Cell, to: &[Cell]) -> Option<Path> {
             if !raft_water(sim, n) {
                 continue;
             }
-            if dx != 0 && dy != 0 && !corner_ok(sim, c, n) {
+            if dx == 0 || dy == 0 {
+                if sim.water.face_blocked(c, n) {
+                    continue;
+                }
+            } else if !corner_ok(sim, c, n) {
                 continue;
             }
             let Some(step) = sim.nav.move_cost(c, n, RAFT_PACE) else { continue };
@@ -238,13 +244,19 @@ pub fn joined(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
 
 fn corner_ok(sim: &SimState, a: Cell, b: Cell) -> bool {
     let lock = |c: Cell| sim.nav.surface_at(c) == Some(Surface::Lock);
-    lock(a) || lock(b) || (raft_water(sim, (b.0, a.1)) && raft_water(sim, (a.0, b.1)))
+    let c1 = (b.0, a.1);
+    let c2 = (a.0, b.1);
+    let path1 = !sim.water.face_blocked(a, c1) && !sim.water.face_blocked(c1, b);
+    let path2 = !sim.water.face_blocked(a, c2) && !sim.water.face_blocked(c2, b);
+    if !path1 && !path2 { return false; }
+    lock(a) || lock(b) || (raft_water(sim, c1) && raft_water(sim, c2))
 }
 
 fn label_regions(sim: &mut SimState) {
     let (w, h) = (sim.nav.surface.width(), sim.nav.surface.height());
     let wet: Vec<bool> = (0..w * h).map(|i| raft_water(sim, (i % w, i / w))).collect();
-    if !sim.fleet.regions.is_empty() && sim.fleet.wet == wet {
+    let has_sw = !sim.water.switches.is_empty();
+    if !sim.fleet.regions.is_empty() && sim.fleet.wet == wet && !has_sw && !sim.fleet.had_switches {
         return;
     }
     let mut regions = vec![0u32; w * h];
@@ -259,14 +271,17 @@ fn label_regions(sim: &mut SimState) {
         queue.push_back(start);
         while let Some(i) = queue.pop_front() {
             let (x, y) = ((i % w) as i32, (i / w) as i32);
+            let from = (x as usize, y as usize);
             for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
                 let (nx, ny) = (x + dx, y + dy);
                 if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
                     continue;
                 }
                 let j = ny as usize * w + nx as usize;
+                let to = (nx as usize, ny as usize);
                 let corner = dx != 0 && dy != 0;
-                if wet[j] && regions[j] == 0 && (!corner || corner_ok(sim, (x as usize, y as usize), (nx as usize, ny as usize))) {
+                let step_ok = if corner { corner_ok(sim, from, to) } else { !sim.water.face_blocked(from, to) };
+                if wet[j] && regions[j] == 0 && step_ok {
                     regions[j] = next;
                     queue.push_back(j);
                 }
@@ -274,6 +289,7 @@ fn label_regions(sim: &mut SimState) {
         }
     }
     sim.fleet.wet = wet;
+    sim.fleet.had_switches = has_sw;
     sim.fleet.regions = regions;
 }
 

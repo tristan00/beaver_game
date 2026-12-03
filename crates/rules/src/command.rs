@@ -16,6 +16,7 @@ pub enum Command {
     GrowCanal { canal: buildings::BuildingId, growth: canals::CanalGrowth, cells: Vec<water::Cell> },
     PlaceArea { kind: buildings::BuildingKind, area: crate::work::Area },
     AddDamGate { dam: buildings::BuildingId, cell: water::Cell },
+    AddSwitch { building: buildings::BuildingId, cell: water::Cell, mask: u8 },
     SetGate { building: buildings::BuildingId, cell: water::Cell, setting: gates::GateSetting },
     UpgradeLock { building: buildings::BuildingId, cell: water::Cell },
     RemoveGate { building: buildings::BuildingId, cell: water::Cell },
@@ -31,6 +32,8 @@ pub enum Command {
     SetShoreLimit { #[serde(default)] pond: ponds::PondId, role: jobs::Job, cells: Option<u16> },
     SetAutoAssign { #[serde(default)] pond: ponds::PondId, on: bool },
     SetPondLeader { pond: ponds::PondId, beaver: Option<colony::BeaverId> },
+    SetPondManage { pond: ponds::PondId, on: bool },
+    SetPondDirective { pond: ponds::PondId, directive: ponds::PondDirective },
     PairBeavers { a: colony::BeaverId, b: colony::BeaverId, lodge: buildings::BuildingId },
     MigrateFamily { family: colony::FamilyId, lodge: buildings::BuildingId },
     ExileBeaver { beaver: colony::BeaverId },
@@ -89,6 +92,13 @@ impl SimState {
                     dams::add_gate(self, dam, cell)
                 }
             }
+            Command::AddSwitch { building, cell, mask } => {
+                if canals::canal(self, building).is_some() {
+                    canals::add_switch(self, building, cell, mask)
+                } else {
+                    dams::add_switch(self, building, cell, mask)
+                }
+            }
             Command::SetGate { building, cell, setting } => gates::set_gate(self, building, cell, setting),
             Command::UpgradeLock { building, cell } => crate::locks::order(self, building, cell),
             Command::RemoveGate { building, cell } => crate::gates::remove(self, building, cell),
@@ -142,14 +152,17 @@ impl SimState {
                 r
             }
             Command::SetPondLeader { pond, beaver } => ponds::set_leader(self, pond, beaver),
-            Command::PairBeavers { a, b, lodge } => {
-                self.colony.pair_beavers(a, b, lodge, &self.buildings.buildings)
-                    .map_err(|e| SimError::InvalidCommand(format!("{e:?}")))?;
-                relocate_agents(self, &[a, b], lodge);
-                ponds::invalidate(self);
-                ponds::step(self);
+            Command::SetPondManage { pond, on } => {
+                ponds::set_auto_manage(self, pond, on)?;
+                if on { crate::pond_ai::step_pond(self, pond); }
                 Ok(())
             }
+            Command::SetPondDirective { pond, directive } => {
+                ponds::set_directive(self, pond, directive)?;
+                crate::pond_ai::step_pond(self, pond);
+                Ok(())
+            }
+            Command::PairBeavers { a, b, lodge } => pair_beavers_internal(self, a, b, lodge),
             Command::MigrateFamily { family, lodge } => {
                 let members = self.colony.migrate_family(family, lodge, &self.buildings.buildings)
                     .map_err(|e| SimError::InvalidCommand(format!("{e:?}")))?;
@@ -173,6 +186,15 @@ impl SimState {
         if res.is_ok() { agents::wake_idle(self); }
         res
     }
+}
+
+pub(crate) fn pair_beavers_internal(sim: &mut SimState, a: colony::BeaverId, b: colony::BeaverId, lodge: buildings::BuildingId) -> Result<(), SimError> {
+    sim.colony.pair_beavers(a, b, lodge, &sim.buildings.buildings)
+        .map_err(|e| SimError::InvalidCommand(format!("{e:?}")))?;
+    relocate_agents(sim, &[a, b], lodge);
+    ponds::invalidate(sim);
+    ponds::step(sim);
+    Ok(())
 }
 
 fn relocate_agents(sim: &mut SimState, members: &[colony::BeaverId], lodge: buildings::BuildingId) {

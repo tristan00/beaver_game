@@ -53,10 +53,12 @@ fn find_food(sim: &SimState, wl: &mut Wildlife, a: &Animal) -> Option<(Cell, Foo
     let n = sim.nav.surface.width();
     let r = SEARCH_RADIUS as f32;
     if wl.unit() < PILE_CHANCE {
-        let pile = sim.work.piles.items.iter().filter(|p| p.good == rules::buildings::Good::food() && dist(centre(p.cell), a.pos) <= r * 2.0).min_by(|x, y| dist(centre(x.cell), a.pos).total_cmp(&dist(centre(y.cell), a.pos)));
-        if let Some(p) = pile {
-            return Some((p.cell, Food::Pile(p.id)));
-        }
+        let food = rules::buildings::Good::food();
+        let loose = sim.work.piles.items.iter().filter(|p| p.good == food && p.amount > 0.05).map(|p| (p.cell, Food::Pile(p.id)));
+        let stores = sim.buildings.buildings.iter().filter(|b| b.is_complete() && b.kind.row().exposed && sim.buildings.stores.stock_of(b.id, food) > 0.05)
+            .map(|b| ((b.pos.0 + 1, b.pos.1 + 1), Food::Stockpile(b.id)));
+        if let Some(target) = loose.chain(stores).filter(|(c, _)| dist(centre(*c), a.pos) <= r * 2.0 && walkable(sim, *c))
+            .min_by(|x, y| dist(centre(x.0), a.pos).total_cmp(&dist(centre(y.0), a.pos))) { return Some(target); }
     }
     let seedlings = a.kind != Kind::Bird && wl.unit() < SEEDLING_CHANCE;
     let _ = n;
@@ -159,6 +161,12 @@ fn eat(sim: &mut SimState, wl: &mut Wildlife, food: Food, amount: f32) -> f32 {
     match food {
         Food::Plant(id) => sim.resources.take(id, amount).map_or(0.0, |(_, g)| g),
         Food::Pile(id) => sim.work.piles.take(id, amount),
+        Food::Stockpile(id) => {
+            let food = rules::buildings::Good::food();
+            let taken = amount.min(sim.buildings.stores.stock_of(id, food));
+            sim.buildings.stores.withdraw_from_for(id, rules::ponds::pond_of_building(sim, id), food, taken, rules::buildings::Use::Other);
+            taken
+        }
         Food::Seedling(id) => {
             if sim.resources.get(id).is_some() {
                 sim.resources.keep(|r| r.id != id);
@@ -174,6 +182,7 @@ fn food_left(sim: &SimState, food: Food) -> bool {
         Food::Plant(id) => sim.resources.get(id).is_some(),
         Food::Seedling(id) => sim.resources.get(id).is_some(),
         Food::Pile(id) => sim.work.piles.get(id).is_some_and(|p| p.amount > 0.05),
+        Food::Stockpile(id) => sim.buildings.building(id).is_some_and(|b| b.kind.row().exposed) && sim.buildings.stores.stock_of(id, rules::buildings::Good::food()) > 0.05,
     }
 }
 

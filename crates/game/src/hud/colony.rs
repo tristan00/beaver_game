@@ -105,6 +105,19 @@ fn free_dot(r: &mut Ui) {
     r.add(VNode::new(Node { width: Val::Px(7.0), height: Val::Px(7.0), border_radius: BorderRadius::all(Val::Px(3.5)), ..default() })).bg(ACCENT);
 }
 
+fn leader_auto_button(r: &mut Ui, s: &sim::SimState, pid: PondId, icon: Icon, label: &str) {
+    let mgr = sim::ponds::auto_manage(s, pid);
+    let has_l = s.ponds.leaders.contains_key(&pid);
+    let tip = if has_l {
+        Tip::name("Leader auto-manage")
+            .with_value(if mgr { "On" } else { "Off" })
+            .line("Leader assigns jobs, builds stores & lodges, and follows directive", "")
+    } else {
+        Tip::name("Leader auto-manage").line("Appoint a pond leader first", "")
+    };
+    r.small_button(Some(icon), Some(label), has_l.then_some(HudAction::Cmd(sim::Command::SetPondManage { pond: pid, on: !mgr })), tip, if mgr { Small::On } else { Small::Idle });
+}
+
 fn pond_chip(r: &mut Ui, label: &str, on: bool, hc: sim::jobs::Headcount, a: HudAction) {
     let tip = Tip::name(label).line("Working", format!("{}", hc.working)).line("Free", format!("{}", hc.free));
     let v = r.node(Node { padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)), column_gap: Val::Px(5.0), align_items: AlignItems::Center, ..default() }, |x| {
@@ -165,6 +178,9 @@ fn work_tab(c: &Ctx, u: &mut Ui) {
             r.text(format!("· {} young", hc.kits), 11.0, MUTED);
         }
         r.spacer();
+        if pid.dam().is_some() {
+            leader_auto_button(r, s, pid, Icon::Adult, "Leader");
+        }
         r.small_button(
             Some(Icon::Jobs),
             Some("Auto assign"),
@@ -334,6 +350,7 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
 
     u.rule();
     let leader = pond.leader.and_then(|id| s.colony.beaver(id));
+    let dir = sim::ponds::directive(s, pid);
     u.row(6.0, |r| {
         r.icon(Icon::Adult, 14.0, ACCENT);
         r.text("Leader:", 12.0, MUTED);
@@ -344,7 +361,44 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
             }
             None => { r.text("None", 12.0, MUTED); }
         }
+        r.spacer();
+        leader_auto_button(r, s, pid, Icon::Jobs, "Leader auto");
     }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(2.0); });
+
+    u.row(5.0, |r| {
+        use sim::PondDirective as D;
+        r.text("Directive:", 11.0, MUTED);
+        let food = Good::food();
+        let cur_supply = match dir { D::Supply(g) => g, _ => food };
+        for (lbl, d, desc) in [
+            ("Balanced", D::Balanced, "Keep food, wood, mud, and upkeep steady"),
+            ("Grow", D::Grow, "Prioritize food surplus, lodges, and pairing"),
+            ("Supply", D::Supply(cur_supply), "Specialize on one good and export via rafts"),
+            ("Projects", D::Projects, "Focus builders, mud diggers, fellers, and haulers on works"),
+        ] {
+            let on = std::mem::discriminant(&dir) == std::mem::discriminant(&d);
+            r.small_button(
+                None,
+                Some(lbl),
+                Some(HudAction::Cmd(sim::Command::SetPondDirective { pond: pid, directive: d })),
+                Tip::name(lbl).line(desc, ""),
+                if on { Small::On } else { Small::Idle },
+            );
+        }
+        if let D::Supply(sel_g) = dir {
+            r.text("·", 11.0, MUTED);
+            for g in Good::all() {
+                let on = g == sel_g;
+                r.small_button(
+                    Some(good_icon(g)),
+                    Some(g.name()),
+                    Some(HudAction::Cmd(sim::Command::SetPondDirective { pond: pid, directive: D::Supply(g) })),
+                    Tip::name(format!("Supply {}", g.name())).line("Focus workers on this good and balance exports", ""),
+                    if on { Small::On } else { Small::Idle },
+                );
+            }
+        }
+    }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(3.0); });
 
     let mut adults: Vec<&sim::colony::Beaver> = s.colony.beavers.iter()
         .filter(|b| b.stage == Stage::Adult && sim::ponds::pond_of_beaver(s, b.id) == pid).collect();

@@ -73,7 +73,7 @@ pub fn animal_name(k: sim::wildlife::Kind) -> &'static str {
     match k {
         sim::wildlife::Kind::Deer => "Deer",
         sim::wildlife::Kind::Rabbit => "Rabbit",
-        sim::wildlife::Kind::Bird => "Bird",
+        sim::wildlife::Kind::Bird => "American robin",
     }
 }
 
@@ -85,6 +85,7 @@ pub fn animal_doing(a: &sim::wildlife::Animal) -> (Icon, &'static str) {
             Food::Plant(_) => (crate::hud::words::resource_icon(sim::resources::ResourceKind::food_plant(false)), "Eating a plant"),
             Food::Seedling(_) => (Icon::Seedling, "Eating a seedling"),
             Food::Pile(_) => (crate::hud::words::good_icon(sim::buildings::Good::food()), "Eating dropped food"),
+            Food::Stockpile(_) => (Icon::Stockpile, "Eating stockpiled food"),
         },
         Doing::Rest { .. } => (Icon::Idle, "Resting"),
         Doing::Flee => (Icon::Fast2, "Fleeing"),
@@ -151,6 +152,7 @@ pub fn place_error(e: &sim::buildings::BuildError) -> String {
         BuildError::OutOfBounds => "Off map".into(),
         BuildError::Blocked => "Occupied".into(),
         BuildError::NeedsWater => "No water".into(),
+        BuildError::NeedsLand => "Needs dry land".into(),
         BuildError::TooClose => "Too close".into(),
         BuildError::BlocksDoor => "Blocks door".into(),
         BuildError::TooDeep => "Too deep".into(),

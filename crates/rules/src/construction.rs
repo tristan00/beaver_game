@@ -30,6 +30,9 @@ impl SimState {
         if cells.iter().any(|&c| crate::locks::reserved(self, c, None) || self.resources.boulder_at(c)) {
             return Err(BuildError::Blocked);
         }
+        if kind.row().exposed && cells.iter().any(|&c| self.resources.at(c).any(|r| r.kind.is_solid())) {
+            return Err(BuildError::Blocked);
+        }
         let terrain = buildings::Terrain { depth: &self.water.depth };
         self.buildings.can_place_site(kind, pos, terrain)
     }
@@ -49,6 +52,14 @@ impl SimState {
             .place_site(kind, pos, terrain)
             .map_err(|e| SimError::InvalidCommand(e.to_string()))?;
         let spec = kind.spec();
+        if self.buildings.building(id).is_some_and(|b| b.is_complete()) {
+            let b = self.buildings.building(id).unwrap();
+            self.work.add_complete(b).map_err(|e| SimError::InvalidCommand(format!("{e:?}")))?;
+            self.buildings.update_capacity(buildings::Terrain { depth: &self.water.depth });
+            crate::ponds::invalidate(self);
+            agents::wake_idle(self);
+            return Ok(id);
+        }
         if let Err(e) = self.work.add_site(id, kind, &spec.cost, spec.work) {
             self.buildings.buildings.retain(|b| b.id != id);
             return Err(SimError::InvalidCommand(format!("{e:?}")));

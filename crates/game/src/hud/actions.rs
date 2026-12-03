@@ -227,6 +227,12 @@ pub(super) fn button_actions(
                 hud.sort = if hud.sort.0 == col { (col, !hud.sort.1) } else { (col, !matches!(col, BeaverCol::Pond | BeaverCol::Name | BeaverCol::Family | BeaverCol::Job | BeaverCol::Doing)) };
             }
             HudAction::Journal(open) => hud.journal_open = open,
+            HudAction::JournalExpand(day, group) => {
+                let key = (day, group);
+                if !hud.journal_expanded.remove(&key) {
+                    hud.journal_expanded.insert(key);
+                }
+            }
             HudAction::GoTo(at) => {
                 if hud.ledger().is_some() { hud.set_overlay(None); }
                 match at {

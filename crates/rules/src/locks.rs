@@ -168,9 +168,10 @@ pub fn pending(sim: &SimState, c: Cell) -> bool {
 }
 
 pub fn order_cost(sim: &SimState, building: BuildingId, cell: Cell) -> Vec<crate::buildings::Amount> {
-    let mut cost: Vec<crate::buildings::Amount> = crate::gates::cost(crate::gates::Piece::Lock).0.to_vec();
+    let w = &crate::content::content().works;
+    let mut cost: Vec<crate::buildings::Amount> = w.lock.clone();
     if crate::gates::gate_of(sim, building, cell).is_none_or(|g| !g.built) {
-        for &(g, a) in crate::gates::cost(crate::gates::Piece::Build).0 {
+        for &(g, a) in &w.gate {
             match cost.iter_mut().find(|c| c.0 == g) { Some(c) => c.1 += a, None => cost.push((g, a)) }
         }
     }
@@ -187,6 +188,7 @@ pub fn check_order(sim: &SimState, building: BuildingId, cell: Cell) -> Result<(
         None if crate::dams::dam(sim, building).is_some() => { crate::dams::plan_gate(sim, building, cell)?; }
         None if crate::canals::canal(sim, building).is_some() => { crate::canals::plan_gate(sim, building, cell)?; }
         None => return Err("no gate there".into()),
+        Some(g) if g.switch => return Err("cannot upgrade a directional switch to a lock".into()),
         Some(g) if !g.built => crate::gates::check_unlocked(sim)?,
         Some(_) => {}
     }

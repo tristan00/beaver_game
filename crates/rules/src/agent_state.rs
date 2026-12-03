@@ -665,7 +665,7 @@ pub fn gatherable(r: &Resource) -> bool {
 }
 
 pub fn worth_fetching(sim: &SimState, pond: crate::ponds::PondId, good: Good) -> bool {
-    crate::ponds::pond_store_space(sim, pond, good) > EPS || open_stores_in_pond(sim, pond, good).next().is_none()
+    crate::ponds::pond_store_space(sim, pond, good) > EPS
 }
 
 pub fn drop_spots(sim: &SimState, pond: crate::ponds::PondId, good: Good, from: Cell) -> Vec<Cell> {

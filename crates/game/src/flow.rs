@@ -154,6 +154,7 @@ fn watch_collapse(mut sim: ResMut<Sim>, mut notices: ResMut<crate::hud::Notices>
     use crate::hud::{NoticeAt, BAD, GOOD, INK, MUTED};
     use crate::icons::Icon;
     let events = if sim.0.colony.events.is_empty() { Vec::new() } else { sim.0.colony.take_events() };
+    notices.1 = sim.0.time_days;
     let now = time.elapsed_secs();
     let name_of = |names: &std::collections::HashMap<u64, String>, s: &sim::SimState, id: sim::colony::BeaverId| {
         s.colony.beaver(id).map(|b| b.name.clone()).or_else(|| names.get(&id.0).cloned()).unwrap_or_default()
@@ -164,25 +165,25 @@ fn watch_collapse(mut sim: ResMut<Sim>, mut notices: ResMut<crate::hud::Notices>
         match &e.event {
             E::Died { id, cause, at } => {
                 use sim::colony::DeathCause as C;
-                let (icon, why) = match cause {
-                    C::Starvation => (crate::hud::words::good_icon(sim::buildings::Good::food()), "starved"),
-                    C::Cold => (Icon::Winter, "froze"),
-                    C::Injury => (Icon::Health, "died of injury"),
-                    C::Exhaustion => (Icon::Hourglass, "worked to death"),
-                    C::OldAge => (Icon::Adult, "died of old age"),
-                    C::Predator => (Icon::Wolf, "killed by the wolf"),
+                let (icon, why, grp) = match cause {
+                    C::Starvation => (crate::hud::words::good_icon(sim::buildings::Good::food()), "starved", "starved"),
+                    C::Cold => (Icon::Winter, "froze", "froze"),
+                    C::Injury => (Icon::Health, "died of injury", "injury"),
+                    C::Exhaustion => (Icon::Hourglass, "worked to death", "exhaustion"),
+                    C::OldAge => (Icon::Adult, "died of old age", "old_age"),
+                    C::Predator => (Icon::Wolf, "killed by the wolf", "predator"),
                 };
-                notices.push_at(vec![(Icon::Beaver, BAD), (icon, BAD)], format!("{} {why}", name_of(&names, s, *id)), now, Some(NoticeAt::Spot(*at)));
+                notices.push_grouped(vec![(Icon::Beaver, BAD), (icon, BAD)], format!("{} {why}", name_of(&names, s, *id)), now, Some(NoticeAt::Spot(*at)), grp);
                 if matches!(cause, C::Predator) {
                     wolf_cues.kills += 1;
                 }
             }
-            E::Born { id, .. } => notices.push_at(vec![(Icon::Kit, GOOD)], format!("{} born", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
-            E::Matured { id, stage: sim::colony::Stage::Adult } => notices.push_at(vec![(Icon::Adult, INK)], format!("{} grown", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
-            E::Departed { id } => notices.push_at(vec![(Icon::Beaver, MUTED), (Icon::Back, MUTED)], format!("{} left", name_of(&names, s, *id)), now, None),
-            E::Dispersed { id } => notices.push_at(vec![(Icon::Beaver, MUTED), (Icon::Back, MUTED)], format!("{} left · no free lodge", name_of(&names, s, *id)), now, None),
-            E::Immigrated { id } => notices.push_at(vec![(Icon::Beaver, GOOD), (Icon::Plus, GOOD)], format!("{} joined", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
-            E::LeftHome { id, .. } => notices.push_at(vec![(Icon::Adult, INK), (Icon::Home, INK)], format!("{} moved out", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id))),
+            E::Born { id, .. } => notices.push_grouped(vec![(Icon::Kit, GOOD)], format!("{} born", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id)), "born"),
+            E::Matured { id, stage: sim::colony::Stage::Adult } => notices.push_grouped(vec![(Icon::Adult, INK)], format!("{} grown", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id)), "grown"),
+            E::Departed { id } => notices.push_grouped(vec![(Icon::Beaver, MUTED), (Icon::Back, MUTED)], format!("{} left", name_of(&names, s, *id)), now, None, "left"),
+            E::Dispersed { id } => notices.push_grouped(vec![(Icon::Beaver, MUTED), (Icon::Back, MUTED)], format!("{} left · no free lodge", name_of(&names, s, *id)), now, None, "dispersed"),
+            E::Immigrated { id } => notices.push_grouped(vec![(Icon::Beaver, GOOD), (Icon::Plus, GOOD)], format!("{} joined", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id)), "joined"),
+            E::LeftHome { id, .. } => notices.push_grouped(vec![(Icon::Adult, INK), (Icon::Home, INK)], format!("{} moved out", name_of(&names, s, *id)), now, Some(NoticeAt::Beaver(*id)), "moved_out"),
             E::Epithet { id } => {
                 if let (Some(b), Some(e)) = (s.colony.beaver(*id), sim::deeds::top_epithet(s, *id)) {
                     let col = if e.tier() >= 4 { crate::hud::ACCENT } else { GOOD };

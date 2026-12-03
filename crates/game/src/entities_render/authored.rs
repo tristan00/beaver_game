@@ -19,10 +19,14 @@ pub(super) struct Art { models: Vec<Model>, materials: Vec<Vec<Handle<StandardMa
 #[derive(Component)]
 pub(super) struct Motion { pub species: usize, pub clip: &'static str, pub altitude: f32 }
 
+#[derive(Component, Default)]
+pub(super) struct Preview(pub Option<f32>);
+
 #[derive(Component)]
 pub(super) struct ArtRig {
     species: usize, nodes: Vec<Entity>, draws: Vec<(Entity,bool,usize)>, clip: usize, time: f32, blend: f32,
-    from: Vec<Transform>, pose: Vec<Transform>, last: Vec3, pending: f32, props: Option<[Entity;5]>,
+    from: Vec<Transform>, pose: Vec<Transform>, last: Vec3, pending: f32, props: Option<[Entity;4]>,
+    last_load: Option<(sim::buildings::Good, f32)>, released: Option<(sim::buildings::Good, f32, f32)>,
 }
 
 fn transforms(nodes: &[Node], pose: &[Transform]) -> Vec<Mat4> {
@@ -120,9 +124,9 @@ pub(super) fn attach(mut commands: Commands, art: Res<Art>, models: Res<Models>,
             if let Some(s) = beaver { e.insert(crate::picking::Target::Beaver(sim::colony::BeaverId(s.id))); }
             draws.push((e.id(),p.lod,p.material));
         }
-        let props = beaver.map(|_| [models.loads[0].clone(),models.paw_loads[0].clone(),models.wake.clone(),models.blob.clone(),models.chips.clone()].map(|mesh|commands.spawn((Mesh3d(mesh),MeshMaterial3d(models.white.clone()),Transform::IDENTITY,Visibility::Hidden,ChildOf(root))).id()));
+        let props = beaver.map(|_| [models.loads[0][0].clone(),models.wake.clone(),models.blob.clone(),models.chips.clone()].map(|mesh|commands.spawn((Mesh3d(mesh),MeshMaterial3d(models.white.clone()),Transform::IDENTITY,Visibility::Hidden,ChildOf(root))).id()));
         let pose: Vec<_> = model.nodes.iter().map(|n|n.rest).collect();
-        commands.entity(root).insert(ArtRig {species,nodes,draws,clip:usize::MAX,time:0.0,blend:1.0,from:pose.clone(),pose,last:tr.translation,pending:0.0,props});
+        commands.entity(root).insert(ArtRig {species,nodes,draws,clip:usize::MAX,time:0.0,blend:1.0,from:pose.clone(),pose,last:tr.translation,pending:0.0,props,last_load:None,released:None});
     }
 }
 
@@ -146,13 +150,13 @@ fn sample(model: &Model, clip: usize, t: f32) -> Vec<Transform> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn animate(
     art: Res<Art>, models: Res<Models>, clock: Res<RenderClock>, camera: Query<&GlobalTransform,With<MainCamera>>, focus: Res<portrait::PortraitFocus>,
-    mut roots: Query<(&mut Transform,&mut ArtRig,Option<&BeaverSprite>,Option<&Motion>,Option<&SetDown>,&Visibility)>,
+    mut roots: Query<(&mut Transform,&mut ArtRig,Option<&BeaverSprite>,Option<&Motion>,Option<&SetDown>,Option<&Preview>,&Visibility)>,
     mut parts: Query<&mut Transform,Without<ArtRig>>, mut visibility: Query<&mut Visibility,Without<ArtRig>>,
     mut meshes: Query<&mut Mesh3d>, mut materials: Query<&mut MeshMaterial3d<StandardMaterial>>,
 ) {
     let dt = clock.1;
     let cam = camera.iter().next().map(|c|c.translation());
-    for (mut root,mut rig,beaver,motion,set_down,visible) in &mut roots {
+    for (mut root,mut rig,beaver,motion,set_down,preview,visible) in &mut roots {
         let model = &art.models[rig.species];
         let moved = root.translation.xz().distance(rig.last.xz());
         rig.last=root.translation;
@@ -161,8 +165,13 @@ pub(super) fn animate(
         let speed=if dt>0.0 && moved<6.0 {moved/dt/size} else {0.0};
         let mut want=motion.map_or("Idle".to_owned(),|m|m.clip.to_owned());
         if let Some(s)=beaver {
+            if s.load.is_none() && let Some((good, amount))=rig.last_load {rig.released=Some((good,amount,clock.0));}
+            rig.last_load=s.load;
+            if s.load.is_some() || speed>0.15 || s.wet || s.look.dead.is_some() || rig.released.is_some_and(|r|clock.0-r.2>=0.8) {rig.released=None;}
             let pose=if set_down.is_some_and(|d|clock.0<d.until) {Pose::Handle} else {s.pose};
             want=format!("{pose:?}");
+            if pose==Pose::Carry && s.load.is_some_and(|l|!l.0.row().held_in_paws) {want="CarryMouth".into();}
+            if rig.released.is_some() {want="SetDown".into();}
             if s.look.dead.is_some_and(|(_,curled)|curled) {want="Rest".into();}
             if (0.0..0.7).contains(&(clock.0-s.look.slap)) {want="Slap".into();}
             let slope=if !s.wet {Quat::from_rotation_x(s.slope.x)*Quat::from_rotation_z(s.slope.y)} else {Quat::IDENTITY};
@@ -174,9 +183,10 @@ pub(super) fn animate(
             rig.from=rig.pose.clone();rig.clip=clip;rig.time=if want=="Idle" {beaver.map_or(0.0,|s|(s.id%97) as f32*0.029)} else {0.0};
         }
         let duration=model.clips[clip].duration.max(0.01);
-        let locomotion=matches!(want.as_str(),"Walk"|"Run"|"Carry"|"Climb");
-        let stride=if want=="Run" {[0.48,0.9,0.9,0.65,0.45][rig.species]} else {[0.28,0.5,0.5,0.40,0.30][rig.species]};
-        rig.time+=if locomotion {if moved<6.0 {(moved/size/stride).min(dt*5.5)*duration} else {0.0}} else {dt};
+        let locomotion=matches!(want.as_str(),"Walk"|"Run"|"Carry"|"CarryMouth"|"Climb");
+        let stride=if want=="Run" {[0.48,1.73,1.73,0.667,0.169][rig.species]} else {[0.28,0.78,0.78,0.315,0.169][rig.species]};
+        rig.time+=if locomotion {if preview.is_some() {dt} else if moved<6.0 {(moved/size/stride).min(dt*5.5)*duration} else {0.0}} else if want=="Swim" && beaver.is_some() {dt*(speed*1.3).clamp(0.16,1.6)} else {dt};
+        if let Some(phase)=preview.and_then(|p|p.0) {rig.time=phase*duration;rig.blend=1.0;}
         rig.blend=(rig.blend+dt/0.18).min(1.0);
         let near=beaver.is_some_and(|b|focus.0==Some(b.id)) || cam.is_none_or(|c|c.distance(root.translation)<42.0*size);
         for &(e,lod,surface) in &rig.draws {
@@ -186,10 +196,10 @@ pub(super) fn animate(
         rig.pending+=dt;
         if !near && rig.pending<0.09 && rig.blend>=1.0 {continue;}
         rig.pending=0.0;
-        let time=if matches!(want.as_str(),"Dead"|"Caught"|"Slap") {rig.time.min(duration)} else {rig.time.rem_euclid(duration)};
+        let time=if matches!(want.as_str(),"Dead"|"Caught"|"Slap"|"SetDown") {rig.time.min(duration)} else {rig.time.rem_euclid(duration)};
         let mut pose=sample(model,clip,time);
         for (i,p) in pose.iter_mut().enumerate() {
-            let from=rig.from[i];let k=rig.blend;
+            let from=rig.from[i];let k=rig.blend*rig.blend*(3.0-2.0*rig.blend);
             p.translation=from.translation.lerp(p.translation,k);p.rotation=from.rotation.slerp(p.rotation,k);p.scale=from.scale.lerp(p.scale,k);
         }
         rig.pose=pose.clone();
@@ -217,41 +227,46 @@ pub(super) fn animate(
             let head_delta=globals[head]*model.bind_world[head].inverse();
             let work=work_phase(s.pose,rig.time,s.id as f32);
             let working=match s.pose {
-                Pose::Dig if work>0.42 => sim::buildings::Good::all().find(|g|g.row().worked_in_paws),
-                Pose::Work|Pose::Mend if (0.2..0.7).contains(&work) => sim::buildings::Good::all().find(|g|g.row().worked_in_paws),
-                Pose::Forage if (0.3..0.85).contains(&work) => Some(sim::buildings::Good::food()),
+                Pose::Dig if (0.32..0.90).contains(&work) => sim::buildings::Good::all().find(|g|g.row().worked_in_paws),
+                Pose::Work|Pose::Mend if (0.08..0.76).contains(&work) => sim::buildings::Good::all().find(|g|g.row().worked_in_paws),
+                Pose::Forage if (0.26..0.92).contains(&work) => Some(sim::buildings::Good::food()),
                 _=>None,
             };
-            let load=s.load.or_else(||working.map(|g|(g,sim::agents::load_size(g)*0.3)));
+            let released=rig.released.filter(|r|clock.0-r.2<0.57).map(|r|(r.0,r.1));
+            let load=s.load.or(released).or_else(||working.map(|g|(g,sim::agents::load_size(g)*0.3)));
             let carrying=load.map(|l|l.0);
             let paws=working.is_some() && s.load.is_none() || carrying.is_some_and(|g|g.row().held_in_paws);
             for (i,&e) in props.iter().enumerate() {
-                let on=match i {0=>carrying.is_some()&&!paws,1=>carrying.is_some()&&paws,2=>shows_wake(s.pose,s.wet),3=>!s.wet,_=>action_burst(s.pose,rig.time,s.id as f32).0>0};
+                let on=match i {0=>carrying.is_some(),1=>shows_wake(s.pose,s.wet)&&speed>0.08,2=>!s.wet,_=>rig.released.is_none()&&action_burst(s.pose,rig.time,s.id as f32).0>0};
                 if let Ok(mut v)=visibility.get_mut(e) {v.set_if_neq(if on {Visibility::Inherited} else {Visibility::Hidden});}
             }
             if let Some((good,amount))=load {
-                let i=usize::from(paws);
-                if let Ok(mut m)=meshes.get_mut(props[i]) {m.0=if paws {models.paw_loads[good.index()].clone()} else {models.loads[good.index()].clone()};}
-                if let Ok(mut t)=parts.get_mut(props[i]) {
+                let count=goods::count(amount,sim::agents::load_size(good),goods::LOAD_ITEMS).max(1);
+                if let Ok(mut m)=meshes.get_mut(props[0]) {m.0=models.loads[good.index()][(count-1) as usize].clone();}
+                if let Ok(mut t)=parts.get_mut(props[0]) {
                     let held=if paws {
                         let paw=|name:&str,side:f32| {
                             let i=model.nodes.iter().position(|n|n.name==name).unwrap();
-                            (globals[i]*model.bind_world[i].inverse()).transform_point3(Vec3::new(side*0.36,0.05,0.59))
+                            (globals[i]*model.bind_world[i].inverse()).transform_point3(Vec3::new(side*0.36,0.05,0.53))
                         };
-                        Mat4::from_translation((paw("FootFront.L",-1.0)+paw("FootFront.R",1.0))*0.5+Vec3::Y*0.06)
+                        let (left,right)=(paw("FootFront.L",-1.0),paw("FootFront.R",1.0));
+                        let across=(right-left).normalize_or_zero();
+                        let forward=across.cross(Vec3::Y).normalize_or_zero();
+                        let up=forward.cross(across).normalize_or_zero();
+                        Mat4::from_cols(across.extend(0.0),up.extend(0.0),forward.extend(0.0),((left+right)*0.5+up*0.04).extend(1.0))
                     } else {head_delta*Mat4::from_translation(Vec3::new(0.0,0.61,1.04))};
                     *t=Transform::from_matrix(held);
-                    t.scale*=LOAD_LOOK*(0.75+0.5*(amount/sim::agents::load_size(good)).clamp(0.0,1.0))*if paws {0.56} else {1.0};
+                    t.scale*=LOAD_LOOK*1.25*if paws {0.56} else {0.60};
                 }
             }
-            for (i,mat,pos) in [(2,models.wake_mat.clone(),Vec3::new(0.0,0.02,0.88)),(3,models.blob_mat.clone(),Vec3::new(0.0,0.03,0.0))] {
+            for (i,mat,pos) in [(1,models.wake_mat.clone(),Vec3::new(0.0,0.02,0.88)),(2,models.blob_mat.clone(),Vec3::new(0.0,0.03,0.0))] {
                 if let Ok(mut m)=materials.get_mut(props[i]) {m.0=mat;}
                 if let Ok(mut t)=parts.get_mut(props[i]) {t.translation=pos;}
             }
             let (kind,tr)=action_burst(s.pose,rig.time,s.id as f32);
             if kind>0 {
-                if let Ok(mut m)=meshes.get_mut(props[4]) {m.0=match kind {2=>models.dig_clods.clone(),3=>models.forage_bits.clone(),_=>models.chips.clone()};}
-                if let Ok(mut t)=parts.get_mut(props[4]) {*t=tr;}
+                if let Ok(mut m)=meshes.get_mut(props[3]) {m.0=match kind {2=>models.dig_clods.clone(),3=>models.forage_bits.clone(),_=>models.chips.clone()};}
+                if let Ok(mut t)=parts.get_mut(props[3]) {*t=tr;}
             }
         }
     }
@@ -276,7 +291,7 @@ mod tests {
             assert!(model.nodes.iter().any(|n|n.name=="Head"));
             for name in ["Idle","Walk","Run","Rest","Forage","Caught","Dead"] {assert!(model.clips.iter().any(|c|c.name==name),"species {species}: {name}");}
             if species==0 {
-                for name in ["Swim","Push","Gnaw","Buck","Carry","Climb","Work","Dig","Handle","Mend","Watch","Court","Groom","Slap"] {assert!(model.clips.iter().any(|c|c.name==name),"{name}");}
+                for name in ["Swim","Push","Gnaw","Buck","Carry","CarryMouth","Climb","Work","Dig","Handle","SetDown","Mend","Watch","Court","Groom","Slap"] {assert!(model.clips.iter().any(|c|c.name==name),"{name}");}
                 let materials:Vec<_>=file.materials().collect();
                 assert_eq!(materials.len(),4);
                 assert!(materials[2].pbr_metallic_roughness().roughness_factor()<materials[0].pbr_metallic_roughness().roughness_factor());
@@ -330,6 +345,37 @@ mod tests {
                 let finger=node(format!("FingerFront{digit}.{side}"));
                 assert!(idle[finger].rotation.angle_between(grip[finger].rotation)>0.25,"grasping fingers must curl");
                 assert!(model.skins.iter().any(|s|s.joints.contains(&finger)),"finger must be part of the exported skin");
+            }
+        }
+    }
+
+    #[test]
+    fn wildlife_rest_and_forage_keep_feet_above_ground() {
+        let assets:[(&str,&[u8]);4]=[("wolf",include_bytes!("../../assets/models/wolf.glb")),("deer",include_bytes!("../../assets/models/deer.glb")),("rabbit",include_bytes!("../../assets/models/rabbit.glb")),("bird",include_bytes!("../../assets/models/bird.glb"))];
+        for (name,bytes) in assets {
+            let mut meshes=Assets::<Mesh>::default();let mut binds=Assets::<SkinnedMeshInverseBindposes>::default();
+            let model=load(bytes,&mut meshes,&mut binds);
+            for action in ["Rest","Forage"] {
+                let clip=model.clips.iter().position(|c|c.name==action).unwrap();
+                for fraction in [0.0,0.25,0.5,0.75] {
+                    let globals=transforms(&model.nodes,&sample(&model,clip,model.clips[clip].duration*fraction));
+                    for (i,node) in model.nodes.iter().enumerate().filter(|(_,n)|n.name.starts_with("Foot")) {
+                        let delta=globals[i]*model.bind_world[i].inverse();
+                        let position=model.bind_world[i].transform_point3(Vec3::ZERO);
+                        let sole=Vec3::new(position.x,0.02,position.z);
+                        assert!(delta.transform_point3(sole).y>=-0.015,"{name} {action} {} sinks at {fraction}",node.name);
+                        assert!(delta.transform_vector3(Vec3::Y).y>0.97,"{name} {action} {} rolls into the ground",node.name);
+                    }
+                }
+            }
+            if name=="bird" {
+                let clip=model.clips.iter().position(|c|c.name=="Fly").unwrap();
+                for fraction in [0.0,0.25,0.5,0.75] {
+                    let globals=transforms(&model.nodes,&sample(&model,clip,model.clips[clip].duration*fraction));
+                    for (i,_) in model.nodes.iter().enumerate().filter(|(_,n)|n.name.starts_with("Foot")) {
+                        assert!(globals[i].transform_point3(Vec3::ZERO).y>0.20,"robin feet must tuck during flight");
+                    }
+                }
             }
         }
     }

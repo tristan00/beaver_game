@@ -37,6 +37,7 @@ pub fn check_unlocked(sim: &SimState) -> Result<(), String> {
     Err(format!("gates need a finished {}", need.to_lowercase()))
 }
 pub fn gate_cells(sim: &SimState, building: BuildingId, cell: Cell) -> Vec<Cell> {
+    if gate_of(sim, building, cell).is_some_and(|g| g.switch) { return vec![cell]; }
     if let Some(d) = crate::dams::dam(sim, building) { crate::dams::gate_cells(d, cell) }
     else if let Some(k) = crate::canals::canal(sim, building) { crate::canals::gate_cells(k, cell) }
     else { vec![cell] }
@@ -61,11 +62,11 @@ pub fn apply_across(sim: &mut SimState, g: Gate, cells: &[Cell]) -> Result<(), S
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum GateSetting { Shut, Level(f32), Open }
+pub enum GateSetting { Shut, Level(f32), Open, Direct(u8) }
 
 impl GateSetting {
     pub fn name(self) -> &'static str {
-        match self { Self::Shut => "shut", Self::Level(_) => "level", Self::Open => "open" }
+        match self { Self::Shut => "shut", Self::Level(_) => "level", Self::Open => "open", Self::Direct(_) => "switch" }
     }
 }
 
@@ -81,31 +82,61 @@ pub struct Gate {
     pub pending: Option<GateSetting>,
     pub built: bool,
     #[serde(default)] pub lock: LockState,
+    #[serde(default)] pub switch: bool,
 }
 
 impl Gate {
     pub fn new(cell: Cell, floor: f32, top: f32) -> Gate {
-        Gate { cell, floor, top: top.max(floor), setting: GateSetting::Shut, pending: None, built: false, lock: LockState::None }
+        Gate { cell, floor, top: top.max(floor), setting: GateSetting::Shut, pending: None, built: false, lock: LockState::None, switch: false }
+    }
+    pub fn new_switch(cell: Cell, floor: f32, top: f32, mask: u8) -> Gate {
+        Gate { cell, floor, top: top.max(floor), setting: GateSetting::Direct(mask & crate::water::SWITCH_ALL), pending: None, built: false, lock: LockState::None, switch: true }
     }
     pub fn sill_of(&self, s: GateSetting) -> f32 {
         match s {
             GateSetting::Shut => self.top,
             GateSetting::Open => self.floor,
+            GateSetting::Direct(m) => if m & crate::water::SWITCH_ALL == crate::water::SWITCH_ALL { self.top } else { self.floor },
             GateSetting::Level(e) => (self.floor + ((e - self.floor) / GATE_STEP).round() * GATE_STEP).clamp(self.floor, self.top),
         }
     }
     pub fn sill(&self) -> f32 { self.sill_of(self.setting) }
     pub fn wanted(&self) -> GateSetting { self.pending.unwrap_or(self.setting) }
+    pub fn switch_mask(&self) -> u8 {
+        match self.wanted() { GateSetting::Direct(m) => m & crate::water::SWITCH_ALL, _ => 0 }
+    }
+    pub fn active_switch_mask(&self) -> u8 {
+        match self.setting { GateSetting::Direct(m) => m & crate::water::SWITCH_ALL, _ => 0 }
+    }
 }
 
 pub fn apply(sim: &mut SimState, g: &Gate) -> Result<(), SimError> {
     if !g.built { return Ok(()); }
-    sim.water.set_gate(g.cell, (g.sill() - ground(sim, g.cell)).max(0.0)).map_err(|e| invalid(e.to_string()))
+    match g.setting {
+        GateSetting::Direct(mask) => {
+            sim.water.set_gate(g.cell, 0.0).map_err(|e| invalid(e.to_string()))?;
+            sim.water.set_switch(g.cell, mask, g.top).map_err(|e| invalid(e.to_string()))
+        }
+        _ => {
+            sim.water.clear_switch(g.cell).map_err(|e| invalid(e.to_string()))?;
+            sim.water.set_gate(g.cell, (g.sill() - ground(sim, g.cell)).max(0.0)).map_err(|e| invalid(e.to_string()))
+        }
+    }
 }
 
 pub fn request(g: &mut Gate, setting: GateSetting) -> Result<(), SimError> {
     if matches!(setting, GateSetting::Level(e) if !e.is_finite()) { return Err(invalid("gate level must be finite")); }
-    let same = g.built && std::mem::discriminant(&g.setting) == std::mem::discriminant(&setting) && (g.sill_of(setting) - g.sill()).abs() < 1e-4;
+    let setting = match setting {
+        GateSetting::Direct(m) => GateSetting::Direct(m & crate::water::SWITCH_ALL),
+        other => other,
+    };
+    if g.switch != matches!(setting, GateSetting::Direct(_)) {
+        return Err(invalid(if g.switch { "directional switch needs face mask" } else { "gate cannot take directional mask" }));
+    }
+    let same = g.built && match (g.setting, setting) {
+        (GateSetting::Direct(a), GateSetting::Direct(b)) => a == b,
+        _ => std::mem::discriminant(&g.setting) == std::mem::discriminant(&setting) && (g.sill_of(setting) - g.sill()).abs() < 1e-4,
+    };
     g.pending = if same { None } else { Some(setting) };
     Ok(())
 }
@@ -116,16 +147,21 @@ pub enum Piece { Build, Turn, Lock }
 pub fn piece(sim: &SimState, _building: BuildingId, g: &Gate) -> Option<Piece> {
     if !g.built { return Some(Piece::Build); }
     if g.pending.is_some() { return Some(Piece::Turn); }
-    crate::locks::pending(sim, g.cell).then_some(Piece::Lock)
+    (!g.switch && crate::locks::pending(sim, g.cell)).then_some(Piece::Lock)
 }
 
-pub fn cost(p: Piece) -> (&'static [crate::buildings::Amount], f32) {
+pub fn cost(g: &Gate, p: Piece) -> (&'static [crate::buildings::Amount], f32) {
     let w = &crate::content::content().works;
-    match p { Piece::Build => (&w.gate, crate::canals::GATE_WORK), Piece::Turn => (&[], crate::canals::GATE_WORK), Piece::Lock => (&w.lock, crate::canals::GATE_WORK) }
+    match p {
+        Piece::Build if g.switch => (&w.switch, crate::canals::GATE_WORK),
+        Piece::Build => (&w.gate, crate::canals::GATE_WORK),
+        Piece::Turn => (&[], crate::canals::GATE_WORK),
+        Piece::Lock => (&w.lock, crate::canals::GATE_WORK),
+    }
 }
 
-fn labour_room(sim: &SimState, spot: crate::supply::Spot, p: Piece) -> f32 {
-    let (mats, labour) = cost(p);
+fn labour_room(sim: &SimState, spot: crate::supply::Spot, g: &Gate, p: Piece) -> f32 {
+    let (mats, labour) = cost(g, p);
     let need: f32 = mats.iter().map(|a| a.1).sum();
     let got: f32 = mats.iter().map(|&(g, a)| crate::supply::delivered(sim, spot, g).min(a)).sum();
     labour * if need > 0.0 { (got / need).min(1.0) } else { 1.0 }
@@ -133,16 +169,16 @@ fn labour_room(sim: &SimState, spot: crate::supply::Spot, p: Piece) -> f32 {
 
 pub fn visit_ready(sim: &SimState, building: BuildingId, g: &Gate) -> bool {
     let spot = crate::supply::Spot::cell(building, g.cell);
-    piece(sim, building, g).is_some_and(|p| crate::supply::labour(sim, spot) < labour_room(sim, spot, p) - 1e-3 || crate::supply::has(sim, spot, cost(p).0))
+    piece(sim, building, g).is_some_and(|p| crate::supply::labour(sim, spot) < labour_room(sim, spot, g, p) - 1e-3 || crate::supply::has(sim, spot, cost(g, p).0))
 }
 
 pub fn work(sim: &mut SimState, building: BuildingId, cell: Cell, amount: f32) -> Result<Option<Piece>, SimError> {
     let g = gate_of(sim, building, cell).ok_or_else(|| invalid("no gate there"))?;
     let p = piece(sim, building, &g).ok_or_else(|| invalid("nothing to do at the gate"))?;
     let spot = crate::supply::Spot::cell(building, cell);
-    let done = (crate::supply::labour(sim, spot) + amount).min(labour_room(sim, spot, p));
+    let done = (crate::supply::labour(sim, spot) + amount).min(labour_room(sim, spot, &g, p));
     crate::supply::set_labour(sim, spot, done);
-    let (mats, labour) = cost(p);
+    let (mats, labour) = cost(&g, p);
     if done + 1e-3 < labour || !crate::supply::take(sim, spot, mats) { return Ok(None); }
     crate::supply::set_labour(sim, spot, 0.0);
     match p {
@@ -166,14 +202,19 @@ pub fn set_gate(sim: &mut SimState, building: BuildingId, cell: Cell, setting: G
 }
 
 pub fn remove(sim: &mut SimState, building: BuildingId, cell: Cell) -> Result<(), SimError> {
-    gate_of(sim, building, cell).ok_or_else(|| invalid("no gate there"))?;
+    let g = gate_of(sim, building, cell).ok_or_else(|| invalid("no gate there"))?;
     let cells = gate_cells(sim, building, cell);
     if crate::canals::canal(sim, building).is_some() {
         crate::canals::drop_gate(sim, building, cell)?;
         for c in cells { sim.water.clear_structure(c).map_err(|e| invalid(format!("{e:?}")))?; }
     } else {
         crate::dams::drop_gate(sim, building, cell)?;
-        for c in cells { sim.water.unset_gate(c).map_err(|e| invalid(format!("{e:?}")))?; }
+        for c in cells {
+            if g.switch {
+                sim.water.clear_switch(c).map_err(|e| invalid(format!("{e:?}")))?;
+            }
+            sim.water.unset_gate(c).map_err(|e| invalid(format!("{e:?}")))?;
+        }
     }
     crate::supply::tidy(sim);
     Ok(())

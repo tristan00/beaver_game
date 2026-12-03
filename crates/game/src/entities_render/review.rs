@@ -4,7 +4,7 @@ use super::*;
 struct Caption;
 
 #[derive(Resource)]
-struct Capture {path:std::path::PathBuf,image:Handle<Image>,species:usize,age:f32,waiting:bool}
+struct Capture {path:std::path::PathBuf,image:Handle<Image>,species:usize,pose:usize,age:f32,waiting:bool}
 
 pub fn capture(path:std::path::PathBuf)->AppExit {
     std::fs::create_dir_all(&path).expect("capture directory");
@@ -12,7 +12,7 @@ pub fn capture(path:std::path::PathBuf)->AppExit {
         .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::from_secs_f64(1.0/60.0)))
         .insert_resource(ClearColor(Color::srgb(0.15,0.20,0.24)))
         .insert_resource(GlobalAmbientLight {brightness:300.0,..default()})
-        .insert_resource(Capture {path,image:default(),species:0,age:0.0,waiting:false})
+        .insert_resource(Capture {path,image:default(),species:0,pose:0,age:0.0,waiting:false})
         .init_resource::<RenderClock>().init_resource::<portrait::PortraitFocus>()
         .add_systems(Startup,(init_models,authored::setup,scene,capture_target).chain())
         .add_systems(Update,(update_clock,capture_frame,authored::attach,authored::animate).chain()).run()
@@ -24,24 +24,38 @@ fn capture_target(mut commands:Commands,mut images:ResMut<Assets<Image>>,mut cap
     for entity in &camera {commands.entity(entity).insert(bevy::camera::RenderTarget::Image(capture.image.clone().into()));}
 }
 
-fn capture_frame(mut commands:Commands,time:Res<Time>,mut capture:ResMut<Capture>,mut clock:ResMut<RenderClock>,mut cameras:Query<&mut Transform,With<MainCamera>>,mut animals:Query<(&mut authored::Motion,&mut Visibility)>,mut text:Query<&mut Text,With<Caption>>) {
+fn capture_frame(mut commands:Commands,time:Res<Time>,mut capture:ResMut<Capture>,mut clock:ResMut<RenderClock>,mut cameras:Query<&mut Transform,With<MainCamera>>,mut animals:Query<(&mut authored::Motion,&mut authored::Preview,&mut Visibility)>,mut text:Query<&mut Text,With<Caption>>) {
     use bevy::render::view::screenshot::{Screenshot,ScreenshotCaptured};
     clock.1=0.0;
     if capture.species>=5 {return;}
     let names=["beaver","wolf","deer","rabbit","bird"];
+    let poses=capture_poses(capture.species);
+    let (clip,phase)=poses[capture.pose];
     let target=Vec3::new((capture.species as f32-2.0)*2.7,[0.60,1.10,1.20,0.5,0.55][capture.species],1.0);
-    for mut tr in &mut cameras {*tr=Transform::from_translation(target+Vec3::new(2.2,1.3,if matches!(capture.species,1|2) {4.0} else {3.4})).looking_at(target,Vec3::Y);}
-    for (mut motion,mut visible) in &mut animals {motion.clip="Idle";motion.altitude=0.0;*visible=if motion.species==capture.species {Visibility::Inherited} else {Visibility::Hidden};}
+    let offset=if capture.species==4 {Vec3::new(1.1,0.65,1.8)} else {Vec3::new(2.2,1.3,if matches!(capture.species,1|2) {4.0} else {3.4})};
+    for mut tr in &mut cameras {*tr=Transform::from_translation(target+offset).looking_at(target,Vec3::Y);}
+    for (mut motion,mut preview,mut visible) in &mut animals {motion.clip=clip;preview.0=Some(phase);motion.altitude=if clip=="Fly" {0.25} else {0.0};*visible=if motion.species==capture.species {Visibility::Inherited} else {Visibility::Hidden};}
     for mut label in &mut text {label.0=format!("GAME RENDER — {}",names[capture.species]);}
     capture.age+=time.delta_secs();
     if capture.waiting || capture.age<if capture.species==0 {3.0} else {0.5} {return;}
     capture.waiting=true;
-    let path=capture.path.join(format!("{}-game.png",names[capture.species]));
+    let path=capture.path.join(if capture.pose==0 {format!("{}-game.png",names[capture.species])} else {format!("{}-{}-{}.png",names[capture.species],clip.to_lowercase(),capture.pose)});
     commands.spawn(Screenshot::image(capture.image.clone())).observe(move |event:On<ScreenshotCaptured>,mut capture:ResMut<Capture>,mut exit:MessageWriter<AppExit>| {
         event.image.clone().try_into_dynamic().expect("capture pixels").save(&path).expect("save capture");
-        capture.species+=1;capture.age=0.0;capture.waiting=false;
+        capture.pose+=1;
+        if capture.pose==capture_poses(capture.species).len() {capture.species+=1;capture.pose=0;}
+        capture.age=0.0;capture.waiting=false;
         if capture.species==5 {exit.write(AppExit::Success);}
     });
+}
+
+fn capture_poses(species:usize)-> &'static [(&'static str,f32)] {
+    match species {
+        0=>&[("Idle",0.0)],
+        1=>&[("Idle",0.0),("Walk",0.25),("Run",0.25),("Forage",0.5),("Rest",0.0),("Howl",0.25),("Attack",0.25)],
+        4=>&[("Idle",0.0),("Walk",0.25),("Forage",0.125),("Rest",0.0),("Fly",0.0),("Fly",0.25)],
+        _=>&[("Idle",0.0),("Walk",0.25),("Run",0.25),("Forage",0.5),("Rest",0.0)],
+    }
 }
 
 pub fn run() -> AppExit {
@@ -60,7 +74,7 @@ fn scene(mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,mut materials:Res
     commands.spawn((DirectionalLight {illuminance:4500.0,shadow_maps_enabled:true,..default()},Transform::from_xyz(-3.0,8.0,4.0).looking_at(Vec3::ZERO,Vec3::Y)));
     commands.spawn((Mesh3d(meshes.add(Plane3d::default().mesh().size(70.0,50.0))),MeshMaterial3d(materials.add(StandardMaterial {base_color:Color::srgb(0.26,0.31,0.30),perceptual_roughness:1.0,..default()})),Transform::IDENTITY));
     for species in 0..5 {
-        commands.spawn((Transform::from_xyz((species as f32-2.0)*2.7,0.0,1.0),Visibility::Inherited,authored::Motion {species,clip:"Idle",altitude:0.0}));
+        commands.spawn((Transform::from_xyz((species as f32-2.0)*2.7,0.0,1.0),Visibility::Inherited,authored::Preview::default(),authored::Motion {species,clip:"Idle",altitude:0.0}));
     }
     let font=fonts.add(Font::from_bytes(include_bytes!("../../assets/fonts/FiraSans-Regular.ttf").to_vec()));
     commands.spawn((Caption,Text::new(""),TextFont {font:font.into(),font_size:21.0.into(),..default()},TextColor(Color::srgb(0.95,0.95,0.86)),Node {position_type:PositionType::Absolute,left:Val::Px(20.0),top:Val::Px(18.0),padding:UiRect::all(Val::Px(12.0)),..default()},BackgroundColor(Color::srgba(0.05,0.07,0.05,0.9))));
@@ -87,5 +101,5 @@ fn cycle(keys:Res<ButtonInput<KeyCode>>,mut clock:ResMut<RenderClock>,mut q:Quer
         if motion.species==*shot {current=motion.clip;}
         motion.altitude=if motion.clip=="Swim" {0.58} else {0.0};
     }
-    for mut t in &mut text {t.0=format!("PAINTERLY WOODLAND — {} — {current}\n1 Beaver · 2 Wolf · 3 Deer · 4 Rabbit · 5 Bird\nSpace next animal   Home lineup   P pause",["Beaver","Wolf","Deer","Rabbit","Bird"][*shot]);}
+    for mut t in &mut text {t.0=format!("PAINTERLY WOODLAND — {} — {current}\n1 Beaver · 2 Wolf · 3 Deer · 4 Rabbit · 5 American robin\nSpace next animal   Home lineup   P pause",["Beaver","Wolf","Deer","Rabbit","American robin"][*shot]);}
 }

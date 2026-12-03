@@ -92,13 +92,14 @@ pub fn headcount_pond(sim: &SimState, pond: Option<PondId>) -> Headcount {
 pub enum IdleReason { NoOpenSlot, Unreachable, Resting, Paused, Free }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wait { Good(Good), Frozen, StoreFull(Good), Paused, NoWork }
+pub enum Wait { Good(Good), Frozen, NoStorage, StoreFull(Good), Paused, NoWork }
 
 impl Wait {
     pub fn label(self) -> String {
         match self {
             Wait::Good(g) => format!("Waiting for {}", g.name().to_lowercase()),
             Wait::Frozen => "Ground frozen".into(),
+            Wait::NoStorage => "Mark a ground stockpile (U)".into(),
             Wait::StoreFull(_) => "Stores full".into(),
             Wait::Paused => "Job paused".into(),
             Wait::NoWork => "No work".into(),
@@ -132,9 +133,9 @@ pub fn waiting(sim: &SimState, id: BeaverId) -> Option<Wait> {
     if crate::agents::frozen(sim) && frozen_out(role) { return Some(Wait::Frozen); }
     let pond = crate::ponds::pond_of_beaver(sim, id);
     if let Some(g) = crate::hud::gathered_good(role)
-        .filter(|&g| crate::ponds::pond_stored(sim, pond, g).1 > crate::work::EPS && !crate::agents::worth_fetching(sim, pond, g))
+        .filter(|&g| !crate::agents::worth_fetching(sim, pond, g))
     {
-        return Some(Wait::StoreFull(g));
+        return Some(if crate::ponds::pond_stored(sim, pond, g).1 > crate::work::EPS { Wait::StoreFull(g) } else { Wait::NoStorage });
     }
     (a.task == crate::agents::Task::Rest || !crate::agents::has_lodge(sim)).then_some(Wait::NoWork)
 }
