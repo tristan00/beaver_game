@@ -1,0 +1,62 @@
+{
+  "species": "gray_wolf",
+  "seconds": 0.434,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Attack",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    },
+    {
+      "clip": "Caught",
+      "min_y": 0.0057,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    },
+    {
+      "clip": "Groom",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    },
+    {
+      "clip": "Howl",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.003,
+      "max_min_y": 0.003
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0114,
+      "max_min_y": 0.0517
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    }
+  ]
+}

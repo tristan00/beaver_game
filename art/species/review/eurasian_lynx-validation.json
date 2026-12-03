@@ -1,0 +1,57 @@
+{
+  "species": "eurasian_lynx",
+  "seconds": 0.404,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Attack",
+      "min_y": 0.0098,
+      "max_min_y": 0.0098
+    },
+    {
+      "clip": "Caught",
+      "min_y": 0.0057,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0098,
+      "max_min_y": 0.0098
+    },
+    {
+      "clip": "Groom",
+      "min_y": 0.0098,
+      "max_min_y": 0.0098
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0098,
+      "max_min_y": 0.0098
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0098,
+      "max_min_y": 0.0098
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.0098,
+      "max_min_y": 0.0098
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0102,
+      "max_min_y": 0.0278
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0098,
+      "max_min_y": 0.0102
+    }
+  ]
+}

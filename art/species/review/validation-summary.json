@@ -1,0 +1,100 @@
+{
+  "species": 18,
+  "clips": 215,
+  "passed": 18,
+  "test_threads": 1,
+  "per_species_timeout_seconds": 5,
+  "slowest_seconds": 0.892,
+  "results": [
+    {
+      "species": "american_robin",
+      "seconds": 0.151,
+      "errors": []
+    },
+    {
+      "species": "belted_kingfisher",
+      "seconds": 0.17,
+      "errors": []
+    },
+    {
+      "species": "canada_jay",
+      "seconds": 0.137,
+      "errors": []
+    },
+    {
+      "species": "common_sandpiper",
+      "seconds": 0.154,
+      "errors": []
+    },
+    {
+      "species": "eastern_coyote",
+      "seconds": 0.439,
+      "errors": []
+    },
+    {
+      "species": "eurasian_beaver",
+      "seconds": 0.892,
+      "errors": []
+    },
+    {
+      "species": "eurasian_lynx",
+      "seconds": 0.404,
+      "errors": []
+    },
+    {
+      "species": "european_brown_hare",
+      "seconds": 0.318,
+      "errors": []
+    },
+    {
+      "species": "gray_wolf",
+      "seconds": 0.434,
+      "errors": []
+    },
+    {
+      "species": "grey_wagtail",
+      "seconds": 0.172,
+      "errors": []
+    },
+    {
+      "species": "moose",
+      "seconds": 0.319,
+      "errors": []
+    },
+    {
+      "species": "mountain_hare",
+      "seconds": 0.329,
+      "errors": []
+    },
+    {
+      "species": "north_american_beaver",
+      "seconds": 0.878,
+      "errors": []
+    },
+    {
+      "species": "red_deer",
+      "seconds": 0.306,
+      "errors": []
+    },
+    {
+      "species": "roe_deer",
+      "seconds": 0.312,
+      "errors": []
+    },
+    {
+      "species": "snowshoe_hare",
+      "seconds": 0.316,
+      "errors": []
+    },
+    {
+      "species": "white_tailed_deer",
+      "seconds": 0.326,
+      "errors": []
+    },
+    {
+      "species": "white_throated_dipper",
+      "seconds": 0.177,
+      "errors": []
+    }
+  ]
+}

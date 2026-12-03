@@ -1,0 +1,47 @@
+{
+  "species": "moose",
+  "seconds": 0.319,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Caught",
+      "min_y": 0.0057,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0101,
+      "max_min_y": 0.2397
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    }
+  ]
+}

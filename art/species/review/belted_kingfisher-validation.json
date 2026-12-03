@@ -1,0 +1,77 @@
+{
+  "species": "belted_kingfisher",
+  "seconds": 0.17,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Caught",
+      "min_y": 0.0058,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dive",
+      "min_y": -0.3533,
+      "max_min_y": 0.4283
+    },
+    {
+      "clip": "Fly",
+      "min_y": 0.0674,
+      "max_min_y": 0.4783
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0085,
+      "max_min_y": 0.0085
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0085,
+      "max_min_y": 0.0085
+    },
+    {
+      "clip": "Land",
+      "min_y": 0.0085,
+      "max_min_y": 0.4783
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0085,
+      "max_min_y": 0.0085
+    },
+    {
+      "clip": "Perch",
+      "min_y": 0.0085,
+      "max_min_y": 0.0085
+    },
+    {
+      "clip": "Preen",
+      "min_y": 0.0085,
+      "max_min_y": 0.0085
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.003,
+      "max_min_y": 0.003
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0084,
+      "max_min_y": 0.0552
+    },
+    {
+      "clip": "Takeoff",
+      "min_y": 0.0085,
+      "max_min_y": 0.4783
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0085,
+      "max_min_y": 0.0085
+    }
+  ]
+}

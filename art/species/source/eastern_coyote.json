@@ -1,0 +1,91 @@
+{
+  "id": "eastern_coyote",
+  "name": "Eastern coyote",
+  "scientific_name": "Canis latrans",
+  "family": "wolf",
+  "bones": 23,
+  "vertices": 61374,
+  "triangles": 63658,
+  "lod_triangles": 11450,
+  "clips": [
+    {
+      "name": "Idle",
+      "duration": 4.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Walk",
+      "duration": 1.2,
+      "loop": true,
+      "distance_per_cycle": 1.2499999999999998,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Run",
+      "duration": 0.7,
+      "loop": true,
+      "distance_per_cycle": 2.5185185185185186,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Rest",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.03111680646175141
+    },
+    {
+      "name": "Forage",
+      "duration": 2.4,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Look",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Caught",
+      "duration": 0.7,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.25711428215415977
+    },
+    {
+      "name": "Dead",
+      "duration": 1.0,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.25711428215415977
+    },
+    {
+      "name": "Attack",
+      "duration": 1.1,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Groom",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Howl",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    }
+  ],
+  "input_sha256": "8a4d280e10839dce9b74ab244e4e09cbf1ac924773a4d17e0561f23c8e53af1e",
+  "review_status": "rendered_and_checked"
+}

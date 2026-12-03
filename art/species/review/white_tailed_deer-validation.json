@@ -1,0 +1,47 @@
+{
+  "species": "white_tailed_deer",
+  "seconds": 0.326,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Caught",
+      "min_y": 0.0058,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0073,
+      "max_min_y": 0.0073
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0073,
+      "max_min_y": 0.0073
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0073,
+      "max_min_y": 0.0073
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.0073,
+      "max_min_y": 0.0073
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0073,
+      "max_min_y": 0.145
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0073,
+      "max_min_y": 0.0073
+    }
+  ]
+}

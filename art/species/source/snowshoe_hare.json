@@ -1,0 +1,70 @@
+{
+  "id": "snowshoe_hare",
+  "name": "Snowshoe hare",
+  "scientific_name": "Lepus americanus",
+  "family": "rabbit",
+  "bones": 23,
+  "vertices": 60930,
+  "triangles": 59644,
+  "lod_triangles": 10711,
+  "clips": [
+    {
+      "name": "Idle",
+      "duration": 4.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Walk",
+      "duration": 1.2,
+      "loop": true,
+      "distance_per_cycle": 0.6757728347071895,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Run",
+      "duration": 0.7,
+      "loop": true,
+      "distance_per_cycle": 1.0812365355315032,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Rest",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.028630563497543334
+    },
+    {
+      "name": "Forage",
+      "duration": 2.4,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Look",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Caught",
+      "duration": 0.7,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.456079078357537
+    },
+    {
+      "name": "Dead",
+      "duration": 1.0,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.4508869680102253
+    }
+  ],
+  "input_sha256": "1918155964931f2ed00af49041ff6b0dd3ce381f765d2b8ad4c273c4850bd828",
+  "review_status": "rendered_and_checked"
+}

@@ -1,0 +1,72 @@
+{
+  "species": "common_sandpiper",
+  "seconds": 0.154,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Caught",
+      "min_y": 0.0058,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Fly",
+      "min_y": 0.2984,
+      "max_min_y": 0.5501
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0176,
+      "max_min_y": 0.0176
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0176,
+      "max_min_y": 0.0176
+    },
+    {
+      "clip": "Land",
+      "min_y": 0.0176,
+      "max_min_y": 0.5501
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0176,
+      "max_min_y": 0.0176
+    },
+    {
+      "clip": "Preen",
+      "min_y": 0.0176,
+      "max_min_y": 0.0176
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.0176,
+      "max_min_y": 0.0176
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0175,
+      "max_min_y": 0.1026
+    },
+    {
+      "clip": "TailBob",
+      "min_y": 0.003,
+      "max_min_y": 0.0425
+    },
+    {
+      "clip": "Takeoff",
+      "min_y": 0.0176,
+      "max_min_y": 0.5501
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0176,
+      "max_min_y": 0.0391
+    }
+  ]
+}

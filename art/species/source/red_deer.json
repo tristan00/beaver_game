@@ -1,0 +1,70 @@
+{
+  "id": "red_deer",
+  "name": "Red deer",
+  "scientific_name": "Cervus elaphus",
+  "family": "deer",
+  "bones": 23,
+  "vertices": 59826,
+  "triangles": 61712,
+  "lod_triangles": 11107,
+  "clips": [
+    {
+      "name": "Idle",
+      "duration": 4.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Walk",
+      "duration": 1.2,
+      "loop": true,
+      "distance_per_cycle": 1.2499999999999998,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Run",
+      "duration": 0.7,
+      "loop": true,
+      "distance_per_cycle": 2.5185185185185186,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Rest",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Forage",
+      "duration": 2.4,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Look",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Caught",
+      "duration": 0.7,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.31754730322608604
+    },
+    {
+      "name": "Dead",
+      "duration": 1.0,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.31754730322608604
+    }
+  ],
+  "input_sha256": "611246b97e5dc214de309be28f55d3352a3b1feb86211e7886d8f594ddef8d0c",
+  "review_status": "rendered_and_checked"
+}

@@ -1,0 +1,47 @@
+{
+  "species": "mountain_hare",
+  "seconds": 0.329,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Caught",
+      "min_y": 0.0055,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0114,
+      "max_min_y": 0.0114
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.003,
+      "max_min_y": 0.003
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0104,
+      "max_min_y": 0.1394
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0114,
+      "max_min_y": 0.0614
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "species": "european_brown_hare",
+  "seconds": 0.318,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Caught",
+      "min_y": 0.0056,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0127,
+      "max_min_y": 0.0127
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0127,
+      "max_min_y": 0.0127
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0127,
+      "max_min_y": 0.0127
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.003,
+      "max_min_y": 0.003
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0109,
+      "max_min_y": 0.2096
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0127,
+      "max_min_y": 0.1268
+    }
+  ]
+}

@@ -1,0 +1,127 @@
+{
+  "species": "north_american_beaver",
+  "seconds": 0.878,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Buck",
+      "min_y": 0.003,
+      "max_min_y": 0.003
+    },
+    {
+      "clip": "Carry",
+      "min_y": 0.0068,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "CarryMouth",
+      "min_y": 0.0068,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Caught",
+      "min_y": 0.0054,
+      "max_min_y": 0.0077
+    },
+    {
+      "clip": "Climb",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Court",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dig",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.003,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Gnaw",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Groom",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Handle",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Mend",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Push",
+      "min_y": -0.7596,
+      "max_min_y": -0.4855
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.003,
+      "max_min_y": 0.003
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.006,
+      "max_min_y": 0.0177
+    },
+    {
+      "clip": "SetDown",
+      "min_y": 0.003,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Slap",
+      "min_y": -0.1776,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Swim",
+      "min_y": -0.7596,
+      "max_min_y": -0.4855
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Watch",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    },
+    {
+      "clip": "Work",
+      "min_y": 0.0069,
+      "max_min_y": 0.0069
+    }
+  ]
+}

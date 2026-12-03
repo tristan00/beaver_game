@@ -1,0 +1,72 @@
+{
+  "species": "grey_wagtail",
+  "seconds": 0.172,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Caught",
+      "min_y": 0.0058,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Fly",
+      "min_y": 0.2423,
+      "max_min_y": 0.5327
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0154,
+      "max_min_y": 0.0154
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0154,
+      "max_min_y": 0.0154
+    },
+    {
+      "clip": "Land",
+      "min_y": 0.0154,
+      "max_min_y": 0.5327
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0154,
+      "max_min_y": 0.0154
+    },
+    {
+      "clip": "Preen",
+      "min_y": 0.0154,
+      "max_min_y": 0.0154
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.0154,
+      "max_min_y": 0.0154
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0153,
+      "max_min_y": 0.0903
+    },
+    {
+      "clip": "TailBob",
+      "min_y": 0.003,
+      "max_min_y": 0.0402
+    },
+    {
+      "clip": "Takeoff",
+      "min_y": 0.0154,
+      "max_min_y": 0.5327
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0154,
+      "max_min_y": 0.0307
+    }
+  ]
+}

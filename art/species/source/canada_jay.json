@@ -1,0 +1,98 @@
+{
+  "id": "canada_jay",
+  "name": "Canada jay",
+  "scientific_name": "Perisoreus canadensis",
+  "family": "bird",
+  "bones": 75,
+  "vertices": 7942,
+  "triangles": 9230,
+  "lod_triangles": 1651,
+  "clips": [
+    {
+      "name": "Idle",
+      "duration": 4.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Walk",
+      "duration": 1.2,
+      "loop": true,
+      "distance_per_cycle": 0.13054411463877733,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Run",
+      "duration": 0.7,
+      "loop": true,
+      "distance_per_cycle": 0.2630222161610921,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Rest",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Forage",
+      "duration": 2.4,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Look",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Caught",
+      "duration": 0.7,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.16646790753503932
+    },
+    {
+      "name": "Dead",
+      "duration": 1.0,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.161105881653114
+    },
+    {
+      "name": "Fly",
+      "duration": 0.6666666666666666,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Takeoff",
+      "duration": 0.8,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Land",
+      "duration": 1.0,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Preen",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    }
+  ],
+  "input_sha256": null,
+  "review_status": "rendered_and_checked"
+}

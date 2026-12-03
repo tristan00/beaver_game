@@ -1,0 +1,62 @@
+{
+  "species": "eastern_coyote",
+  "seconds": 0.439,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Attack",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Caught",
+      "min_y": 0.0058,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Groom",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Howl",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.003,
+      "max_min_y": 0.003
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0101,
+      "max_min_y": 0.0418
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0101,
+      "max_min_y": 0.0101
+    }
+  ]
+}

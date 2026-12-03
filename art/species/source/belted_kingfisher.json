@@ -1,0 +1,112 @@
+{
+  "id": "belted_kingfisher",
+  "name": "Belted kingfisher",
+  "scientific_name": "Megaceryle alcyon",
+  "family": "bird",
+  "bones": 75,
+  "vertices": 8117,
+  "triangles": 9422,
+  "lod_triangles": 1683,
+  "clips": [
+    {
+      "name": "Idle",
+      "duration": 4.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Walk",
+      "duration": 1.2,
+      "loop": true,
+      "distance_per_cycle": 0.13293483064455144,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Run",
+      "duration": 0.7,
+      "loop": true,
+      "distance_per_cycle": 0.26783906618754066,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Rest",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.005243478501181784
+    },
+    {
+      "name": "Forage",
+      "duration": 2.4,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Look",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Caught",
+      "duration": 0.7,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.17137371329052217
+    },
+    {
+      "name": "Dead",
+      "duration": 1.0,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0.1630212564072891
+    },
+    {
+      "name": "Fly",
+      "duration": 0.6666666666666666,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Takeoff",
+      "duration": 0.8,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Land",
+      "duration": 1.0,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Preen",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Perch",
+      "duration": 3.0,
+      "loop": true,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    },
+    {
+      "name": "Dive",
+      "duration": 1.1,
+      "loop": false,
+      "distance_per_cycle": 0,
+      "max_ground_correction": 0
+    }
+  ],
+  "input_sha256": null,
+  "review_status": "rendered_and_checked"
+}

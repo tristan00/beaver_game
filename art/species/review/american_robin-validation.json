@@ -1,0 +1,67 @@
+{
+  "species": "american_robin",
+  "seconds": 0.151,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Caught",
+      "min_y": 0.0058,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Fly",
+      "min_y": 0.1829,
+      "max_min_y": 0.5142
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.013,
+      "max_min_y": 0.013
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.013,
+      "max_min_y": 0.013
+    },
+    {
+      "clip": "Land",
+      "min_y": 0.013,
+      "max_min_y": 0.5142
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.013,
+      "max_min_y": 0.013
+    },
+    {
+      "clip": "Preen",
+      "min_y": 0.013,
+      "max_min_y": 0.013
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.013,
+      "max_min_y": 0.013
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.013,
+      "max_min_y": 0.0762
+    },
+    {
+      "clip": "Takeoff",
+      "min_y": 0.013,
+      "max_min_y": 0.5142
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.013,
+      "max_min_y": 0.0209
+    }
+  ]
+}

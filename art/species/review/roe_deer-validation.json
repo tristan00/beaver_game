@@ -1,0 +1,47 @@
+{
+  "species": "roe_deer",
+  "seconds": 0.312,
+  "errors": [],
+  "clips": [
+    {
+      "clip": "Caught",
+      "min_y": 0.0059,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Dead",
+      "min_y": 0.006,
+      "max_min_y": 0.006
+    },
+    {
+      "clip": "Forage",
+      "min_y": 0.0057,
+      "max_min_y": 0.0057
+    },
+    {
+      "clip": "Idle",
+      "min_y": 0.0057,
+      "max_min_y": 0.0057
+    },
+    {
+      "clip": "Look",
+      "min_y": 0.0057,
+      "max_min_y": 0.0057
+    },
+    {
+      "clip": "Rest",
+      "min_y": 0.0057,
+      "max_min_y": 0.0057
+    },
+    {
+      "clip": "Run",
+      "min_y": 0.0394,
+      "max_min_y": 0.0912
+    },
+    {
+      "clip": "Walk",
+      "min_y": 0.0057,
+      "max_min_y": 0.0057
+    }
+  ]
+}
