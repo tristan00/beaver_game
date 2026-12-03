@@ -829,3 +829,27 @@ fn macro_groundwater_no_checkerboard_and_dam_retains_soil() {
     let z_up_after = dam.strata.z[3 * wd + 7];
     assert!((z_up_after - z_up_before).abs() < 1.0e-5, "soil slumped through solid dam wall: {z_up_before} -> {z_up_after}");
 }
+
+#[test]
+fn harvest_material_replenishes_and_conserves_mass() {
+    let n = 16usize;
+    let strata = Strata::from_surface_and_layers(
+        4,
+        4,
+        vec![1.0; n],
+        [vec![0.10; n], vec![0.10; n], vec![0.10; n], vec![0.30; n]],
+    );
+    let mut cfg = EnvConfig::default();
+    cfg.enable_weather = false;
+    cfg.enable_groundwater = false;
+    cfg.enable_erosion = false;
+    let mut world = EnvWorld::from_strata(strata, cfg);
+    let i = 5usize;
+    let z0 = world.strata.z[i];
+    let taken = world.harvest_material(1, 1, Material::Mud, 0.10);
+    assert!((taken - 0.10).abs() < 1.0e-5);
+    assert!((world.strata.z[i] - (z0 - 0.10)).abs() < 1.0e-5);
+    assert!(world.strata.active_thickness(i) > 0.10);
+    let rep = world.conservation_report();
+    assert!(rep.max_sediment_rel_error < 1.0e-5, "rel={}", rep.max_sediment_rel_error);
+}

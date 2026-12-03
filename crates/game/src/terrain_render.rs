@@ -180,7 +180,8 @@ pub fn region_hash(s: &SimState, cx: usize, cy: usize, pad: i32, extra: u64, wit
             } else {
                 sim::water::shore_step(d) as i32
             };
-            let mut v = at(&s.height, x, y).to_bits() as u64 ^ ((dq as u32 as u64) << 32);
+            let hq = (at(&s.height, x, y) * 200.0).round() as i32 as u32 as u64;
+            let mut v = hq ^ ((dq as u32 as u64) << 32);
             v ^= (at(&s.water.dam_height, x, y).to_bits() as u64).rotate_left(9);
             if with_veg {
                 let vq = if d >= 0.03 { 0 } else { (at(&s.forestry.vegetation, x, y) * sim::forestry::COVER_STEPS).round() as i32 };
@@ -498,9 +499,28 @@ pub const ELEVATION_WATER: Rgb = [0.31, 0.56, 0.86];
 
 pub const DEPOSIT_LENS: u8 = 5;
 pub const RAFT_LENS: u8 = 6;
+pub const GROUNDWATER_LENS: u8 = 7;
+pub const SOIL_LENS: u8 = 8;
+pub const EROSION_LENS: u8 = 9;
 pub const RAFT_OK_COL: Rgb = [0.16, 0.72, 0.80];
 pub const RAFT_SHALLOW_COL: Rgb = [0.90, 0.64, 0.20];
 pub const RAFT_FROZEN_COL: Rgb = [0.70, 0.84, 0.96];
+pub const GW_DRY_COL: Rgb = [0.84, 0.77, 0.61];
+pub const GW_DAMP_COL: Rgb = [0.54, 0.72, 0.56];
+pub const GW_MOIST_COL: Rgb = [0.24, 0.64, 0.68];
+pub const GW_SAT_COL: Rgb = [0.16, 0.50, 0.80];
+pub const GW_SPRING_COL: Rgb = [0.18, 0.94, 0.90];
+pub const GW_WATER_COL: Rgb = [0.16, 0.34, 0.58];
+pub const SOIL_GRAVEL_COL: Rgb = [0.58, 0.62, 0.68];
+pub const SOIL_SAND_COL: Rgb = [0.86, 0.76, 0.46];
+pub const SOIL_CLAY_COL: Rgb = [0.76, 0.40, 0.26];
+pub const SOIL_MUD_COL: Rgb = [0.46, 0.30, 0.18];
+pub const SOIL_BEDROCK_COL: Rgb = [0.28, 0.30, 0.34];
+pub const EROSION_SCOUR_COL: Rgb = [0.96, 0.18, 0.36];
+pub const EROSION_CUT_COL: Rgb = [0.84, 0.28, 0.20];
+pub const EROSION_SILT_COL: Rgb = [0.92, 0.78, 0.24];
+pub const EROSION_SUSP_COL: Rgb = [0.45, 0.76, 0.72];
+pub const EROSION_ARMOR_COL: Rgb = [0.42, 0.72, 0.68];
 pub const SHORE_DEPTH: f32 = sim::buildings::WET_DEPTH;
 pub const BED_FILM: f32 = 0.003;
 
@@ -804,6 +824,7 @@ fn lens_stamp(s: &SimState, lens: u8, ecology: &EcologyField) -> u64 {
             fold(fold(h, ds.0 ^ ds.1), ecology.revision)
         }
         DEPOSIT_LENS => fold(fold(h, s.resources.items().len() as u64), (s.time_days * 4.0) as u64),
+        GROUNDWATER_LENS | SOIL_LENS | EROSION_LENS => fold(fold(h, s.water.revision), (s.time_days * 4.0) as u64),
         _ => h,
     }
 }
@@ -899,12 +920,38 @@ fn update_lens_overlay(
                 ELEVATION_LENS => elevation_color(s, range.0, range.1, ix, iy),
                 WATER_LENS => water_lens_color(s, range.1, ix, iy, lock_mask[row + x]),
                 RAFT_LENS => raft_lens_color(s, range.1, ix, iy),
+                GROUNDWATER_LENS => groundwater_lens_color(s, ix, iy),
+                SOIL_LENS => soil_lens_color(s, ix, iy),
+                EROSION_LENS => erosion_lens_color(s, range.1, ix, iy),
                 _ => lens_color(s, range.1, ix, iy),
             };
             put(data, row + x, c);
         }
     }
     if lens == DEPOSIT_LENS {
+        let strata_jobs: Vec<(sim::jobs::Job, Rgb)> = sim::jobs::Job::all()
+            .filter_map(|j| j.strata().map(|st| (j, st.lens_colour)))
+            .collect();
+        for y in 0..d {
+            let row = y * w;
+            for x in 0..w {
+                let mut best: Option<(f32, Rgb)> = None;
+                for &(role, col) in &strata_jobs {
+                    let amt = sim::agents::strata_raw_amount(s, (x, y), role);
+                    if amt > 0.0 {
+                        let wgt = (amt / 6.0).clamp(0.35, 1.0);
+                        if best.is_none_or(|b| wgt > b.0) {
+                            best = Some((wgt, col));
+                        }
+                    }
+                }
+                if let Some((wgt, col)) = best {
+                    let p = (row + x) * 4;
+                    let base = [data[p] as f32 / 255.0, data[p + 1] as f32 / 255.0, data[p + 2] as f32 / 255.0];
+                    put(data, row + x, mix(base, col, wgt));
+                }
+            }
+        }
         for r in shown_deposits(s) {
             if r.cell.0 < w && r.cell.1 < d {
                 put(data, r.cell.1 * w + r.cell.0, deposit_color(r.kind));
@@ -1038,6 +1085,106 @@ fn water_lens_color(s: &SimState, maxh: f32, x: i32, y: i32, lock: bool) -> Rgb 
     [g, g * 0.985, g * 0.955]
 }
 
+fn groundwater_lens_color(s: &SimState, x: i32, y: i32) -> Rgb {
+    let n = s.world.size;
+    let cx = x.clamp(0, n as i32 - 1) as usize;
+    let cy = y.clamp(0, n as i32 - 1) as usize;
+    let i = cy * n + cx;
+    let (gx, gz) = smooth_gradient(s, x, y, 1);
+    let sunny = ((gx + gz) * -0.5).clamp(-0.5, 0.5);
+    let k = 0.88 + 0.24 * sunny;
+    let gw = &s.water.env.groundwater;
+    let base = if gw.spring_rate[i] > 1.0e-7 {
+        GW_SPRING_COL
+    } else if s.water.depth.as_slice()[i] > WET_EPS {
+        GW_WATER_COL
+    } else {
+        let m = gw.moisture[i].clamp(0.0, 1.0);
+        let d_wt = (s.water.env.strata.z[i] - gw.head[i]).max(0.0);
+        let c = if m < 0.30 {
+            mix(GW_DRY_COL, GW_DAMP_COL, m / 0.30)
+        } else if m < 0.60 {
+            mix(GW_DAMP_COL, GW_MOIST_COL, (m - 0.30) / 0.30)
+        } else {
+            mix(GW_MOIST_COL, GW_SAT_COL, ((m - 0.60) / 0.40).clamp(0.0, 1.0))
+        };
+        if d_wt < 0.25 {
+            mix(c, GW_SAT_COL, (1.0 - d_wt / 0.25) * 0.45)
+        } else {
+            c
+        }
+    };
+    [(base[0] * k).min(1.0), (base[1] * k).min(1.0), (base[2] * k).min(1.0)]
+}
+
+fn soil_lens_color(s: &SimState, x: i32, y: i32) -> Rgb {
+    let n = s.world.size;
+    let cx = x.clamp(0, n as i32 - 1) as usize;
+    let cy = y.clamp(0, n as i32 - 1) as usize;
+    let i = cy * n + cx;
+    let (gx, gz) = smooth_gradient(s, x, y, 1);
+    let sunny = ((gx + gz) * -0.5).clamp(-0.5, 0.5);
+    let k = 0.88 + 0.24 * sunny;
+    let st = &s.water.env.strata;
+    let tot = st.total_soil(i);
+    let base = if tot < 0.04 {
+        SOIL_BEDROCK_COL
+    } else {
+        let act = st.active_thickness(i).max(1.0e-5);
+        let cols = [SOIL_GRAVEL_COL, SOIL_SAND_COL, SOIL_CLAY_COL, SOIL_MUD_COL];
+        let mut c = [0.0f32; 3];
+        let mut best_f = 0.0f32;
+        let mut best_c = SOIL_MUD_COL;
+        for m in 0..4 {
+            let f = (st.active[m][i] / act).clamp(0.0, 1.0);
+            c[0] += cols[m][0] * f;
+            c[1] += cols[m][1] * f;
+            c[2] += cols[m][2] * f;
+            if f > best_f {
+                best_f = f;
+                best_c = cols[m];
+            }
+        }
+        let sharp = mix(c, best_c, 0.45);
+        let depth_t = (tot / 0.45).clamp(0.0, 1.0);
+        mix(SOIL_BEDROCK_COL, sharp, 0.35 + 0.65 * depth_t)
+    };
+    [(base[0] * k).min(1.0), (base[1] * k).min(1.0), (base[2] * k).min(1.0)]
+}
+
+fn erosion_lens_color(s: &SimState, maxh: f32, x: i32, y: i32) -> Rgb {
+    let n = s.world.size;
+    let cx = x.clamp(0, n as i32 - 1) as usize;
+    let cy = y.clamp(0, n as i32 - 1) as usize;
+    let i = cy * n + cx;
+    let mut c = lens_color(s, maxh, x, y);
+    let env = &s.water.env;
+    let root = env.water.surface_mod[i].root_binding.max(1.0);
+    if root >= 5.0 {
+        c = mix(c, EROSION_ARMOR_COL, 0.55);
+    }
+    let dz = s.height.as_slice()[i] - s.world.height.as_slice()[i];
+    if dz < -0.008 {
+        c = mix(c, EROSION_CUT_COL, (-dz / 0.18).clamp(0.28, 0.90));
+    } else if dz > 0.008 {
+        c = mix(c, EROSION_SILT_COL, (dz / 0.14).clamp(0.28, 0.90));
+    }
+    let sed = env.erosion.sed[0][i] + env.erosion.sed[1][i] + env.erosion.sed[2][i] + env.erosion.sed[3][i];
+    if sed > 1.0e-4 {
+        c = mix(c, EROSION_SUSP_COL, (sed / 0.015).clamp(0.22, 0.72));
+    }
+    let depth = s.water.depth.as_slice()[i];
+    if depth > 1.0e-3 {
+        let tau = env.water.shear[i] + env.erosion.plunge_shear[i];
+        let tc = env.critical_shear(i);
+        if tc > 0.0 && tau > tc * 0.85 {
+            let w = ((tau / tc - 0.85) / 1.5).clamp(0.30, 0.95);
+            c = mix(c, EROSION_SCOUR_COL, w);
+        }
+    }
+    c
+}
+
 fn lens_color(s: &SimState, maxh: f32, x: i32, y: i32) -> Rgb {
     let t = (at(&s.height, x, y) / maxh).clamp(0.0, 1.0);
     let depth = at(&s.water.depth, x, y);
@@ -1061,6 +1208,15 @@ fn world_color(s: &SimState, p: &Palette, x: i32, y: i32) -> Rgb {
     let rock_c = mix(STONE_SHADE_ALBEDO, p.rock, (0.55 + sunny * 0.9 + patch * 0.3).clamp(0.0, 1.0));
     let soil = smooth(0.35, pal::ROCK_SLOPE_MIN, slope) * (1.0 - rock);
     c = mix(c, pal::MUD, soil * 0.55);
+    let (sx, sy) = (x.clamp(0, s.world.size as i32 - 1) as usize, y.clamp(0, s.world.size as i32 - 1) as usize);
+    let si = sy * s.world.size + sx;
+    let gravel = (s.water.env.strata.active[0][si] / 0.08).clamp(0.0, 1.0);
+    let mud = (s.water.env.strata.active[3][si] / 0.12).clamp(0.0, 1.0);
+    if gravel > 0.1 {
+        c = mix(c, BED_PEBBLE, gravel * 0.35 * (1.0 - rock));
+    } else if mud > 0.2 {
+        c = mix(c, SHORE_WET, (mud - 0.2) * 0.22 * (1.0 - rock));
+    }
     let litter = smooth(0.15, 0.6, patch_noise(x as f32, y as f32, 5.0, 3) * 0.5 + 0.5) * p.autumn * veg.max(0.4);
     c = mix(c, pal::AUTUMN_RUST, litter * 0.35 * (1.0 - rock));
     c = mix(c, rock_c, rock);
@@ -1586,8 +1742,10 @@ fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field:
             let ground = field.fine(s, x as f32 + fx, y as f32 + fz);
             let c = Vec3::new(wx + fx * CELL_SIZE, ground, wz + fz * CELL_SIZE);
             let yaw = r.2 * std::f32::consts::TAU;
-            if near_water && depth < 0.42 && slope_at(s, x, y) < 0.72 && r.0 < 0.24 {
-                let is_cobble = r.0 < 0.14;
+            let gravel = s.water.env.strata.active[0][y as usize * s.world.size + x as usize];
+            let cobble_chance = if gravel >= 0.015 { 0.42 } else { 0.10 };
+            if near_water && depth < 0.42 && slope_at(s, x, y) < 0.72 && r.0 < cobble_chance {
+                let is_cobble = gravel >= 0.015 || r.0 < 0.06;
                 let s0 = if is_cobble { 0.11 + r.1 * 0.12 } else { 0.06 + r.1 * 0.07 };
                 let s1 = if is_cobble { 0.08 + r.2 * 0.09 } else { 0.05 + r.2 * 0.05 };
                 let h0 = if is_cobble { 0.045 + r.1 * 0.035 } else { 0.028 };

@@ -192,3 +192,104 @@ fn beavers_stay_unassigned_until_founding_lodge_is_built() {
         assert_eq!(sim::ponds::pond_of_beaver(&s, b.id), pid);
     }
 }
+
+#[test]
+fn canal_dig_and_step_preserve_env_sediment_conservation_and_height_sync() {
+    let mut s = small_valley_sim();
+    let mid = s.world.size / 2;
+    let route: Vec<(usize, usize)> = (mid..=(mid + 4)).map(|x| (x, mid)).collect();
+    s.water.dig_canal(&mut s.height, &route, 0.4, true).unwrap();
+    for _ in 0..(6 * 96) {
+        step(&mut s, STEP_DAYS).unwrap();
+    }
+    let rep = s.water.env.conservation_report();
+    assert!(
+        rep.max_sediment_rel_error < 1.0e-5,
+        "sediment conservation violated after canal dig and stepping: err={:?}, rel={}",
+        rep.sediment_error_m3,
+        rep.max_sediment_rel_error
+    );
+    let idx = mid * s.world.size + (mid + 2);
+    let diff = (s.height.as_slice()[idx] - s.water.env.strata.z[idx]).abs();
+    assert!(diff < 1.0e-3, "height grid must track env.strata.z, diff={diff}");
+}
+
+#[test]
+fn mud_digger_and_pebbler_harvest_strata_into_stores() {
+    let mut s = small_valley_sim();
+    let mid = s.world.size / 2;
+    let line: Vec<(usize, usize)> = ((mid - 3)..=(mid + 3)).map(|x| (x, mid + 6)).collect();
+    let targets = sim::dams::first_targets(&s, &line);
+    s.apply(Command::PlaceLine { kind: BuildingKind::dam(), cells: line.clone() }).unwrap();
+    let dam_id = s.buildings.buildings.last().unwrap().id;
+    let pairs: Vec<_> = line.iter().copied().zip(targets.iter().copied()).collect();
+    s.water.raise_dam(&pairs).unwrap();
+    for _ in 0..48 {
+        step(&mut s, STEP_DAYS).unwrap();
+    }
+
+    let finish = |s: &mut SimState, kind: BuildingKind| -> sim::buildings::BuildingId {
+        let pos = ((mid - 6)..=(mid + 6))
+            .flat_map(|x| ((mid - 8)..=(mid + 3)).map(move |y| (x, y)))
+            .find(|&p| s.check_site(kind, p).is_ok())
+            .expect("valid site");
+        s.apply(Command::PlaceSite { kind, pos }).unwrap();
+        let id = s.buildings.buildings.last().unwrap().id;
+        let needed: Vec<_> = s.work.place(id).unwrap().site.as_ref().unwrap().needed.clone();
+        for (g, amt) in needed {
+            s.work.deliver(id, g, amt).unwrap();
+        }
+        let labour = s.work.place(id).unwrap().site.as_ref().unwrap().labour_needed;
+        s.work.add_labour(id, labour).unwrap();
+        step(s, STEP_DAYS).unwrap();
+        id
+    };
+
+    let _lodge = finish(&mut s, BuildingKind::home());
+    let stick_pile = finish(&mut s, BuildingKind::of("StickPile"));
+    let pebble_heap = finish(&mut s, BuildingKind::of("PebbleHeap"));
+
+    let pond = sim::ponds::PondId::of_dam(dam_id);
+    let mud_job = sim::jobs::Job::of("MudDigger");
+    let pebble_job = sim::jobs::Job::of("Pebbler");
+    assert_eq!(sim::agents::strata_amount(&s, (mid, mid + 6), mud_job), 0.0);
+    assert_eq!(sim::agents::strata_amount(&s, (mid, mid + 3), mud_job), 0.0);
+    assert_eq!(sim::agents::strata_amount(&s, (mid, mid + 5), pebble_job), 0.0);
+
+    let dry_bank = (0..s.world.size)
+        .flat_map(|y| (0..s.world.size).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            *s.water.depth.get(x, y).unwrap() <= 0.01
+                && sim::agents::strata_amount(&s, (x, y), mud_job) > 0.0
+        })
+        .expect("expected harvestable dry mud bank");
+    let bank_z0 = *s.world.height.get(dry_bank.0, dry_bank.1).unwrap();
+    let max_dz = sim::agents::strata_harvest_limit(&s, dry_bank, mud_job);
+    assert!(max_dz <= sim::resources::MUD_MAX_BANK_CUT + 1e-5, "bank cut limit too high: {max_dz}");
+    let _ = s.water.harvest_strata(&mut s.height, dry_bank, env::Material::Mud, max_dz);
+    let bank_z1 = *s.height.get(dry_bank.0, dry_bank.1).unwrap();
+    assert!(bank_z0 - bank_z1 <= sim::resources::MUD_MAX_BANK_CUT + 1e-4, "dry bank weakened too much: {} -> {}", bank_z0, bank_z1);
+    assert_eq!(sim::agents::strata_harvest_limit(&s, dry_bank, mud_job), 0.0, "exhausted bank must not allow further mud cutting");
+
+    s.apply(Command::AdjustRole { pond, role: mud_job, delta: 1 }).unwrap();
+    s.apply(Command::StaffBuilding { building: pebble_heap, delta: 1 }).unwrap();
+
+    for _ in 0..192 {
+        step(&mut s, STEP_DAYS).unwrap();
+    }
+
+    let mud_stock = s.buildings.stores.stock_of(stick_pile, sim::buildings::Good::of("Mud"));
+    let pebble_stock = s.buildings.stores.stock_of(pebble_heap, sim::buildings::Good::of("Pebbles"));
+    assert!(mud_stock > 0.5, "expected mud digger to store mud, got {mud_stock}");
+    assert!(pebble_stock > 0.5, "expected pebbler to store pebbles, got {pebble_stock}");
+
+    let rep = s.water.env.conservation_report();
+    assert!(rep.max_sediment_rel_error < 1.0e-5, "sediment conservation violated: rel={}", rep.max_sediment_rel_error);
+
+    let tmp = std::env::temp_dir().join("beaver_strata_roundtrip_test.sav");
+    save::save(&s, "test_strata", &tmp).unwrap();
+    let (_, loaded) = save::load(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    assert!((loaded.buildings.stores.stock_of(stick_pile, sim::buildings::Good::of("Mud")) - mud_stock).abs() < 1e-4);
+    assert!((loaded.buildings.stores.stock_of(pebble_heap, sim::buildings::Good::of("Pebbles")) - pebble_stock).abs() < 1e-4);
+}

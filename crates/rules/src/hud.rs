@@ -175,7 +175,7 @@ fn prob(kind: ProblemKind, severity: Severity, value: f32, cause: Breakdown, sub
 }
 
 pub fn food_need_per_day(sim: &SimState) -> f32 { sim.colony.daily_food_need() }
-pub fn gathered_good(role: Job) -> Option<Good> { crate::jobs::gather_kind(role)?.good() }
+pub fn gathered_good(role: Job) -> Option<Good> { role.strata().map(|s| s.good).or_else(|| crate::jobs::gather_kind(role)?.good()) }
 fn pond_store_full(sim: &SimState, pond: crate::ponds::PondId, g: Good) -> bool {
     let (have, cap) = crate::ponds::pond_stored(sim, pond, g);
     cap > 0.0 && have >= cap * FULL_SHARE

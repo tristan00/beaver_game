@@ -328,8 +328,6 @@ pub struct Excavation {
     #[serde(default)] pub min_cells: usize,
     #[serde(default)] pub min_side: usize,
     pub default_depth: f32,
-    pub silt_per_day: f32,
-    pub silt_running: f32,
     #[serde(default)] pub mark_canal: bool,
     #[serde(default)] pub gates: bool,
     #[serde(default)] pub pond: bool,
@@ -491,6 +489,20 @@ pub enum Duty {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct StrataGather {
+    pub material: env::Material,
+    pub good: Good,
+    pub rate: f32,
+    pub m3_per_unit: f32,
+    pub min_active: f32,
+    pub max_water: f32,
+    #[serde(default)] pub wet_only: bool,
+    pub doing: String,
+    pub lens_colour: [f32; 3],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobRow {
     pub key: String,
     pub name: String,
@@ -503,6 +515,7 @@ pub struct JobRow {
     #[serde(default)] pub shore_limit: bool,
     pub icon: String,
     pub path_colour: [f32; 3],
+    #[serde(default)] pub strata: Option<StrataGather>,
     #[serde(skip)] pub seated_at: Option<BuildingKind>,
 }
 
@@ -512,6 +525,7 @@ impl Job {
     pub fn is_seated(self) -> bool { self.seated_at().is_some() }
     pub fn requires(self) -> Option<BuildingKind> { self.row().requires }
     pub fn freezes(self) -> bool { self.row().freezes }
+    pub fn strata(self) -> Option<&'static StrataGather> { self.row().strata.as_ref() }
     pub fn building_kind(self) -> Option<BuildingKind> { self.seated_at().or(self.requires()) }
     pub fn with_duty(d: Duty) -> Job {
         Job::all().find(|j| j.duty() == d).unwrap_or_else(|| panic!("no job does {d:?}"))
@@ -667,6 +681,10 @@ impl Content {
             let job = Job(i as u16);
             c.job[i].seated_at = c.building.iter().enumerate().find(|(_, b)| b.slots.contains(&job)).map(|(bi, _)| BuildingKind(bi as u16));
             check(c.job[i].seated_at.is_none() || c.job[i].requires.is_none(), || format!("job {}: cannot both sit in building slots and require a separate building", c.job[i].key))?;
+            if let Some(st) = &c.job[i].strata {
+                check(c.job[i].duty == Duty::Gather, || format!("job {}: strata gather requires duty Gather", c.job[i].key))?;
+                check(st.rate > 0.0 && st.m3_per_unit > 0.0 && st.min_active > 0.0, || format!("job {}: strata parameters must be positive", c.job[i].key))?;
+            }
         }
         for r in &c.resource {
             check(c.job[r.role.index()].duty == Duty::Gather, || format!("resource {}: its role must be a gathering job", r.key))?;

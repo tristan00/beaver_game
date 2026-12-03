@@ -278,7 +278,7 @@ fn label_regions(sim: &mut SimState) {
 }
 
 pub fn step(sim: &mut SimState) {
-    let key = sim.nav.refresh_key().map(|k| (k.0, k.1, k.2));
+    let key = sim.nav.refresh_key().map(|k| (sim.time_days.floor() as u64, k.1, k.2));
     let any = sim.buildings.buildings.iter().any(|b| b.kind.docks_rafts());
     if any && (sim.fleet.regions.is_empty() || sim.fleet.regions_key != key) {
         label_regions(sim);

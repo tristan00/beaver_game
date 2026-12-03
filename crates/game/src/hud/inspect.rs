@@ -110,7 +110,8 @@ pub(super) fn activity(s: &sim::SimState, b: &sim::colony::Beaver) -> (Icon, Col
         };
     }
     match s.agents.get(b.id).map(|a| &a.task) {
-        Some(Task::Collect { target, .. }) => s.resources.get(*target).map_or((Icon::Walk, GOOD, "Going to gather"), |r| (job_icon(sim::jobs::Job::gathering(r.kind)), GOOD, r.kind.row().doing.as_str())),
+        Some(Task::Collect { target: sim::agents::CollectTarget::Resource(target), .. }) => s.resources.get(*target).map_or((Icon::Walk, GOOD, "Going to gather"), |r| (job_icon(sim::jobs::Job::gathering(r.kind)), GOOD, r.kind.row().doing.as_str())),
+        Some(Task::Collect { target: sim::agents::CollectTarget::Strata(_, role), .. }) => (job_icon(*role), GOOD, role.strata().map_or("Gathering", |st| st.doing.as_str())),
         Some(Task::Move { to: sim::agents::Dest::Carry(None), .. }) => (Icon::Loam, GOOD, "Fetching mud"),
         Some(Task::Move { .. }) => (Icon::Haul, GOOD, "Hauling"),
         Some(Task::Work { kind: WorkKind::Build, .. }) => (job_icon(sim::jobs::Job::with_duty(Duty::Build)), GOOD, "Building"),

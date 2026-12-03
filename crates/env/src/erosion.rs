@@ -55,6 +55,20 @@ impl Clone for Erosion {
             slump_out: Vec::new(),
         }
     }
+
+    fn clone_from(&mut self, src: &Self) {
+        self.width = src.width;
+        self.height = src.height;
+        self.cell_m = src.cell_m;
+        self.morph_scale = src.morph_scale;
+        for k in 0..4 {
+            self.sed[k].clone_from(&src.sed[k]);
+        }
+        self.cum_sed_out_m3 = src.cum_sed_out_m3;
+        self.cum_eroded_m3 = src.cum_eroded_m3;
+        self.cum_deposited_m3 = src.cum_deposited_m3;
+        self.plunge_shear.clone_from(&src.plunge_shear);
+    }
 }
 
 impl Erosion {

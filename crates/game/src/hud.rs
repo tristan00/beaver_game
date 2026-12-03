@@ -184,7 +184,7 @@ pub struct HudState {
 }
 
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum MapLens { #[default] World, Water, Ecology, Elevation, Deposits, Paths, Rafts }
+pub enum MapLens { #[default] World, Water, Ecology, Elevation, Deposits, Paths, Rafts, Groundwater, Soil, Erosion }
 
 impl MapLens {
     pub fn code(self) -> u8 {
@@ -195,6 +195,9 @@ impl MapLens {
             MapLens::Elevation => crate::terrain_render::ELEVATION_LENS,
             MapLens::Deposits => crate::terrain_render::DEPOSIT_LENS,
             MapLens::Rafts => crate::terrain_render::RAFT_LENS,
+            MapLens::Groundwater => crate::terrain_render::GROUNDWATER_LENS,
+            MapLens::Soil => crate::terrain_render::SOIL_LENS,
+            MapLens::Erosion => crate::terrain_render::EROSION_LENS,
         }
     }
 }

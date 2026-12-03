@@ -451,7 +451,7 @@ fn settings_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons, vol
     for (k, v) in [
         ("Select / multi-select", "LMB / Shift+LMB"), ("Order selected beavers", "RMB (Shift queues)"), ("Step back", "RMB / Esc"), ("Pan", "WASD / arrows"),
         ("Rotate", "Q E / middle drag"), ("Zoom", "Wheel"), ("Dam, canal, pond, lodge", "Z V G X"), ("Build the dam", "Enter"),
-        ("Undo site", "Ctrl+Z"), ("Quick save / load", "Ctrl+S / Ctrl+L"), ("Lenses (water…rafts)", "F1–F6"), ("Peek water", "Alt"),
+        ("Undo site", "Ctrl+Z"), ("Quick save / load", "Ctrl+S / Ctrl+L"), ("Map views", "F1–F7, F9–F10"), ("Peek water", "Alt"),
         ("Tree canopies", "F8"), ("Colony / Ledger / Journal", "Tab / L / J"), ("Next free beaver", "I"),
         ("Pause, speed", if crate::sim_driver::dev_speed() { "Space, 1 2 3 4" } else { "Space, 1 2 3" }),
         ("Volume: master, effects, ambience", "- =  ; '  , ."), ("Mute", "M"), ("Menu", "Esc"),

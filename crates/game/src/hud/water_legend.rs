@@ -42,10 +42,74 @@ pub(super) fn legend_box(node: Node, icon: Icon, icon_col: Color, title: &str, k
 pub fn legend(s: &sim::SimState, active: super::MapLens, ecology_only: Option<Species>, node: Node) -> Option<VNode> {
     match active {
         super::MapLens::Ecology => ecology_legend(s, ecology_only, node),
+        super::MapLens::Deposits => deposits_legend(node),
         super::MapLens::Rafts => raft_legend(s, node),
         super::MapLens::Water => water_legend(node),
+        super::MapLens::Groundwater => groundwater_legend(node),
+        super::MapLens::Soil => soil_legend(node),
+        super::MapLens::Erosion => erosion_legend(node),
         _ => None,
     }
+}
+
+fn swatch_legend(node: Node, icon: Icon, icon_col: Color, title: &str, key: &str, rows: &[(Rgb, &str, &str)]) -> Option<VNode> {
+    legend_box(node, icon, icon_col, title, key, |u| {
+        for &(c, label, tip) in rows {
+            u.row(6.0, |x| {
+                swatch(x, rgb(c));
+                x.text(label, 11.0, INK);
+            }).tip(Tip::name(tip));
+        }
+    })
+}
+
+fn groundwater_legend(node: Node) -> Option<VNode> {
+    swatch_legend(node, Icon::Irrigated, WATER, "Groundwater", "F7", &[
+        (tr::GW_DRY_COL, "Dry", "Deep water table, low moisture"),
+        (tr::GW_DAMP_COL, "Damp", "Moderate soil moisture"),
+        (tr::GW_MOIST_COL, "Moist", "Fertile ground and mud digging"),
+        (tr::GW_SAT_COL, "Saturated", "Shallow water table"),
+        (tr::GW_SPRING_COL, "Spring", "Groundwater seeping to surface"),
+        (tr::GW_WATER_COL, "Surface water", "Open river, pond, or canal"),
+    ])
+}
+
+fn soil_legend(node: Node) -> Option<VNode> {
+    swatch_legend(node, Icon::Loam, MUD, "Soil", "F9", &[
+        (tr::SOIL_MUD_COL, "Mud", "Fertile, soft, harvestable"),
+        (tr::SOIL_CLAY_COL, "Clay", "Watertight, holds pond water"),
+        (tr::SOIL_SAND_COL, "Sand", "Drains fast, erodes easily"),
+        (tr::SOIL_GRAVEL_COL, "Gravel", "Armored bed, pebble source"),
+        (tr::SOIL_BEDROCK_COL, "Bedrock", "Solid rock, no soil"),
+    ])
+}
+
+fn erosion_legend(node: Node) -> Option<VNode> {
+    swatch_legend(node, Icon::Push, WARN, "Erosion", "F10", &[
+        (tr::EROSION_SCOUR_COL, "Active scour", "Shear exceeds bed strength"),
+        (tr::EROSION_CUT_COL, "Eroded", "Bed or bank lowered"),
+        (tr::EROSION_SILT_COL, "Silting", "Sediment deposited"),
+        (tr::EROSION_SUSP_COL, "Suspended", "Sediment carried in flow"),
+        (tr::EROSION_ARMOR_COL, "Armored", "Root-bound or lined bank"),
+    ])
+}
+
+fn deposits_legend(node: Node) -> Option<VNode> {
+    legend_box(node, Icon::ViewDeposits, ACCENT, "Deposits", "F4", |u| {
+        for k in sim::resources::ResourceKind::all() {
+            u.row(6.0, |x| {
+                swatch(x, rgb(k.row().lens_colour));
+                x.text(k.name(), 11.0, INK);
+            });
+        }
+        for j in sim::jobs::Job::all() {
+            let Some(st) = j.strata() else { continue };
+            u.row(6.0, |x| {
+                swatch(x, rgb(st.lens_colour));
+                x.text(st.good.name(), 11.0, INK);
+            });
+        }
+    })
 }
 
 fn water_legend(node: Node) -> Option<VNode> {

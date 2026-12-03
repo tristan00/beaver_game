@@ -2,7 +2,7 @@ use crate::SimState;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const FORMAT: u32 = 26;
+pub const FORMAT: u32 = 27;
 const MAGIC: [u8; 8] = *b"BEAVSAVE";
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

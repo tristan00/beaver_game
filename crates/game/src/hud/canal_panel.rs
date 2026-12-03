@@ -68,7 +68,7 @@ fn status(s: &sim::SimState, id: BuildingId, b: &Building, k: &Canal, deepen_ok:
     }
 }
 
-fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, b: &Building, k: &Canal, state: (&str, Color, Tip), picks: usize) {
+fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, k: &Canal, state: (&str, Color, Tip), picks: usize) {
     let s = c.s;
     let route: Vec<&sim::canals::CanalCell> = k.route().collect();
     if route.is_empty() {
@@ -147,10 +147,6 @@ fn profile(c: &Ctx, u: &mut Ui, id: BuildingId, b: &Building, k: &Canal, state: 
                 }
                 if silted {
                     tip = tip.line("Silted", "");
-                }
-                if g < cell.ground - 0.001 {
-                    let rate = sim::canals::silt_per_day(s, b, cell.cell);
-                    tip = tip.line("Next silt in", days((sim::canals::SILT_STEP - cell.silt).max(0.0) / rate.max(1e-6)));
                 }
                 col.action(HudAction::DamCell(cell.cell)).tip(tip.line("Click", "pick").line("Shift", "add"));
             }
@@ -288,7 +284,7 @@ pub fn canal_panel(c: &Ctx, id: BuildingId, b: &Building, k: &Canal) -> VNode {
                 });
             }).bg(FAINT);
         } else {
-            profile(c, u, id, b, k, (word, col, state_tip), picks.len());
+            profile(c, u, id, k, (word, col, state_tip), picks.len());
         }
         build(c, u, id, b, &picks, fix);
         let picked_gate = c.hud.gate_sel.filter(|g| g.0 == id).and_then(|(_, cell)| k.gates.iter().find(|g| g.cell == cell))

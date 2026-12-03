@@ -6,7 +6,7 @@ use rules::colony::{BeaverId, Stage};
 use rules::content::Duty as JobDuty;
 use rules::jobs::Job;
 use rules::nav::{Gait, Goal, NavGrid, Surface};
-use rules::resources::{ResourceId, ResourceKind};
+use rules::resources::ResourceKind;
 use rules::supply::Spot;
 use rules::water::Cell;
 use rules::work::{Area, EPS as WORK_EPS, LABOUR_PER_DAY};
@@ -200,7 +200,7 @@ fn has_store_for(sim: &SimState, ag: &Agent, good: Good) -> bool {
 
 fn pick_ground_pile(sim: &SimState, ag: &Agent, j: &Gather) -> Option<Task> {
     if j.only.is_some() { return None; }
-    let g = if j.forages() { Some(Good::food()) } else { j.kinds.first().and_then(|k| k.good()) }?;
+    let g = j.ground_good()?;
     if !has_store_for(sim, ag, g) { return None; }
     let pond = rules::ponds::pond_of_beaver(sim, ag.id);
     let claimed = |pid: u64| -> f32 {
@@ -281,11 +281,8 @@ fn next_task(sim: &SimState, duty: &Duty, ag: &Agent) -> Option<Task> {
         Duty::Farm => farm_task_for(sim, ag),
         Duty::Collect(j) => {
             if let Some(t) = pick_ground_pile(sim, ag, j) { return Some(t); }
-            if let Some(id) = ag.source {
-                let claimed = sim.agents.by_id.values().filter(|a| a.id != ag.id && matches!(a.task, Task::Collect { target, .. } if target == id)).count();
-                if let Some(r) = sim.resources.get(id).filter(|r| j.open(sim, r, claimed)) {
-                    if (j.only.is_some() && r.kind.is_tree()) || worth_fetching(sim, rules::ponds::pond_of_beaver(sim, ag.id), j.good_of(r)) { return Some(Task::Collect { target: id, progress: 0.0 }); }
-                }
+            if let Some(src) = ag.source && j.open_target(sim, src, ag.id) {
+                return Some(Task::Collect { target: src, progress: 0.0 });
             }
             j.pick(sim, ag.cell).map(|target| Task::Collect { target, progress: 0.0 })
         }
@@ -418,32 +415,53 @@ fn step_rest(sim: &mut SimState, ag: &mut Agent, dt: f32, fit: bool) {
     }
 }
 
-fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target: ResourceId) {
+fn mark_unreachable(sim: &mut SimState, target: CollectTarget) {
+    let until = sim.time_days + UNREACHABLE_RETRY_DAYS;
+    match target {
+        CollectTarget::Resource(id) => { sim.agents.unreachable.insert(id, until); }
+        CollectTarget::Strata(cell, _) => { sim.agents.unreachable_cells.insert(cell, until); }
+    }
+}
+
+fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target: CollectTarget) {
     let job = match duty { Duty::Collect(j) => Some(j), _ => None };
-    let Some(res) = sim.resources.get(target).filter(|r| job.is_some_and(|j| j.permits(&sim.fields, r, true)) && !rules::predators::in_view(sim, r.cell)).cloned() else {
+    let finish_partial = |sim: &SimState, ag: &mut Agent| {
         ag.path = None;
         let part = ag.load.filter(|l| l.amount < load_cap(sim, ag.id, l.good) - EPS);
         let next = part
             .filter(|_| job.is_none_or(|j| pick_ground_pile(sim, ag, j).is_none()))
             .and_then(|_| job?.pick(sim, ag.cell))
-            .filter(|&t| t != target && !sim.resources.get(t).is_some_and(|r| r.kind.is_tree()));
+            .filter(|&t| t != target && !matches!(t, CollectTarget::Resource(id) if sim.resources.get(id).is_some_and(|r| r.kind.is_tree())));
         ag.task = match next {
             Some(t) => Task::Collect { target: t, progress: part.map_or(0.0, |l| l.amount / load_cap(sim, ag.id, l.good)) },
             None => carry_task(ag.load),
         };
-        return;
     };
-    if ag.load.is_none() && res.kind.is_tree() && res.amount >= res.max_amount - EPS
-        && job.is_some_and(|j| pick_ground_pile(sim, ag, j).is_some())
-    {
-        ag.path = None;
-        ag.task = Task::Idle;
-        return;
-    }
-    match walk_beside(sim, ag, dt, &[res.cell]) {
+    let (cell, res) = match target {
+        CollectTarget::Strata(cell, role) => {
+            if !job.is_some_and(|j| j.permits_strata(sim, cell, role)) || rules::predators::in_view(sim, cell) {
+                return finish_partial(sim, ag);
+            }
+            (cell, None)
+        }
+        CollectTarget::Resource(rid) => {
+            let Some(res) = sim.resources.get(rid).filter(|r| job.is_some_and(|j| j.permits(&sim.fields, r, true)) && !rules::predators::in_view(sim, r.cell)).cloned() else {
+                return finish_partial(sim, ag);
+            };
+            if ag.load.is_none() && res.kind.is_tree() && res.amount >= res.max_amount - EPS
+                && job.is_some_and(|j| pick_ground_pile(sim, ag, j).is_some())
+            {
+                ag.path = None;
+                ag.task = Task::Idle;
+                return;
+            }
+            (res.cell, Some((rid, res)))
+        }
+    };
+    match walk_beside(sim, ag, dt, &[cell]) {
         None => {
             if !rules::predators::has_threat(sim, Some(ag.id), ag.cell) {
-                sim.agents.unreachable.insert(target, sim.time_days + UNREACHABLE_RETRY_DAYS);
+                mark_unreachable(sim, target);
             } else {
                 ag.next_work_probe = sim.time_days + WORK_PROBE_DAYS * 3.0;
             }
@@ -455,8 +473,8 @@ fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target
     }
     note(ag, true);
     ag.source = Some(target);
-    if res.kind.is_tree() {
-        if sim.resources.fell(target, dt * beaver_effort(sim, ag, Job::gathering(ResourceKind::tree())) * FELL_PER_DAY).expect("tree checked") {
+    if let Some((rid, ref res)) = res && res.kind.is_tree() {
+        if sim.resources.fell(rid, dt * beaver_effort(sim, ag, Job::gathering(ResourceKind::tree())) * FELL_PER_DAY).expect("tree checked") {
             sim.nav.set(res.cell, Surface::Land);
             let rec = sim.deeds.of(ag.id);
             *rec.felled.entry(res.species.expect("tree has species")).or_default() += 1;
@@ -464,37 +482,52 @@ fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target
         }
         return;
     }
-    let bark = res.kind.is_felled() && job.is_some_and(|j| j.forages());
-    let good = if bark { Good::food() } else { res.kind.yields()[0] };
+    let bark = res.as_ref().is_some_and(|(_, r)| r.kind.is_felled()) && job.is_some_and(|j| j.forages());
+    let good = match (target, &res) {
+        (CollectTarget::Strata(_, role), _) => role.strata().expect("strata role").good,
+        (_, Some((_, r))) => if bark { Good::food() } else { r.kind.yields()[0] },
+        _ => unreachable!(),
+    };
     if ag.load.is_none() && !worth_fetching(sim, rules::ponds::pond_of_beaver(sim, ag.id), good) {
-        sim.agents.unreachable.insert(target, sim.time_days + UNREACHABLE_RETRY_DAYS);
+        mark_unreachable(sim, target);
         ag.task = Task::Idle;
         return;
     }
     if ag.load.is_some_and(|l| l.good != good) { ag.task = carry_task(ag.load); return; }
     let have = ag.load.map_or(0.0, |l| l.amount);
-    let left = if bark { res.bark } else if res.kind.is_felled() && res.amount <= 0.0 { res.branches } else { res.amount };
-    let (rate, role) = if bark { (FOOD_GATHER_PER_DAY, ResourceKind::food_plant(false).row().role) } else { (res.kind.row().gather_rate, res.kind.row().role) };
     let full = load_cap(sim, ag.id, good);
-    let mut want = (dt * beaver_effort(sim, ag, role) * rate).min(full - have);
-    if left - want < EPS { want = left; }
-    let taken = if bark { sim.resources.strip(target, want).ok().filter(|t| t.1 > 0.0) } else { sim.resources.take(target, want) };
-    if let Some((g, got)) = taken {
+    let taken = match (target, res) {
+        (CollectTarget::Strata(c, role), _) => {
+            let st = role.strata().expect("strata role");
+            let want = (dt * beaver_effort(sim, ag, role) * st.rate).min(full - have);
+            let area = sim.water.cell_m * sim.water.cell_m;
+            let cap_dz = rules::agents::strata_harvest_limit(sim, c, role);
+            let dz = (want * st.m3_per_unit / area).min(cap_dz);
+            let got = sim.water.harvest_strata(&mut sim.height, c, st.material, dz) * area / st.m3_per_unit;
+            (got > 0.0).then_some((good, got, None))
+        }
+        (_, Some((rid, r))) => {
+            let left = if bark { r.bark } else if r.kind.is_felled() && r.amount <= 0.0 { r.branches } else { r.amount };
+            let (rate, role) = if bark { (FOOD_GATHER_PER_DAY, ResourceKind::food_plant(false).row().role) } else { (r.kind.row().gather_rate, r.kind.row().role) };
+            let mut want = (dt * beaver_effort(sim, ag, role) * rate).min(full - have);
+            if left - want < EPS { want = left; }
+            let got = if bark { sim.resources.strip(rid, want).ok().filter(|t| t.1 > 0.0) } else { sim.resources.take(rid, want) };
+            got.map(|(g, amt)| (g, amt, r.plant))
+        }
+        _ => None,
+    };
+    if let Some((g, got, plant)) = taken {
         let winter = rules::calendar::Season::at(sim.time_days) == rules::calendar::Season::Winter;
         let rec = sim.deeds.of(ag.id);
         rec.gathered[g] += got;
         if g == Good::food() && winter { rec.winter_food += got; }
         if bark { rec.bark += got; }
-        else if let (true, Some(p)) = (g == Good::food(), res.plant) { *rec.harvested.entry(p).or_default() += got; }
+        else if let (true, Some(p)) = (g == Good::food(), plant) { *rec.harvested.entry(p).or_default() += got; }
         let amount = have + got;
         ag.load = Some(Load::new(g, amount, false));
-        ag.task = if amount >= full - EPS {
-            carry_task(ag.load)
-        } else {
-            Task::Collect { target, progress: amount / full }
-        };
-    } else if ag.load.is_some() {
-        ag.task = carry_task(ag.load);
+        ag.task = if amount >= full - EPS { carry_task(ag.load) } else { Task::Collect { target, progress: amount / full } };
+    } else {
+        finish_partial(sim, ag);
     }
 }
 
@@ -1059,7 +1092,8 @@ fn retarget_idle(sim: &mut SimState, ag: &mut Agent) -> Option<Task> {
         (Some((b, _, r)), _) => (Some(b), r.duty()),
         (None, Some(Assignment::Build(cur))) => (cur, JobDuty::Build),
         (None, Some(Assignment::Mend(cur))) => (cur, JobDuty::Mend),
-        (None, Some(Assignment::Area(kind, area))) => return recentre(sim, ag, kind, area),
+        (None, Some(Assignment::Area(kind, area))) => return recentre(sim, ag, |la| Assignment::Area(kind, la), area),
+        (None, Some(Assignment::Strata(role, area))) => return recentre(sim, ag, |la| Assignment::Strata(role, la), area),
         _ => return None,
     };
     if !matches!(role, JobDuty::Build | JobDuty::Gather | JobDuty::Mend) { return None; }
@@ -1128,12 +1162,13 @@ fn retarget_idle(sim: &mut SimState, ag: &mut Agent) -> Option<Task> {
     Some(task)
 }
 
-fn recentre(sim: &SimState, ag: &mut Agent, kind: ResourceKind, area: Area) -> Option<Task> {
+fn recentre(sim: &SimState, ag: &mut Agent, make: impl FnOnce(Area) -> Assignment, area: Area) -> Option<Task> {
     let la = lodge_area(sim, ag.id)?;
     if area == la { return None; }
-    let id = Gather::resolve(sim, Some(ag.id), Assignment::Area(kind, la))?.pick(sim, ag.cell)?;
-    ag.assignment = Some(Assignment::Area(kind, la));
-    Some(Task::Collect { target: id, progress: 0.0 })
+    let next = make(la);
+    let target = Gather::resolve(sim, Some(ag.id), next)?.pick(sim, ag.cell)?;
+    ag.assignment = Some(next);
+    Some(Task::Collect { target, progress: 0.0 })
 }
 
 fn finish_sites(sim: &mut SimState) {

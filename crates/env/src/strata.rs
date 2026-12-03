@@ -1,4 +1,4 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[repr(usize)]
 pub enum Material {
     Gravel = 0,
@@ -94,7 +94,7 @@ pub const PROPS: [MaterialProps; 4] = [
 pub const BEDROCK_MANNING: f32 = 0.035;
 pub const ACTIVE_TARGET_M: f32 = 0.15;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Strata {
     pub width: usize,
     pub height: usize,
@@ -102,6 +102,30 @@ pub struct Strata {
     pub active: [Vec<f32>; 4],
     pub sub: [Vec<f32>; 4],
     pub z: Vec<f32>,
+}
+
+impl Clone for Strata {
+    fn clone(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            bedrock: self.bedrock.clone(),
+            active: self.active.clone(),
+            sub: self.sub.clone(),
+            z: self.z.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, src: &Self) {
+        self.width = src.width;
+        self.height = src.height;
+        self.bedrock.clone_from(&src.bedrock);
+        for k in 0..4 {
+            self.active[k].clone_from(&src.active[k]);
+            self.sub[k].clone_from(&src.sub[k]);
+        }
+        self.z.clone_from(&src.z);
+    }
 }
 
 impl Strata {
@@ -267,6 +291,21 @@ impl Strata {
         taken
     }
 
+    pub fn harvest_material(&mut self, i: usize, m: Material, dz: f32) -> f32 {
+        if dz <= 0.0 {
+            return 0.0;
+        }
+        let mi = m.idx();
+        let taken = self.active[mi][i].min(dz);
+        if taken <= 0.0 {
+            return 0.0;
+        }
+        self.active[mi][i] -= taken;
+        self.replenish_active(i);
+        self.recompute_z(i);
+        taken
+    }
+
     pub fn excavate(&mut self, i: usize, dz: f32) -> [f32; 4] {
         let mut out = [0.0f32; 4];
         if dz <= 0.0 {
@@ -299,6 +338,40 @@ impl Strata {
         self.replenish_active(i);
         self.recompute_z(i);
         out
+    }
+
+    #[inline]
+    pub fn column_props(&self, i: usize) -> (f32, f32, f32, f32) {
+        let tot = self.total_soil(i);
+        let act = self.active_thickness(i);
+        let k_surf = if act <= 1.0e-6 {
+            1.0e-8
+        } else {
+            let inv_act = 1.0 / act;
+            let mut inv_k = 0.0f32;
+            for k in 0..4 {
+                inv_k += (self.active[k][i] * inv_act) / PROPS[k].k_sat;
+            }
+            (1.0 / inv_k).max(1.0e-8)
+        };
+        if tot <= 1.0e-6 {
+            return (0.05, 1.0e-8, 0.05, k_surf);
+        }
+        let inv_tot = 1.0 / tot;
+        let (mut sy, mut k_sum, mut por) = (0.0f32, 0.0f32, 0.0f32);
+        for k in 0..4 {
+            let t = self.active[k][i] + self.sub[k][i];
+            let p = PROPS[k];
+            sy += t * p.specific_yield;
+            k_sum += t * p.k_sat;
+            por += t * p.porosity;
+        }
+        (
+            (sy * inv_tot).clamp(0.03, 0.35),
+            (k_sum * inv_tot).max(1.0e-8),
+            (por * inv_tot).clamp(0.05, 0.55),
+            k_surf,
+        )
     }
 
     #[inline]

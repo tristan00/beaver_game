@@ -44,8 +44,11 @@ pub enum Dest { Store(BuildingId), Work(Spot), Carry(Option<BuildingId>) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WorkKind { Build, Mend, Dam, Dig, Gate }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum CollectTarget { Resource(ResourceId), Strata(Cell, Job) }
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum Assignment { Resource(ResourceId, ResourceKind), Area(ResourceKind, Area), Work(BuildingId), Go(Cell), Mend(Option<BuildingId>), Build(Option<BuildingId>), Farm }
+pub enum Assignment { Resource(ResourceId, ResourceKind), Area(ResourceKind, Area), Strata(Job, Area), Work(BuildingId), Go(Cell), Mend(Option<BuildingId>), Build(Option<BuildingId>), Farm }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MoveState { #[default] None, Moving, Arrived, Blocked }
@@ -64,7 +67,7 @@ pub enum Task {
     Rest,
     Move { from: Option<Source>, to: Dest, good: Good, haul: bool },
     Work { site: BuildingId, cell: Option<Cell>, kind: WorkKind, progress: f32 },
-    Collect { target: ResourceId, progress: f32 },
+    Collect { target: CollectTarget, progress: f32 },
     Watch { lookout: BuildingId },
     Raft { raft: u32, from: BuildingId, to: BuildingId, good: Good, leg: u8 },
     Farm { seedbed: BuildingId, job: FarmJob, progress: f32 },
@@ -90,7 +93,7 @@ pub struct Agent {
     #[serde(skip)] pub history: VecDeque<(f64, Cell, Gait)>,
     pub next_work_probe: f64,
     pub next_home_probe: f64,
-    pub source: Option<ResourceId>,
+    pub source: Option<CollectTarget>,
     #[serde(default)] pub queue: VecDeque<Assignment>,
     #[serde(skip)] pub sight: f32,
 }
@@ -108,6 +111,7 @@ pub struct Remains { pub bodies: Vec<Body>, pub leaving: Vec<(Agent, f32)> }
 pub struct Agents {
     pub by_id: BTreeMap<BeaverId, Agent>,
     pub unreachable: BTreeMap<ResourceId, f64>,
+    #[serde(default)] pub unreachable_cells: BTreeMap<Cell, f64>,
     #[serde(skip)] pub shore: (f64, Vec<u16>),
     #[serde(skip)] pub shore_key: Option<(u64, u64)>,
     pub remains: Remains,
@@ -328,7 +332,7 @@ pub fn site_waits_on(sim: &SimState, p: &Workplace) -> Option<Good> {
 }
 pub fn gathering_available(sim: &SimState, a: Assignment) -> bool {
     let from = match a {
-        Assignment::Area(_, area) => area.centre(),
+        Assignment::Area(_, area) | Assignment::Strata(_, area) => area.centre(),
         Assignment::Resource(id, _) => sim.resources.get(id).map_or((0, 0), |r| r.cell),
         _ => (0, 0),
     };
@@ -387,6 +391,7 @@ pub fn start_order(sim: &mut SimState, ag: &mut Agent, order: Assignment) -> boo
         a => {
             if matches!(a, Assignment::Resource(id, _) if sim.resources.get(id).is_none_or(|r| !gatherable(r) || !tools_at_hand(sim, r.kind))) { return false; }
             if matches!(a, Assignment::Area(k, _) if !tools_at_hand(sim, k)) { return false; }
+            if matches!(a, Assignment::Strata(r, _) if r.strata().is_none()) { return false; }
             if let Assignment::Mend(Some(b)) = a { mark_mending(sim, b); }
             sim.work.vacate(ag.id);
             ag.reset_for(Some(a));
@@ -670,34 +675,132 @@ pub fn drop_spots(sim: &SimState, pond: crate::ponds::PondId, good: Good, from: 
     if lodges.is_empty() { vec![from] } else { lodges }
 }
 
-pub struct Gather { pub kinds: &'static [ResourceKind], pub area: Option<Area>, pub only: Option<ResourceId>, pub role: Option<Job>, pub who: Option<BeaverId>, pub frozen: bool }
+pub fn strata_harvest_limit(sim: &SimState, cell: Cell, role: Job) -> f32 {
+    let Some(st) = role.strata() else { return 0.0 };
+    let n = sim.world.size;
+    if cell.0 >= n || cell.1 >= n { return 0.0; }
+    let i = cell.1 * n + cell.0;
+    let active = sim.water.env.strata.active[st.material.idx()][i];
+    if active < st.min_active { return 0.0; }
+    let ds = sim.water.depth.as_slice();
+    let depth = ds[i];
+    if depth > st.max_water || sim.water.canal.as_slice()[i] { return 0.0; }
+    if !st.wet_only {
+        return active;
+    }
+    let hs = sim.height.as_slice();
+    let mut adj_wse = f32::NEG_INFINITY;
+    for j in crate::water::neighbours4(n, i) {
+        if ds[j] > 0.01 {
+            adj_wse = adj_wse.max(hs[j] + ds[j]);
+        }
+    }
+    let wet_nb = adj_wse.is_finite();
+    if depth <= 0.01 && sim.water.env.groundwater.moisture[i] < crate::resources::MUD_MIN_MOISTURE && !wet_nb {
+        return 0.0;
+    }
+    let z0 = sim.world.height.as_slice()[i];
+    let z = hs[i];
+    let mut floor = z0 - if depth <= 0.01 { crate::resources::MUD_MAX_BANK_CUT } else { crate::resources::MUD_MAX_BANK_CUT * 2.0 };
+    if depth <= 0.01 && wet_nb && z0 > adj_wse {
+        floor = floor.max(adj_wse + crate::resources::MUD_BANK_FREEBOARD);
+    }
+    let room = (z - floor).max(0.0);
+    if room <= 1.0e-4 { 0.0 } else { active.min(room) }
+}
+
+pub fn strata_raw_amount(sim: &SimState, cell: Cell, role: Job) -> f32 {
+    let Some(st) = role.strata() else { return 0.0 };
+    let dz = strata_harvest_limit(sim, cell, role);
+    if dz <= 0.0 { return 0.0; }
+    let area = sim.water.cell_m * sim.water.cell_m;
+    dz * area / st.m3_per_unit
+}
+
+pub fn strata_cell_clear(sim: &SimState, cell: Cell) -> bool {
+    let n = sim.world.size;
+    if cell.0 >= n || cell.1 >= n { return false; }
+    let r = crate::resources::DAM_PROTECT_RADIUS;
+    let x0 = cell.0.saturating_sub(r);
+    let x1 = (cell.0 + r).min(n - 1);
+    let y0 = cell.1.saturating_sub(r);
+    let y1 = (cell.1 + r).min(n - 1);
+    let dh = sim.water.dam_height.as_slice();
+    for y in y0..=y1 {
+        let row = y * n;
+        for x in x0..=x1 {
+            if dh[row + x] > 0.0 { return false; }
+        }
+    }
+    if sim.fields.field_at(cell).is_some() || sim.resources.boulder_at(cell) { return false; }
+    if sim.resources.at(cell).any(|res| res.is_solid()) { return false; }
+    for b in &sim.buildings.buildings {
+        if let Some(d) = b.dam.as_deref() {
+            if d.cells.iter().any(|dc| dc.cell.0.abs_diff(cell.0) <= r && dc.cell.1.abs_diff(cell.1) <= r) {
+                return false;
+            }
+        } else if let Some(k) = b.canal.as_deref() {
+            if k.cells.iter().any(|cc| cc.cell == cell) { return false; }
+        } else {
+            let (w, h) = b.kind.spec().footprint;
+            if cell.0 >= b.pos.0 && cell.0 < b.pos.0 + w && cell.1 >= b.pos.1 && cell.1 < b.pos.1 + h {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn strata_amount(sim: &SimState, cell: Cell, role: Job) -> f32 {
+    let raw = strata_raw_amount(sim, cell, role);
+    if raw > 0.0 && strata_cell_clear(sim, cell) { raw } else { 0.0 }
+}
+
+pub struct Gather { pub kinds: &'static [ResourceKind], pub strata: Option<Job>, pub area: Option<Area>, pub only: Option<ResourceId>, pub role: Option<Job>, pub who: Option<BeaverId>, pub frozen: bool }
 
 impl Gather {
     pub fn resolve(sim: &SimState, who: Option<BeaverId>, a: Assignment) -> Option<Self> {
         let f = frozen(sim);
         match a {
             Assignment::Resource(id, _) => sim.resources.get(id).filter(|r| gatherable(r) && tools_at_hand(sim, r.kind))
-                .map(|_| Self { kinds: &[], area: None, only: Some(id), role: None, who, frozen: f }),
+                .map(|_| Self { kinds: &[], strata: None, area: None, only: Some(id), role: None, who, frozen: f }),
             Assignment::Area(kind, area) if tools_at_hand(sim, kind) => Some(Self {
-                kinds: kind.gather_sources(), area: Some(area), only: None, role: Some(crate::jobs::gather_role(kind)), who, frozen: f,
+                kinds: kind.gather_sources(), strata: None, area: Some(area), only: None, role: Some(crate::jobs::gather_role(kind)), who, frozen: f,
+            }),
+            Assignment::Strata(role, area) if role.strata().is_some() => Some(Self {
+                kinds: &[], strata: Some(role), area: Some(area), only: None, role: Some(role), who, frozen: f,
             }),
             _ => None,
         }
     }
     pub fn for_slot(sim: &SimState, who: BeaverId, b: BuildingId, slot: usize) -> Option<Self> {
         let p = sim.work.place(b).filter(|p| !p.paused)?;
-        let kind = crate::jobs::gather_kind(p.slots.get(slot)?.role).filter(|&k| tools_at_hand(sim, k))?;
-        Some(Self { kinds: kind.gather_sources(), area: lodge_area(sim, who), only: None, role: Some(crate::jobs::gather_role(kind)), who: Some(who), frozen: frozen(sim) })
+        let role = p.slots.get(slot)?.role;
+        if role.strata().is_some() {
+            return Some(Self { kinds: &[], strata: Some(role), area: lodge_area(sim, who), only: None, role: Some(role), who: Some(who), frozen: frozen(sim) });
+        }
+        let kind = crate::jobs::gather_kind(role).filter(|&k| tools_at_hand(sim, k))?;
+        Some(Self { kinds: kind.gather_sources(), strata: None, area: lodge_area(sim, who), only: None, role: Some(crate::jobs::gather_role(kind)), who: Some(who), frozen: frozen(sim) })
     }
     pub fn forages(&self) -> bool { self.kinds.iter().any(|k| k.is_food_plant()) }
+    pub fn ground_good(&self) -> Option<Good> {
+        if let Some(role) = self.strata { return role.strata().map(|s| s.good); }
+        if self.forages() { Some(Good::food()) } else { self.kinds.first().and_then(|k| k.good()) }
+    }
     pub fn good_of(&self, r: &Resource) -> Good { if r.kind.is_felled() && self.forages() { Good::food() } else { r.kind.good().expect("gathered yields good") } }
     pub fn permits(&self, fields: &crate::fields::Fields, r: &Resource, continuing: bool) -> bool {
-        if self.only.is_some_and(|id| id != r.id) || self.area.is_some_and(|a| !a.contains(r.cell)) || (self.frozen && r.kind.row().freezes) {
+        if self.strata.is_some() || self.only.is_some_and(|id| id != r.id) || self.area.is_some_and(|a| !a.contains(r.cell)) || (self.frozen && r.kind.row().freezes) {
             return false;
         }
         let wanted = if self.forages() && r.kind.is_felled() { r.bark > 0.0 } else { gatherable(r) };
         wanted && (self.only.is_some() || self.kinds.contains(&r.kind))
             && (self.only.is_some() || fields.allows_gather(r, continuing))
+    }
+    pub fn permits_strata(&self, sim: &SimState, cell: Cell, role: Job) -> bool {
+        self.strata == Some(role)
+            && !(self.frozen && role.freezes())
+            && self.area.is_none_or(|a| a.contains(cell))
+            && strata_amount(sim, cell, role) > 0.0
     }
     pub fn open(&self, sim: &SimState, r: &Resource, claimed: usize) -> bool {
         self.permits(&sim.fields, r, false)
@@ -707,7 +810,89 @@ impl Gather {
             && match (self.who, self.role) { (Some(w), Some(role)) => within_shore(sim, w, role, r.cell), _ => true }
             && sim.agents.unreachable.get(&r.id).is_none_or(|&until| sim.time_days >= until)
     }
-    pub fn pick(&self, sim: &SimState, from: Cell) -> Option<ResourceId> {
+    pub fn open_target(&self, sim: &SimState, target: CollectTarget, except: BeaverId) -> bool {
+        let claimed = sim.agents.by_id.values()
+            .filter(|a| a.id != except && matches!(a.task, Task::Collect { target: t, .. } if t == target))
+            .count();
+        let pond = self.who.map_or(crate::ponds::PondId::NONE, |w| crate::ponds::pond_of_beaver(sim, w));
+        match target {
+            CollectTarget::Resource(id) => sim.resources.get(id).is_some_and(|r| {
+                self.open(sim, r, claimed) && ((self.only.is_some() && r.kind.is_tree()) || worth_fetching(sim, pond, self.good_of(r)))
+            }),
+            CollectTarget::Strata(cell, role) => {
+                let Some(st) = role.strata() else { return false };
+                self.permits_strata(sim, cell, role)
+                    && self.who.is_none_or(|w| in_lodge_range(sim, w, cell))
+                    && claimed < crate::resources::CELL_GATHERERS
+                    && !crate::predators::in_view(sim, cell)
+                    && self.who.is_none_or(|w| within_shore(sim, w, role, cell))
+                    && sim.agents.unreachable_cells.get(&cell).is_none_or(|&until| sim.time_days >= until)
+                    && worth_fetching(sim, pond, st.good)
+            }
+        }
+    }
+    fn pick_strata(&self, sim: &SimState, from: Cell, role: Job) -> Option<Cell> {
+        let st = role.strata()?;
+        if self.frozen && role.freezes() { return None; }
+        let pond = self.who.map_or_else(|| crate::ponds::pond_of_cell(sim, from), |w| crate::ponds::pond_of_beaver(sim, w));
+        if !worth_fetching(sim, pond, st.good) { return None; }
+        let n = sim.world.size;
+        if n == 0 { return None; }
+        let max_c = n - 1;
+        let area = self.area.unwrap_or(Area { min: (0, 0), max: (max_c, max_c) });
+        let (x0, x1) = (area.min.0.min(max_c), area.max.0.min(max_c));
+        let (y0, y1) = (area.min.1.min(max_c), area.max.1.min(max_c));
+        let mut claims: std::collections::HashMap<Cell, usize> = std::collections::HashMap::new();
+        for a in sim.agents.by_id.values() {
+            if let Task::Collect { target: CollectTarget::Strata(c, _), .. } = a.task {
+                *claims.entry(c).or_insert(0) += 1;
+            }
+        }
+        let anchor = self.who.and_then(|w| lodge_anchor(sim, w));
+        let r2 = crate::colony::LODGE_RADIUS * crate::colony::LODGE_RADIUS;
+        let shore_max = self.who.and_then(|w| crate::ponds::shore_limit(sim, crate::ponds::pond_of_beaver(sim, w), role));
+        let nav_w = sim.nav.surface.width();
+        let has_wolf = crate::predators::has_threat(sim, self.who, from);
+        let drops = drop_spots(sim, pond, st.good, from);
+        let cx = from.0.clamp(x0, x1);
+        let cy = from.1.clamp(y0, y1);
+        let max_r = cx.abs_diff(x0).max(cx.abs_diff(x1)).max(cy.abs_diff(y0)).max(cy.abs_diff(y1));
+        let mut best: Option<((u32, std::cmp::Reverse<u32>, Cell), Cell)> = None;
+        for rad in 0..=max_r {
+            if best.as_ref().is_some_and(|((c, _, _), _)| (rad as f32 * 16.0) as u32 > *c) { break; }
+            let rx0 = cx.saturating_sub(rad).max(x0);
+            let rx1 = (cx + rad).min(x1);
+            let ry0 = cy.saturating_sub(rad).max(y0);
+            let ry1 = (cy + rad).min(y1);
+            for y in ry0..=ry1 {
+                for x in rx0..=rx1 {
+                    if rad > 0 && x != rx0 && x != rx1 && y != ry0 && y != ry1 { continue; }
+                    let cell = (x, y);
+                    if let Some(an) = anchor && dist2(an, cell) > r2 { continue; }
+                    if let Some(max) = shore_max && sim.agents.shore.1.get(y * nav_w + x).is_some_and(|&d| d > max) { continue; }
+                    let raw = strata_raw_amount(sim, cell, role);
+                    if raw <= 0.0 { continue; }
+                    let walk = cell_dist(from, cell);
+                    if best.as_ref().is_some_and(|((c, _, _), _)| (walk * 16.0) as u32 > *c) { continue; }
+                    if claims.get(&cell).copied().unwrap_or(0) >= crate::resources::CELL_GATHERERS { continue; }
+                    if has_wolf && crate::predators::in_view(sim, cell) { continue; }
+                    if sim.agents.unreachable_cells.get(&cell).is_some_and(|&until| sim.time_days < until) { continue; }
+                    if !strata_cell_clear(sim, cell) { continue; }
+                    if !can_reach_beside(sim, self.who, from, &[cell]) { continue; }
+                    let haul = drops.iter().map(|&d| cell_dist(cell, d)).fold(f32::INFINITY, f32::min);
+                    let key = (((walk + if haul.is_finite() { haul } else { 0.0 }) * 16.0) as u32, std::cmp::Reverse((raw * 16.0) as u32), cell);
+                    if best.as_ref().is_none_or(|(cur, _)| key < *cur) {
+                        best = Some((key, cell));
+                    }
+                }
+            }
+        }
+        best.map(|(_, c)| c)
+    }
+    pub fn pick(&self, sim: &SimState, from: Cell) -> Option<CollectTarget> {
+        if let Some(role) = self.strata {
+            return self.pick_strata(sim, from, role).map(|c| CollectTarget::Strata(c, role));
+        }
         let pond = self.who.map_or_else(|| crate::ponds::pond_of_cell(sim, from), |w| crate::ponds::pond_of_beaver(sim, w));
         if self.only.is_none() {
             if self.frozen && self.kinds.iter().all(|k| k.row().freezes) { return None; }
@@ -721,7 +906,7 @@ impl Gather {
         let mut claims: std::collections::HashMap<ResourceId, usize> = std::collections::HashMap::new();
         if self.only.is_none() {
             for a in sim.agents.by_id.values() {
-                if let Task::Collect { target, .. } = a.task {
+                if let Task::Collect { target: CollectTarget::Resource(target), .. } = a.task {
                     *claims.entry(target).or_insert(0) += 1;
                 }
             }
@@ -782,13 +967,16 @@ impl Gather {
         } else {
             for r in sim.resources.items() { consider(r); }
         }
-        best.map(|(_, id)| id)
+        best.map(|(_, id)| CollectTarget::Resource(id))
     }
 }
 
 pub fn next_resource(sim: &SimState, who: Option<BeaverId>, kind: ResourceKind, from: Cell, reach: usize) -> Option<ResourceId> {
     let area = Area { min: (from.0.saturating_sub(reach), from.1.saturating_sub(reach)), max: (from.0 + reach, from.1 + reach) };
-    Gather::resolve(sim, who, Assignment::Area(kind, area))?.pick(sim, from)
+    match Gather::resolve(sim, who, Assignment::Area(kind, area))?.pick(sim, from)? {
+        CollectTarget::Resource(id) => Some(id),
+        CollectTarget::Strata(..) => None,
+    }
 }
 
 pub fn usable_building(sim: &SimState, b: &Building) -> bool {

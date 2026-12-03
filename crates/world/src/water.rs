@@ -176,6 +176,8 @@ pub struct Water {
     topology_dirty: bool,
     bed_version: Option<(u64, u64)>,
     #[serde(skip)]
+    env_height_dirty: bool,
+    #[serde(skip)]
     pub shore: Grid<u8>,
     #[serde(skip)]
     told: crate::grid::Own<Told>,
@@ -225,6 +227,7 @@ impl Clone for Water {
             hyd_accum: self.hyd_accum,
             topology_dirty: self.topology_dirty,
             bed_version: self.bed_version,
+            env_height_dirty: self.env_height_dirty,
             shore: self.shore.clone(),
             told: Default::default(),
             current_cells: Vec::new(),
@@ -235,7 +238,7 @@ impl Clone for Water {
     }
 
     fn clone_from(&mut self, src: &Self) {
-        self.env = src.env.clone();
+        self.env.clone_from(&src.env);
         self.depth.clone_from(&src.depth);
         self.ice.clone_from(&src.ice);
         self.dam_height.clone_from(&src.dam_height);
@@ -270,6 +273,7 @@ impl Clone for Water {
         self.hyd_accum = src.hyd_accum;
         self.topology_dirty = src.topology_dirty;
         self.bed_version = src.bed_version;
+        self.env_height_dirty = src.env_height_dirty;
         self.shore.clone_from(&src.shore);
         self.sky = src.sky;
         self.cached_forcing = src.cached_forcing;
@@ -377,6 +381,7 @@ impl Water {
             hyd_accum: 0.0,
             topology_dirty: false,
             bed_version: None,
+            env_height_dirty: false,
             shore,
             told: Default::default(),
             current_cells: Vec::new(),
@@ -669,29 +674,52 @@ impl Water {
         Ok(())
     }
 
-    pub fn silt_canal(&mut self, height: &mut HeightGrid, cell: Cell, amount: f32, ground: f32, mark_canal: bool) -> Result<(), WaterError> {
-        let i = self.check(cell.0, cell.1)?;
-        Self::check_positive("silt", amount)?;
-        let h = &mut height[i];
-        let next = (*h + amount).min(ground);
-        let add = (next - *h).max(0.0);
-        *h = next;
-        if add > 0.0 {
-            self.env.strata.active[0][i] += add;
-            self.env.strata.recompute_z(i);
+    pub fn armor_canal_banks(&mut self, cells: &[Cell], root_binding: f32) {
+        let n = self.n;
+        let bind = root_binding.max(1.0);
+        for &(x, y) in cells {
+            if x >= n || y >= n {
+                continue;
+            }
+            let i = y * n + x;
+            self.env.water.surface_mod[i].root_binding = self.env.water.surface_mod[i].root_binding.max(bind);
+            for j in neighbours4(n, i) {
+                self.env.water.surface_mod[j].root_binding = self.env.water.surface_mod[j].root_binding.max(bind);
+            }
         }
-        if mark_canal && *h >= ground - 0.05 {
-            self.canal[i] = false;
-        }
-        self.bed_version = Some(height.version());
-        self.revision = self.revision.wrapping_add(1);
-        self.nav_revision = self.nav_revision.wrapping_add(1);
-        self.topology_revision = self.topology_revision.wrapping_add(1);
-        self.topology_dirty = true;
-        Ok(())
     }
 
-    pub fn dig_canal(&mut self, height: &mut HeightGrid, cells: &[Cell], depth: f32, mark_canal: bool) -> Result<(), WaterError> {
+    pub fn sync_env_to_height(&mut self, height: &mut HeightGrid) {
+        if !self.env_height_dirty {
+            return;
+        }
+        self.env_height_dirty = false;
+        self.ensure_env_dam_z();
+        let nn = self.n * self.n;
+        for i in 0..nn {
+            let env_bed = self.env.strata.z[i] - self.env_dam_z[i];
+            if (env_bed - height.as_slice()[i]).abs() > 5.0e-4 {
+                height[i] = env_bed;
+            }
+        }
+        self.bed_version = Some(height.version());
+    }
+
+    pub fn harvest_strata(&mut self, height: &mut HeightGrid, cell: Cell, material: env::Material, dz: f32) -> f32 {
+        if cell.0 >= self.n || cell.1 >= self.n || !dz.is_finite() || dz <= 0.0 {
+            return 0.0;
+        }
+        self.ensure_env_dam_z();
+        let taken = self.env.harvest_material(cell.0, cell.1, material, dz);
+        if taken > 0.0 {
+            let i = cell.1 * self.n + cell.0;
+            height[i] = self.env.strata.z[i] - self.env_dam_z[i];
+            self.bed_version = Some(height.version());
+        }
+        taken
+    }
+
+    pub fn dig_canal(&mut self, height: &mut HeightGrid, cells: &[Cell], depth: f32, mark_canal: bool) -> Result<[f32; 4], WaterError> {
         assert_eq!(height.width(), self.depth.width(), "terrain size must match water size");
         let idx = self.check_cells(cells)?;
         Self::check_positive("excavation depth", depth)?;
@@ -699,12 +727,16 @@ impl Water {
         self.nav_revision = self.nav_revision.wrapping_add(1);
         self.topology_revision = self.topology_revision.wrapping_add(1);
         self.topology_dirty = true;
+        let mut total = [0.0f32; 4];
         for (i, &(x, y)) in idx.into_iter().zip(cells) {
             height[i] -= depth;
             let target_z = height[i];
             let cur_z = self.env.strata.z[i];
             if cur_z > target_z + 1.0e-4 {
-                self.env.excavate(x, y, cur_z - target_z);
+                let got = self.env.excavate(x, y, cur_z - target_z);
+                for k in 0..4 {
+                    total[k] += got[k];
+                }
                 if self.env.strata.z[i] > target_z {
                     self.env.strata.bedrock[i] = (self.env.strata.bedrock[i] - (self.env.strata.z[i] - target_z)).max(-50.0);
                     self.env.strata.recompute_z(i);
@@ -716,7 +748,7 @@ impl Water {
             self.riverbed[i] = 1.0;
         }
         self.bed_version = Some(height.version());
-        Ok(())
+        Ok(total)
     }
 
     pub fn clear_navigation_changes(&mut self) {
@@ -856,8 +888,9 @@ impl Water {
         self.sync_height_to_env(height);
         self.time_days += dt_days as f64;
         self.hyd_accum += dt_days;
-        let cadence = if self.n >= 256 { 0.25 } else { 0.10 };
-        if self.hyd_accum >= cadence || self.topology_dirty {
+        let cadence = if self.n >= 512 { 0.50 } else if self.n >= 256 { 0.25 } else { 0.10 };
+        let dirty_cadence = if self.n >= 256 { 0.25 } else { 0.0 };
+        if self.hyd_accum >= cadence || (self.topology_dirty && self.hyd_accum >= dirty_cadence) {
             let dirty = self.topology_dirty;
             let step_d = self.hyd_accum.max(dt_days);
             self.hyd_accum = 0.0;
@@ -867,13 +900,16 @@ impl Water {
                 self.env.set_border_inflow(ix, iy, q0 * inflow_scale);
             }
             let dt_s = step_d as f64 * (365.0 / crate::calendar::YEAR_DAYS) * env::climate::DAY_S;
+            let steady = !dirty && self.env.water.last_metrics.max_dh_dt < 0.006;
             let max_hyd = if self.n >= 256 {
                 if dirty {
-                    10.0
+                    5.0
                 } else if !self.dam_cells.is_empty() {
-                    6.0
+                    if steady { 3.0 } else { 4.5 }
+                } else if steady {
+                    2.5
                 } else {
-                    4.0
+                    3.5
                 }
             } else if dirty {
                 4.0
@@ -885,6 +921,7 @@ impl Water {
             } else {
                 self.env.step_macro(dt_s, max_hyd);
             }
+            self.env_height_dirty = true;
             self.physics_seconds += max_hyd.min(dt_s);
             self.publish();
         }

@@ -243,7 +243,7 @@ pub fn world_hover(
     if p.is_some_and(|(c, _)| crate::fog_render::unexplored(&sim.0, c)) { model = Selection::None; }
     let ground = p.filter(|(c, _)| !crate::fog_render::unexplored(&sim.0, *c)).map_or(Selection::None, |(c, p)| {
         let g = pick(&sim.0, drawn.as_deref(), c, p);
-        if active.0 == MapLens::Ecology && matches!(g, Selection::Tree(_)) { Selection::Cell(c) } else { g }
+        if matches!(active.0, MapLens::Ecology | MapLens::Groundwater | MapLens::Soil | MapLens::Erosion) && matches!(g, Selection::Tree(_)) { Selection::Cell(c) } else { g }
     });
     let t = if model != Selection::None { model } else { ground };
     let order = if matches!(model, Selection::Animal(_)) { ground } else { t };
@@ -285,6 +285,13 @@ pub fn world_hover(
             }
         }
         tips.world = Some((t.tip_key(), tip));
+        return;
+    }
+    if matches!(active.0, MapLens::Groundwater | MapLens::Soil | MapLens::Erosion)
+        && hud.tool == Tool::None
+        && let (Some((c, _)), Selection::Cell(_)) = (p, t)
+    {
+        tips.world = Some((t.tip_key(), env_lens_tip(&sim.0, active.0, c)));
         return;
     }
     if let (Some((c, _)), Tool::None, Selection::Cell(_)) = (p, hud.tool, t) {
@@ -1024,6 +1031,15 @@ pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Re
         }
     } else if lens == MapLens::Rafts {
         draw_raft_lens(&mut g, s, &mut raft_cache);
+    } else if lens == MapLens::Erosion {
+        let [sr, sg, sb] = crate::terrain_render::EROSION_SCOUR_COL;
+        let col = Color::srgb(sr, sg, sb);
+        for wf in &s.water.env.water.waterfalls {
+            if wf.landing_x.abs_diff(utx) <= 80 && wf.landing_y.abs_diff(uty) <= 80 {
+                let c = (wf.landing_x, wf.landing_y);
+                double_ring(&mut g, cell_at(h, c, 0.2), 0.72, 0.52, 0.04, col);
+            }
+        }
     }
     if let Some(c) = hover.works_cell {
         let at = cell_y(h, c, works_top(s, c) + 0.06);
@@ -1320,6 +1336,79 @@ pub fn mood_icon(m: f32) -> (Icon, Color) {
     if m >= 0.66 { (Icon::MoodGood, GOOD) } else if m >= 0.4 { (Icon::MoodOk, WARN) } else { (Icon::MoodBad, BAD) }
 }
 
+fn env_lens_tip(s: &sim::SimState, lens: MapLens, (x, y): Cell) -> Tip {
+    let n = s.world.size;
+    if x >= n || y >= n { return Tip::default(); }
+    let i = y * n + x;
+    let env = &s.water.env;
+    let d = s.water.depth.as_slice()[i];
+    match lens {
+        MapLens::Groundwater => {
+            let gw = &env.groundwater;
+            let moist = (gw.moisture[i] * 100.0).clamp(0.0, 100.0);
+            let d_wt = (env.strata.z[i] - gw.head[i]).max(0.0);
+            let fert = (env.fertility_at(x, y) * 100.0).clamp(0.0, 100.0);
+            let mut tip = Tip::titled(Some((Icon::Irrigated, WATER)), "Groundwater");
+            tip.push(TipLine::new("Moisture", format!("{moist:.0}%")).icon(Icon::Drop, if moist >= 55.0 { WATER } else { MUTED }));
+            tip.push(TipLine::new("Water table", if d_wt <= 0.02 { "At surface".into() } else { format!("-{d_wt:.2} m") }).icon(Icon::ViewElevation, MUTED));
+            tip.push(TipLine::new("Fertility", format!("{fert:.0}%")).icon(Icon::Plant, GOOD));
+            if gw.spring_rate[i] > 1.0e-7 {
+                tip.push(TipLine::new("Spring", "Seeping").icon(Icon::Rise, WATER));
+            }
+            if d > 0.01 {
+                tip.push(TipLine::new("Surface depth", format!("{d:.2} m")).icon(Icon::Drop, WATER));
+            }
+            tip
+        }
+        MapLens::Soil => {
+            let st = &env.strata;
+            let tot = st.total_soil(i);
+            let mut tip = Tip::titled(Some((Icon::Loam, MUD)), "Soil strata");
+            tip.push(TipLine::new("Soil depth", if tot < 0.02 { "Bedrock".into() } else { format!("{tot:.2} m") }).icon(Icon::ViewElevation, MUTED));
+            let act = st.active_thickness(i);
+            if act > 1.0e-4 {
+                let mut mats = [
+                    ("Mud", st.active[3][i] / act),
+                    ("Clay", st.active[2][i] / act),
+                    ("Sand", st.active[1][i] / act),
+                    ("Gravel", st.active[0][i] / act),
+                ];
+                mats.sort_by(|a, b| b.1.total_cmp(&a.1));
+                for (name, f) in mats {
+                    if f >= 0.03 {
+                        tip.push(TipLine::new(name, format!("{:.0}%", f * 100.0)));
+                    }
+                }
+            }
+            let k = st.column_k_sat(i);
+            let drain = if k >= 1.0e-3 { "Fast" } else if k >= 1.0e-4 { "Medium" } else if k >= 5.0e-6 { "Slow" } else { "Watertight" };
+            tip.push(TipLine::new("Drainage", drain).icon(Icon::Drop, WATER));
+            tip.push(TipLine::new("Fertility", format!("{:.0}%", env.fertility_at(x, y) * 100.0)).icon(Icon::Plant, GOOD));
+            tip
+        }
+        MapLens::Erosion => {
+            let dz_cm = (s.height.as_slice()[i] - s.world.height.as_slice()[i]) * 100.0;
+            let tau = env.water.shear[i] + env.erosion.plunge_shear[i];
+            let root = env.water.surface_mod[i].root_binding.max(1.0);
+            let sed_mm = (env.erosion.sed[0][i] + env.erosion.sed[1][i] + env.erosion.sed[2][i] + env.erosion.sed[3][i]) * 1000.0;
+            let mut tip = Tip::titled(Some((Icon::Push, WARN)), "Erosion & sediment");
+            let chg = if dz_cm.abs() < 0.5 { "Unchanged".into() } else { format!("{dz_cm:+.1} cm") };
+            let ccol = if dz_cm < -0.5 { BAD } else if dz_cm > 0.5 { WARN } else { MUTED };
+            tip.push(TipLine::new("Bed change", chg).color(ccol));
+            if d > 0.005 {
+                let scouring = tau > env.critical_shear(i);
+                tip.push(TipLine::new("Shear", format!("{tau:.1} Pa ({})", if scouring { "scouring" } else { "stable" })).color(if scouring { BAD } else { GOOD }));
+                if sed_mm >= 0.1 {
+                    tip.push(TipLine::new("Suspended", format!("{sed_mm:.1} mm")).icon(Icon::Drop, WATER));
+                }
+            }
+            tip.push(TipLine::new("Bank armor", if root >= 5.0 { format!("Armored (×{root:.0})") } else { format!("×{root:.1}") }).icon(Icon::Crest, if root >= 5.0 { GOOD } else { MUTED }));
+            tip
+        }
+        _ => Tip::default(),
+    }
+}
+
 pub fn cell_rows(s: &sim::SimState, (x, y): Cell) -> Vec<(Icon, Color, &'static str, String)> {
     let (h, d) = (s.height.get(x, y).copied().unwrap_or(0.0), s.water.depth.get(x, y).copied().unwrap_or(0.0));
     let asl = s.world.sea_level_m;
@@ -1327,6 +1416,18 @@ pub fn cell_rows(s: &sim::SimState, (x, y): Cell) -> Vec<(Icon, Color, &'static 
     if d > 0.01 {
         rows.push((Icon::Drop, WATER, "Depth", format!("{d:.2} m")));
         rows.push((Icon::Crest, WATER, "Level", format!("{:.2} m", h + d + asl)));
+        let (vx, vy) = s.water.velocity.get(x, y).copied().unwrap_or((0.0, 0.0));
+        let spd = vx.hypot(vy);
+        if spd > 0.02 {
+            rows.push((Icon::Push, WATER, "Current", format!("{spd:.2} m/s")));
+        }
+    }
+    for role in sim::jobs::Job::all() {
+        let Some(st) = role.strata() else { continue };
+        let amt = sim::agents::strata_amount(s, (x, y), role);
+        if amt > 0.05 {
+            rows.push((good_icon(st.good), good_color(st.good), st.good.name(), num(amt)));
+        }
     }
     rows
 }
@@ -1336,7 +1437,7 @@ fn order_cell(s: &sim::SimState, order: sim::agents::Assignment) -> Option<Cell>
     match order {
         Assignment::Go(c) => Some(c),
         Assignment::Resource(id, _) => s.resources.get(id).map(|r| r.cell),
-        Assignment::Area(_, a) => Some(((a.min.0 + a.max.0) / 2, (a.min.1 + a.max.1) / 2)),
+        Assignment::Area(_, a) | Assignment::Strata(_, a) => Some(((a.min.0 + a.max.0) / 2, (a.min.1 + a.max.1) / 2)),
         Assignment::Work(b) | Assignment::Build(Some(b)) | Assignment::Mend(Some(b)) => s.buildings.building(b).map(|b| b.pos),
         Assignment::Mend(None) | Assignment::Build(None) | Assignment::Farm => None,
     }

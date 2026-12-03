@@ -58,27 +58,61 @@ pub struct World {
     pub initial_env: Option<env::EnvWorld>,
 }
 
-crate::grid::clone_fields!(World {
-    seed,
-    size,
-    cell_m,
-    sea_level_m,
-    climate,
-    height,
-    surface,
-    flow_to,
-    flow_acc,
-    river,
-    river_flow,
-    lake,
-    lake_level,
-    pond,
-    water_inputs,
-    moisture,
-    slope,
-    forest,
-    initial_env
-});
+impl Clone for World {
+    fn clone(&self) -> Self {
+        Self {
+            seed: self.seed,
+            size: self.size,
+            cell_m: self.cell_m,
+            sea_level_m: self.sea_level_m,
+            climate: self.climate,
+            height: self.height.clone(),
+            surface: self.surface.clone(),
+            flow_to: self.flow_to.clone(),
+            flow_acc: self.flow_acc.clone(),
+            river: self.river.clone(),
+            river_flow: self.river_flow.clone(),
+            lake: self.lake.clone(),
+            lake_level: self.lake_level.clone(),
+            pond: self.pond.clone(),
+            water_inputs: self.water_inputs.clone(),
+            moisture: self.moisture.clone(),
+            slope: self.slope.clone(),
+            forest: self.forest.clone(),
+            initial_env: self.initial_env.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, src: &Self) {
+        if self.seed == src.seed
+            && self.size == src.size
+            && self.height.origin() == src.height.origin()
+            && self.initial_env.is_none()
+            && src.initial_env.is_none()
+        {
+            return;
+        }
+        self.seed = src.seed;
+        self.size = src.size;
+        self.cell_m = src.cell_m;
+        self.sea_level_m = src.sea_level_m;
+        self.climate = src.climate;
+        self.height.clone_from(&src.height);
+        self.surface.clone_from(&src.surface);
+        self.flow_to.clone_from(&src.flow_to);
+        self.flow_acc.clone_from(&src.flow_acc);
+        self.river.clone_from(&src.river);
+        self.river_flow.clone_from(&src.river_flow);
+        self.lake.clone_from(&src.lake);
+        self.lake_level.clone_from(&src.lake_level);
+        self.pond.clone_from(&src.pond);
+        self.water_inputs.clone_from(&src.water_inputs);
+        self.moisture.clone_from(&src.moisture);
+        self.slope.clone_from(&src.slope);
+        self.forest.clone_from(&src.forest);
+        self.initial_env.clone_from(&src.initial_env);
+    }
+}
 
 impl World {
     pub fn downstream(&self, x: usize, y: usize) -> Option<(usize, usize)> {
@@ -248,6 +282,53 @@ fn prune_isolated_puddles(ew: &mut env::EnvWorld, min_cells: usize) {
                 ew.water.vy[i] = 0.0;
             }
         }
+    }
+}
+
+fn sort_initial_strata(ew: &mut env::EnvWorld, seed: u64) {
+    use env::strata::ACTIVE_TARGET_M;
+    use env::Material;
+    let n = ew.width;
+    let total = n * ew.height;
+    let mut is_fast = vec![false; total];
+    let mut is_wet = vec![false; total];
+    for i in 0..total {
+        let h = ew.water.h[i];
+        if h >= 0.02 {
+            is_wet[i] = true;
+            if h >= 0.03 && ew.water.vx[i].hypot(ew.water.vy[i]) >= 0.08 {
+                is_fast[i] = true;
+            }
+        }
+    }
+    for i in 0..total {
+        let tot = ew.strata.total_soil(i);
+        if tot <= 1.0e-5 {
+            continue;
+        }
+        let near_fast = neighbours4(i, n).any(|j| is_fast[j]);
+        let near_wet = neighbours4(i, n).any(|j| is_wet[j]);
+        let (fracs, order) = if is_fast[i] {
+            let g = (0.18 + 0.10 * hash01(seed ^ 0x4752_4156, i)).min(0.45);
+            ([g, 0.34, 0.28, (1.0 - g - 0.62).max(0.0)], [Material::Gravel, Material::Sand, Material::Clay, Material::Mud])
+        } else if near_fast && hash01(seed ^ 0x4241_5253, i) < 0.45 {
+            let g = 0.14 + 0.08 * hash01(seed ^ 0x4752_4157, i);
+            ([g, 0.30, 0.30, (1.0 - g - 0.60).max(0.0)], [Material::Gravel, Material::Sand, Material::Mud, Material::Clay])
+        } else if is_wet[i] || near_wet || ew.groundwater.moisture[i] >= 0.58 {
+            ([0.04, 0.20, 0.34, 0.42], [Material::Mud, Material::Clay, Material::Sand, Material::Gravel])
+        } else {
+            ([0.06, 0.32, 0.44, 0.18], [Material::Clay, Material::Sand, Material::Mud, Material::Gravel])
+        };
+        let mut rem = ACTIVE_TARGET_M.min(tot);
+        for m in order {
+            let mi = m.idx();
+            let avail = tot * fracs[mi];
+            let take = avail.min(rem);
+            ew.strata.active[mi][i] = take;
+            ew.strata.sub[mi][i] = avail - take;
+            rem -= take;
+        }
+        ew.strata.recompute_z(i);
     }
 }
 
@@ -552,6 +633,8 @@ pub fn from_heights(seed: u64, size: usize, mut raw: Vec<f32>, map: &RealMap) ->
 
     env_world.equilibrate_river(600.0);
     prune_isolated_puddles(&mut env_world, 24);
+    env_world.groundwater.equilibrate_with_surface(&env_world.strata, &env_world.water.h);
+    sort_initial_strata(&mut env_world, seed);
     env_world.groundwater.equilibrate_with_surface(&env_world.strata, &env_world.water.h);
     env_world.reset_conservation_baseline();
 

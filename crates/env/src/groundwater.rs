@@ -53,6 +53,20 @@ impl Clone for Groundwater {
             scale: Vec::new(),
         }
     }
+
+    fn clone_from(&mut self, src: &Self) {
+        self.width = src.width;
+        self.height = src.height;
+        self.cell_m = src.cell_m;
+        self.water_m.clone_from(&src.water_m);
+        self.vadose_m.clone_from(&src.vadose_m);
+        self.head.clone_from(&src.head);
+        self.moisture.clone_from(&src.moisture);
+        self.spring_rate.clone_from(&src.spring_rate);
+        self.cum_gw_out_m3 = src.cum_gw_out_m3;
+        self.cum_infil_m3 = src.cum_infil_m3;
+        self.cum_spring_m3 = src.cum_spring_m3;
+    }
 }
 
 impl Groundwater {
@@ -259,18 +273,20 @@ impl Groundwater {
         let mut evap_lost_m3 = 0.0f64;
 
         let frost_mult = if ground_frozen { 0.08 } else { 1.0 };
+        let keep_dry = |h_cur: f32, add: f32| -> f32 {
+            if surf_scale < 0.1 && h_cur <= 1.0e-4 && add < 1.0e-3 { 0.0 } else { add }
+        };
         for i in 0..n {
-            let sy = strata.column_specific_yield(i);
-            let k = strata.column_k_sat(i);
+            let (sy, k, por, k_surf_raw) = strata.column_props(i);
             self.sy_col[i] = sy;
             self.k_col[i] = k;
 
             let soil_h = strata.total_soil(i);
-            let k_surf = strata.surface_k_sat(i) * frost_mult;
+            let k_surf = k_surf_raw * frost_mult;
             let cap_gw = soil_h * sy;
             let sat_h = (self.water_m[i] / sy).min(soil_h);
             let unsat_h = (soil_h - sat_h).max(0.0);
-            let vadose_cap = unsat_h * (strata.column_porosity(i) - sy).max(0.05);
+            let vadose_cap = unsat_h * (por - sy).max(0.05);
 
             if rain_m_s > 0.0 && surface_h[i] < 0.005 {
                 let rain_m = rain_m_s * dt;
@@ -281,13 +297,13 @@ impl Groundwater {
                 let to_gw = rem_infil.min((cap_gw - self.water_m[i]).max(0.0));
                 self.water_m[i] += to_gw;
                 let runoff = (rain_m - to_vadose - to_gw).max(0.0);
-                let to_surf = runoff * surf_scale;
+                let to_surf = keep_dry(surface_h[i], runoff * surf_scale);
                 surface_h[i] += to_surf;
                 self.cum_gw_out_m3 += (runoff - to_surf) as f64 * area;
                 self.cum_infil_m3 += (to_vadose + to_gw) as f64 * area;
             } else if rain_m_s > 0.0 {
                 let rain_m = rain_m_s * dt;
-                let to_surf = rain_m * surf_scale;
+                let to_surf = keep_dry(surface_h[i], rain_m * surf_scale);
                 surface_h[i] += to_surf;
                 self.cum_gw_out_m3 += (rain_m - to_surf) as f64 * area;
             }
@@ -307,7 +323,7 @@ impl Groundwater {
                 let rem = self.vadose_m[i] - vadose_cap;
                 if rem > 0.0 {
                     self.vadose_m[i] -= rem;
-                    let to_surf = rem * surf_scale;
+                    let to_surf = keep_dry(surface_h[i], rem * surf_scale);
                     surface_h[i] += to_surf;
                     self.cum_gw_out_m3 += (rem - to_surf) as f64 * area;
                     self.cum_spring_m3 += to_surf as f64 * area;
@@ -319,7 +335,7 @@ impl Groundwater {
                 let excess_m = (cur_head - strata.z[i]) * sy;
                 let exfil = excess_m.min(self.water_m[i]);
                 self.water_m[i] -= exfil;
-                let to_surf = exfil * surf_scale;
+                let to_surf = keep_dry(surface_h[i], exfil * surf_scale);
                 surface_h[i] += to_surf;
                 self.cum_gw_out_m3 += (exfil - to_surf) as f64 * area;
                 self.spring_rate[i] = exfil / dt.max(1.0e-3);
@@ -390,7 +406,7 @@ impl Groundwater {
         } else {
             ((stiff / 8.0).ceil() as usize).clamp(1, 16)
         };
-        let gs_iters = if large { 6 } else { 24 };
+        let gs_iters = if large { 4 } else { 24 };
         let gs_tol = if large { 5.0e-4 } else { 1.0e-5 };
         let dt_sub = dt_lat / (n_sub as f32);
         let inv_dt_area_f = area_f / dt_sub;
@@ -645,7 +661,7 @@ impl Groundwater {
                 if cur_head > strata.z[i] {
                     let excess = ((cur_head - strata.z[i]) * sy).min(self.water_m[i]);
                     self.water_m[i] -= excess;
-                    let to_surf = excess * surf_scale;
+                    let to_surf = keep_dry(surface_h[i], excess * surf_scale);
                     surface_h[i] += to_surf;
                     self.cum_gw_out_m3 += (excess - to_surf) as f64 * area;
                     self.spring_rate[i] += excess / dt.max(1.0e-3);

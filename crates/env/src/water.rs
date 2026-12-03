@@ -257,6 +257,39 @@ impl Clone for Water {
             nappes: Vec::new(),
         }
     }
+
+    fn clone_from(&mut self, src: &Self) {
+        self.width = src.width;
+        self.height = src.height;
+        self.cell_m = src.cell_m;
+        self.threads = src.threads;
+        self.h.clone_from(&src.h);
+        self.qx.clone_from(&src.qx);
+        self.qy.clone_from(&src.qy);
+        self.vx.clone_from(&src.vx);
+        self.vy.clone_from(&src.vy);
+        self.shear.clone_from(&src.shear);
+        self.plunge_power.clone_from(&src.plunge_power);
+        self.whitewater.clone_from(&src.whitewater);
+        self.fx_ctrl = src.fx_ctrl.clone();
+        self.fy_ctrl = src.fy_ctrl.clone();
+        self.surface_mod.clone_from(&src.surface_mod);
+        self.border_west.clone_from(&src.border_west);
+        self.border_east.clone_from(&src.border_east);
+        self.border_north.clone_from(&src.border_north);
+        self.border_south.clone_from(&src.border_south);
+        self.q_west.clone_from(&src.q_west);
+        self.q_east.clone_from(&src.q_east);
+        self.q_north.clone_from(&src.q_north);
+        self.q_south.clone_from(&src.q_south);
+        self.waterfalls.clone_from(&src.waterfalls);
+        self.cum_inflow_m3 = src.cum_inflow_m3;
+        self.cum_outflow_m3 = src.cum_outflow_m3;
+        self.last_metrics = src.last_metrics;
+        self.tile_cols = src.tile_cols;
+        self.tile_rows = src.tile_rows;
+        self.tile_has_ctrl.clone_from(&src.tile_has_ctrl);
+    }
 }
 
 impl Water {
@@ -946,16 +979,14 @@ impl Water {
         let row_buckets_ptr = SyncMutPtr(&mut row_buckets as *mut Vec<Vec<usize>>);
 
         std::thread::scope(|s| {
-            for worker_id in 0..n_threads {
+            let run_worker = |worker_id: usize| {
                 let barrier = &barrier;
                 let done_flag = &done_flag;
                 let any_clamped_flag = &any_clamped_flag;
                 let any_nappe_flag = &any_nappe_flag;
                 let buf_flip_flag = &buf_flip_flag;
                 let active_tiles_final = &active_tiles_final;
-
-                s.spawn(move || {
-                    let _guard = PoisonGuard(barrier);
+                let _guard = PoisonGuard(barrier);
                     while !done_flag.load(Ordering::Acquire) {
                         let dt = unsafe { dt_ptr.read(0) };
                         let is_last = unsafe { last_ptr.read(0) };
@@ -1252,8 +1283,11 @@ impl Water {
                             return;
                         }
                     }
-                });
+            };
+            for worker_id in 1..n_threads {
+                s.spawn(move || run_worker(worker_id));
             }
+            run_worker(0);
         });
 
         if (substeps_shared & 1) == 1 {

@@ -198,7 +198,7 @@ fn order_in_range(sim: &SimState, id: colony::BeaverId, order: agents::Assignmen
     match order {
         agents::Assignment::Go(c) => agents::in_lodge_range(sim, id, c),
         agents::Assignment::Resource(rid, _) => sim.resources.get(rid).is_some_and(|r| agents::in_lodge_range(sim, id, r.cell)),
-        agents::Assignment::Area(_, a) => agents::in_lodge_range(sim, id, a.centre()),
+        agents::Assignment::Area(_, a) | agents::Assignment::Strata(_, a) => agents::in_lodge_range(sim, id, a.centre()),
         agents::Assignment::Work(b) | agents::Assignment::Build(Some(b)) | agents::Assignment::Mend(Some(b)) => agents::place_in_lodge_range(sim, id, b),
         agents::Assignment::Build(None) | agents::Assignment::Mend(None) | agents::Assignment::Farm => true,
     }

@@ -114,10 +114,11 @@ pub fn next_instance() -> u64 {
 }
 
 impl SimState {
-    pub fn from_world_with_flora(seed: u64, world: worldgen::World, flora: &str) -> Self {
+    pub fn from_world_with_flora(seed: u64, mut world: worldgen::World, flora: &str) -> Self {
         let height = world.height.clone();
         let size = world.size;
         let water = water::Water::from_world(&world);
+        world.initial_env = None;
         let mut resources = resources::ResourceWorld::seeded(seed, &world);
         resources.flora = flora.to_string();
         let mut sim = Self {
@@ -181,6 +182,7 @@ impl SimState {
         self.cached_now = Some((self.time_days, self.water.sky.at(self.time_days)));
         self.steps += 1;
         self.water.step(&self.height, dt_days);
+        self.water.sync_env_to_height(&mut self.height);
         self.forestry.step_flood_days(dt_days, &self.water.depth)?;
         ponds::step(self);
         let slot_jobs = jobs::slot_jobs(self);
@@ -217,7 +219,7 @@ impl SimState {
         wildlife::note_tracks(self);
         lives::step(self);
         dams::step(self);
-        canals::step(self, dt_days);
+        canals::step(self);
         raft_landing::step(self);
         self.explore();
         self.society.step_expired(self.time_days, &mut self.colony, &self.buildings);

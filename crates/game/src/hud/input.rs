@@ -33,7 +33,17 @@ pub(super) fn hotkeys(
         return;
     }
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    for (k, l) in [(KeyCode::F1, MapLens::Water), (KeyCode::F2, MapLens::Ecology), (KeyCode::F3, MapLens::Elevation), (KeyCode::F4, MapLens::Deposits), (KeyCode::F5, MapLens::Paths), (KeyCode::F6, MapLens::Rafts)] {
+    for (k, l) in [
+        (KeyCode::F1, MapLens::Water),
+        (KeyCode::F2, MapLens::Ecology),
+        (KeyCode::F3, MapLens::Elevation),
+        (KeyCode::F4, MapLens::Deposits),
+        (KeyCode::F5, MapLens::Paths),
+        (KeyCode::F6, MapLens::Rafts),
+        (KeyCode::F7, MapLens::Groundwater),
+        (KeyCode::F9, MapLens::Soil),
+        (KeyCode::F10, MapLens::Erosion),
+    ] {
         if keys.just_pressed(k) {
             *lens = if *lens == l { MapLens::World } else { l };
         }

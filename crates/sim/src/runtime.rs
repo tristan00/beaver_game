@@ -80,12 +80,12 @@ impl SimThread {
                 while let Ok(input) = receive.try_recv() { if !apply(input) { stop = true; break; } }
                 if stop { break; }
                 let now = Instant::now();
-                let elapsed = (now - last).as_secs_f64().min(0.1);
+                let elapsed = (now - last).as_secs_f64().min(0.25);
                 last = now;
                 if !paused && !state.colony.is_collapsed() {
                     acc = (acc + elapsed * rate).min(STEP_DAYS as f64 * 64.0);
                     let mut ran = 0u32;
-                    while acc >= STEP_DAYS as f64 && ran < 16 {
+                    while acc >= STEP_DAYS as f64 && ran < 32 {
                         if let Err(error) = crate::step(&mut state, STEP_DAYS) {
                             results.push(CommandResult { sequence: acknowledged, result: Err(error) });
                             paused = true;

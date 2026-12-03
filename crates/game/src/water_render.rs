@@ -150,7 +150,15 @@ fn hide_water_under_lens(
     mut last: Local<Option<bool>>,
     mut q: Query<&mut Visibility, With<WaterSurface>>,
 ) {
-    let hide = active.is_some_and(|l| matches!(l.0, crate::hud::MapLens::Water | crate::hud::MapLens::Rafts | crate::hud::MapLens::Ecology));
+    let hide = active.is_some_and(|l| matches!(
+        l.0,
+        crate::hud::MapLens::Water
+            | crate::hud::MapLens::Rafts
+            | crate::hud::MapLens::Ecology
+            | crate::hud::MapLens::Groundwater
+            | crate::hud::MapLens::Soil
+            | crate::hud::MapLens::Erosion
+    ));
     if *last == Some(hide) && added.is_empty() {
         return;
     }

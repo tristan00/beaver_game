@@ -621,7 +621,7 @@ pub fn right(c: &Ctx) -> Vec<VNode> {
     vec![col]
 }
 
-const LENSES: [(MapLens, Icon, &str, &str); 7] = [
+const LENSES: [(MapLens, Icon, &str, &str); 10] = [
     (MapLens::World, Icon::ViewWorld, "Default", "Esc"),
     (MapLens::Water, Icon::ViewWater, "Water", "F1"),
     (MapLens::Ecology, Icon::Plant, "Ecology", "F2"),
@@ -629,6 +629,9 @@ const LENSES: [(MapLens, Icon, &str, &str); 7] = [
     (MapLens::Deposits, Icon::ViewDeposits, "Deposits", "F4"),
     (MapLens::Paths, Icon::Walk, "Paths", "F5"),
     (MapLens::Rafts, Icon::Raft, "Rafts", "F6"),
+    (MapLens::Groundwater, Icon::Irrigated, "Groundwater", "F7"),
+    (MapLens::Soil, Icon::Loam, "Soil", "F9"),
+    (MapLens::Erosion, Icon::Push, "Erosion", "F10"),
 ];
 
 pub fn rail(c: &Ctx) -> Vec<VNode> {

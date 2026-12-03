@@ -70,7 +70,7 @@ pub struct WeatherState {
     pub kind: WeatherKind,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct ClimateState {
     pub profile: ClimateProfile,
     pub seed: u64,
@@ -85,6 +85,42 @@ pub struct ClimateState {
     pub ice_m: Vec<f32>,
     pub cum_precip_m3: f64,
     pub cum_evap_m3: f64,
+}
+
+impl Clone for ClimateState {
+    fn clone(&self) -> Self {
+        Self {
+            profile: self.profile,
+            seed: self.seed,
+            time_s: self.time_s,
+            start_day: self.start_day,
+            ground_temp_c: self.ground_temp_c,
+            weather_enabled: self.weather_enabled,
+            precip_scale: self.precip_scale,
+            evap_scale: self.evap_scale,
+            temp_offset_c: self.temp_offset_c,
+            snow_swe: self.snow_swe.clone(),
+            ice_m: self.ice_m.clone(),
+            cum_precip_m3: self.cum_precip_m3,
+            cum_evap_m3: self.cum_evap_m3,
+        }
+    }
+
+    fn clone_from(&mut self, src: &Self) {
+        self.profile = src.profile;
+        self.seed = src.seed;
+        self.time_s = src.time_s;
+        self.start_day = src.start_day;
+        self.ground_temp_c = src.ground_temp_c;
+        self.weather_enabled = src.weather_enabled;
+        self.precip_scale = src.precip_scale;
+        self.evap_scale = src.evap_scale;
+        self.temp_offset_c = src.temp_offset_c;
+        self.snow_swe.clone_from(&src.snow_swe);
+        self.ice_m.clone_from(&src.ice_m);
+        self.cum_precip_m3 = src.cum_precip_m3;
+        self.cum_evap_m3 = src.cum_evap_m3;
+    }
 }
 
 impl ClimateState {

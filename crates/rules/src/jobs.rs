@@ -15,6 +15,7 @@ pub fn frozen_out(job: Job) -> bool { job.freezes() }
 pub fn assignment_role(a: Assignment) -> Option<Job> {
     match a {
         Assignment::Resource(_, k) | Assignment::Area(k, _) => Some(gather_role(k)),
+        Assignment::Strata(role, _) => Some(role),
         Assignment::Mend(_) => Some(Job::with_duty(Duty::Mend)),
         Assignment::Build(_) => Some(Job::with_duty(Duty::Build)),
         Assignment::Farm => Some(Job::with_duty(Duty::Farm)),
@@ -429,12 +430,17 @@ fn send_out_who_pond(sim: &SimState, pond: Option<PondId>, role: Job, skip_manua
                 .map(|(_, _, who)| (who, Assignment::Farm))
         }
         Duty::Gather => {
-            let kind = gather_kind(role)?;
-            if !crate::agents::tools_at_hand(sim, kind) { return None; }
+            let kind = if role.strata().is_some() {
+                None
+            } else {
+                let k = gather_kind(role)?;
+                if !crate::agents::tools_at_hand(sim, k) { return None; }
+                Some(k)
+            };
             let who = pick_pond(sim, pond, pond_center(sim, pond), false, skip_manual)?.0.who;
             let max = sim.world.size.saturating_sub(1);
             let area = crate::agents::lodge_area(sim, who).unwrap_or(crate::work::Area { min: (0, 0), max: (max, max) });
-            Some((who, Assignment::Area(kind, area)))
+            Some((who, kind.map_or(Assignment::Strata(role, area), |k| Assignment::Area(k, area))))
         }
         _ => None,
     }

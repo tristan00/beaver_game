@@ -58,7 +58,7 @@ pub struct ConservationReport {
     pub max_sediment_rel_error: f64,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct EnvWorld {
     pub width: usize,
     pub height: usize,
@@ -76,6 +76,56 @@ pub struct EnvWorld {
     pub cum_manual_sed_m3: [f64; 4],
     pub profile: StepProfile,
     slow_accum_s: f64,
+    #[serde(default)]
+    slow_rain_m: f32,
+    #[serde(default)]
+    slow_evap_m: f32,
+}
+
+impl Clone for EnvWorld {
+    fn clone(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            cell_m: self.cell_m,
+            strata: self.strata.clone(),
+            water: self.water.clone(),
+            groundwater: self.groundwater.clone(),
+            erosion: self.erosion.clone(),
+            climate: self.climate.clone(),
+            enable_groundwater: self.enable_groundwater,
+            enable_erosion: self.enable_erosion,
+            initial_water_m3: self.initial_water_m3,
+            initial_sediment_m3: self.initial_sediment_m3,
+            cum_manual_water_m3: self.cum_manual_water_m3,
+            cum_manual_sed_m3: self.cum_manual_sed_m3,
+            profile: self.profile,
+            slow_accum_s: self.slow_accum_s,
+            slow_rain_m: self.slow_rain_m,
+            slow_evap_m: self.slow_evap_m,
+        }
+    }
+
+    fn clone_from(&mut self, src: &Self) {
+        self.width = src.width;
+        self.height = src.height;
+        self.cell_m = src.cell_m;
+        self.strata.clone_from(&src.strata);
+        self.water.clone_from(&src.water);
+        self.groundwater.clone_from(&src.groundwater);
+        self.erosion.clone_from(&src.erosion);
+        self.climate.clone_from(&src.climate);
+        self.enable_groundwater = src.enable_groundwater;
+        self.enable_erosion = src.enable_erosion;
+        self.initial_water_m3 = src.initial_water_m3;
+        self.initial_sediment_m3 = src.initial_sediment_m3;
+        self.cum_manual_water_m3 = src.cum_manual_water_m3;
+        self.cum_manual_sed_m3 = src.cum_manual_sed_m3;
+        self.profile = src.profile;
+        self.slow_accum_s = src.slow_accum_s;
+        self.slow_rain_m = src.slow_rain_m;
+        self.slow_evap_m = src.slow_evap_m;
+    }
 }
 
 impl EnvWorld {
@@ -113,6 +163,8 @@ impl EnvWorld {
             cum_manual_sed_m3: [0.0; 4],
             profile: StepProfile::default(),
             slow_accum_s: 0.0,
+            slow_rain_m: 0.0,
+            slow_evap_m: 0.0,
         };
         world.reset_conservation_baseline();
         world
@@ -127,6 +179,8 @@ impl EnvWorld {
         self.erosion.cum_sed_out_m3 = [0.0; 4];
         self.cum_manual_water_m3 = 0.0;
         self.cum_manual_sed_m3 = [0.0; 4];
+        self.slow_rain_m = 0.0;
+        self.slow_evap_m = 0.0;
         self.initial_water_m3 = self.total_water_m3();
         self.initial_sediment_m3 = self.total_sediment_m3();
     }
@@ -200,6 +254,18 @@ impl EnvWorld {
         taken
     }
 
+    pub fn harvest_material(&mut self, x: usize, y: usize, material: Material, dz: f32) -> f32 {
+        if x >= self.width || y >= self.height || dz <= 0.0 {
+            return 0.0;
+        }
+        let i = y * self.width + x;
+        let taken = self.strata.harvest_material(i, material, dz);
+        if taken > 0.0 {
+            self.cum_manual_sed_m3[material.idx()] -= taken as f64 * self.cell_area();
+        }
+        taken
+    }
+
     pub fn deposit(&mut self, x: usize, y: usize, material: Material, dz: f32) {
         if x >= self.width || y >= self.height || dz <= 0.0 {
             return;
@@ -214,6 +280,19 @@ impl EnvWorld {
         let soil_f = self.strata.surface_fertility(i);
         let moist = self.groundwater.moisture[i];
         (soil_f * (0.25 + 0.75 * moist)).clamp(0.0, 1.0)
+    }
+
+    pub fn critical_shear(&self, i: usize) -> f32 {
+        let root = self.water.surface_mod[i].root_binding.max(1.0);
+        let act = self.strata.active_thickness(i);
+        if act <= 1.0e-5 {
+            return 4.5 * root;
+        }
+        let mut sum = 0.0f32;
+        for m in 0..4 {
+            sum += (self.strata.active[m][i] / act) * crate::strata::PROPS[m].tau_crit;
+        }
+        sum * root
     }
 
     pub fn weather_now(&self) -> WeatherState {
@@ -263,9 +342,6 @@ impl EnvWorld {
             }
             self.climate.cum_precip_m3 += (add as f64) * area * (n as f64);
         }
-        if w_state.rain_m_s > 0.0 {
-            self.climate.cum_precip_m3 += (w_state.rain_m_s as f64) * dt_s * area * (n as f64);
-        }
 
         let large = n > 4096;
         let surf_scale = if large && max_hyd_s < dt_s {
@@ -283,38 +359,44 @@ impl EnvWorld {
                     if sw > 0.0 {
                         let m = sw.min(melt_pot);
                         self.climate.snow_swe[i] -= m;
-                        let to_surf = m * surf_scale;
+                        let to_surf = if surf_scale < 0.1 && self.water.h[i] <= 1.0e-4 && m * surf_scale < 1.0e-3 {
+                            0.0
+                        } else {
+                            m * surf_scale
+                        };
                         self.water.h[i] += to_surf;
                         self.groundwater.cum_gw_out_m3 += (m - to_surf) as f64 * area;
                     }
                 }
             }
-            for i in 0..n {
-                if temp < -0.2 && self.water.h[i] > 0.025 {
-                    let speed = self.water.vx[i].hypot(self.water.vy[i]);
-                    let ww = self.water.whitewater[i];
-                    let flow_damp = 1.0 / (1.0 + (speed / 0.22).powi(3) + 18.0 * ww);
-                    let ice_cur = self.climate.ice_m[i];
-                    let total_col = self.water.h[i] + ice_cur * ICE_DENSITY_RATIO;
-                    let ice_cap = (0.70 * total_col / ICE_DENSITY_RATIO).min(0.65);
-                    if ice_cur < ice_cap {
-                        let base = ice_cur + 0.03;
-                        let next = (base * base + 2.0 * 2.8e-9 * (-temp) * flow_damp * dt_f).sqrt() - 0.03;
-                        let grow_ice = (next - ice_cur).max(0.0);
-                        let add_ice = grow_ice.min((ice_cap - ice_cur).max(0.0));
-                        let liquid_need = (add_ice * ICE_DENSITY_RATIO).min((self.water.h[i] - 0.015).max(0.0));
-                        if liquid_need > 0.0 {
-                            self.water.h[i] -= liquid_need;
-                            self.climate.ice_m[i] += liquid_need / ICE_DENSITY_RATIO;
+            if temp < -0.2 || temp > 0.2 {
+                for i in 0..n {
+                    if temp < -0.2 && self.water.h[i] > 0.025 {
+                        let speed = self.water.vx[i].hypot(self.water.vy[i]);
+                        let ww = self.water.whitewater[i];
+                        let flow_damp = 1.0 / (1.0 + (speed / 0.22).powi(3) + 18.0 * ww);
+                        let ice_cur = self.climate.ice_m[i];
+                        let total_col = self.water.h[i] + ice_cur * ICE_DENSITY_RATIO;
+                        let ice_cap = (0.70 * total_col / ICE_DENSITY_RATIO).min(0.65);
+                        if ice_cur < ice_cap {
+                            let base = ice_cur + 0.03;
+                            let next = (base * base + 2.0 * 2.8e-9 * (-temp) * flow_damp * dt_f).sqrt() - 0.03;
+                            let grow_ice = (next - ice_cur).max(0.0);
+                            let add_ice = grow_ice.min((ice_cap - ice_cur).max(0.0));
+                            let liquid_need = (add_ice * ICE_DENSITY_RATIO).min((self.water.h[i] - 0.015).max(0.0));
+                            if liquid_need > 0.0 {
+                                self.water.h[i] -= liquid_need;
+                                self.climate.ice_m[i] += liquid_need / ICE_DENSITY_RATIO;
+                            }
                         }
+                    } else if temp > 0.2 && self.climate.ice_m[i] > 0.0 {
+                        let speed = self.water.vx[i].hypot(self.water.vy[i]);
+                        let ww = self.water.whitewater[i];
+                        let melt_mult = 1.0 + 3.0 * speed + 6.0 * ww;
+                        let melt_ice = (4.5e-8 * temp * melt_mult * dt_f).min(self.climate.ice_m[i]);
+                        self.climate.ice_m[i] -= melt_ice;
+                        self.water.h[i] += melt_ice * ICE_DENSITY_RATIO;
                     }
-                } else if temp > 0.2 && self.climate.ice_m[i] > 0.0 {
-                    let speed = self.water.vx[i].hypot(self.water.vy[i]);
-                    let ww = self.water.whitewater[i];
-                    let melt_mult = 1.0 + 3.0 * speed + 6.0 * ww;
-                    let melt_ice = (4.5e-8 * temp * melt_mult * dt_f).min(self.climate.ice_m[i]);
-                    self.climate.ice_m[i] -= melt_ice;
-                    self.water.h[i] += melt_ice * ICE_DENSITY_RATIO;
                 }
             }
         }
@@ -334,29 +416,51 @@ impl EnvWorld {
             }
         };
         if self.enable_groundwater {
-            let ground_frozen = self.climate.ground_temp_c < -1.0;
-            let borders = [
-                self.water.border_west.as_slice(),
-                self.water.border_east.as_slice(),
-                self.water.border_north.as_slice(),
-                self.water.border_south.as_slice(),
-            ];
-            let evap = self.groundwater.step_opts(
-                &self.strata,
-                &mut self.water.h,
-                &self.climate.ice_m,
-                total_rain_m_s,
-                w_state.evap_m_s,
-                ground_frozen,
-                borders,
-                dt_s,
-                do_slow,
-                slow_dt,
-                surf_scale,
-            );
-            self.climate.cum_evap_m3 += evap;
+            if large {
+                self.slow_rain_m += total_rain_m_s * dt_f;
+                self.slow_evap_m += w_state.evap_m_s * dt_f;
+            }
+            if !large || do_slow {
+                let (gw_dt, gw_rain_rate, gw_evap_rate) = if large {
+                    let rm = self.slow_rain_m;
+                    let em = self.slow_evap_m;
+                    self.slow_rain_m = 0.0;
+                    self.slow_evap_m = 0.0;
+                    if rm > 0.0 {
+                        self.climate.cum_precip_m3 += (rm as f64) * area * (n as f64);
+                    }
+                    (slow_dt, rm / slow_dt as f32, em / slow_dt as f32)
+                } else {
+                    if total_rain_m_s > 0.0 {
+                        self.climate.cum_precip_m3 += (total_rain_m_s as f64) * dt_s * area * (n as f64);
+                    }
+                    (dt_s, total_rain_m_s, w_state.evap_m_s)
+                };
+                let ground_frozen = self.climate.ground_temp_c < -1.0;
+                let borders = [
+                    self.water.border_west.as_slice(),
+                    self.water.border_east.as_slice(),
+                    self.water.border_north.as_slice(),
+                    self.water.border_south.as_slice(),
+                ];
+                let evap = self.groundwater.step_opts(
+                    &self.strata,
+                    &mut self.water.h,
+                    &self.climate.ice_m,
+                    gw_rain_rate,
+                    gw_evap_rate,
+                    ground_frozen,
+                    borders,
+                    gw_dt,
+                    do_slow,
+                    slow_dt,
+                    surf_scale,
+                );
+                self.climate.cum_evap_m3 += evap;
+            }
         } else {
             if total_rain_m_s > 0.0 {
+                self.climate.cum_precip_m3 += (total_rain_m_s as f64) * dt_s * area * (n as f64);
                 let add = total_rain_m_s * dt_f;
                 for i in 0..n {
                     self.water.h[i] += add;

@@ -136,7 +136,10 @@ pub fn finish(s: &mut SimState, id: BuildingId) -> bool {
             Refit::Facing => { b.pebbled = true; }
         }
     }
-    if kind==Refit::Facing { crate::dams::refresh_durability(s,id); }
+    if kind == Refit::Facing {
+        crate::dams::refresh_durability(s, id);
+        crate::canals::apply_lining(s, id);
+    }
     s.work.clear_site(id);
     s.release_beavers(id);
     true
