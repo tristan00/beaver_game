@@ -10,13 +10,9 @@ Tests must run single threaded and can take at most 5 seconds.
 
 
 
-After making a working change, do a pass through the related code to minimize related decision points and lines of code and unused or outdated code. Brevity and simplicity are usually better.
+After making a working change, do a pass through the related code to minimize related decision points and lines of code and unused or outdated code. Brevity and simplicity are usually better. Audit the code difference for any legacy fallbacks or new divergent paths and take a pass to unify and remove old code. 
 
 
 
-Keeping legacy functionality in the code is usually bad if it leads to increased lines of code or code decision points to the alternative.
-
-
-
-Keep the directory clear. data and scratchwork not needed to run the game should go elsewhere. 
+Keep the directory clear. data and scratchwork not needed to run the game should go elsewhere.
 
