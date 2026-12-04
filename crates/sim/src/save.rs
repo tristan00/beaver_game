@@ -2,7 +2,7 @@ use crate::SimState;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const FORMAT: u32 = 31;
+pub const FORMAT: u32 = 33;
 const LEGACY_FORMAT: u32 = 28;
 const MAGIC: [u8; 8] = *b"BEAVSAVE";
 
@@ -35,6 +35,9 @@ fn encode_with_header(sim: &SimState, header: &Header) -> Result<Vec<u8>, String
     out.extend_from_slice(&(head.len() as u32).to_le_bytes());
     out.extend_from_slice(&head);
     out.extend_from_slice(&body);
+    out.extend(postcard::to_stdvec(&sim.ponds.rotation_turns).map_err(|e| format!("could not write directive rotation: {e}"))?);
+    let targets: std::collections::BTreeMap<_, _> = sim.agents.by_id.values().filter(|a| a.retarget || a.watch_days > 0.0).map(|a| (a.id, (a.retarget, a.watch_days))).collect();
+    out.extend(postcard::to_stdvec(&targets).map_err(|e| format!("could not write target progress: {e}"))?);
     Ok(out)
 }
 
@@ -62,9 +65,18 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
     };
     let unreadable = |e| format!("this save was made by a different build ({}) and cannot be read: {e}", header.version);
     let (mut sim, rest): (SimState, _) = postcard::take_from_bytes(body).map_err(unreadable)?;
-    let rest = if header.format == 30 {
+    let rest = if header.format >= 32 {
+        let (turns, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
+        sim.ponds.rotation_turns = turns;
+        rest
+    } else if header.format == 30 {
         postcard::take_from_bytes::<std::collections::BTreeSet<crate::colony::BeaverId>>(rest)
             .map_err(unreadable)?.1
+    } else { rest };
+    let rest = if header.format >= 33 {
+        let (targets, rest) = postcard::take_from_bytes::<std::collections::BTreeMap<crate::colony::BeaverId, (bool, f32)>>(rest).map_err(unreadable)?;
+        for (who, (retarget, days)) in targets { if let Some(a) = sim.agents.by_id.get_mut(&who) { a.retarget = retarget; a.watch_days = days; } }
+        rest
     } else { rest };
     if !rest.is_empty() { return Err("Unexpected data after the saved world".into()); }
     sim.water.sky = crate::weather::Sky::for_seed(sim.seed);
@@ -79,7 +91,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
             }
         }
     }
-    crate::canals::seal_gates(&mut sim);
+    crate::gates::restore(&mut sim);
     crate::dams::refresh_all(&mut sim);
     crate::ponds::invalidate(&mut sim);
     crate::ponds::step(&mut sim);

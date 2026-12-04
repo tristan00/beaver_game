@@ -237,13 +237,12 @@ fn endpoint_pair(a: BuildingId, b: BuildingId) -> (BuildingId, BuildingId) {
     (a.min(b), a.max(b))
 }
 
-pub fn route_authorized(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
+pub fn route_established(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
     sim.ponds.routes.contains(&endpoint_pair(a, b))
 }
 
 pub fn route_operational(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
-    route_authorized(sim, a, b)
-        && crate::ponds::pond_of_building(sim, a) != crate::ponds::pond_of_building(sim, b)
+    crate::ponds::pond_of_building(sim, a) != crate::ponds::pond_of_building(sim, b)
         && [a, b].into_iter().all(|id| sim.buildings.building(id).is_some_and(|x| {
             x.kind.docks_rafts() && crate::stock::open_store(sim, x)
         }))
@@ -259,21 +258,6 @@ pub fn route_staffed(sim: &SimState, id: BuildingId) -> bool {
             })
         }))
         && sim.fleet.rafts.iter().any(|r| r.raft_landing == id && joined_cell(sim, r.cell, id))
-}
-
-pub fn set_route(sim: &mut SimState, a: BuildingId, b: BuildingId, on: bool) -> Result<(), crate::SimError> {
-    if on {
-        if crate::ponds::pond_of_building(sim, a) == crate::ponds::pond_of_building(sim, b)
-            || ![a, b].into_iter().all(|id| sim.buildings.building(id).is_some_and(|x| x.is_complete() && x.kind.docks_rafts()))
-        {
-            return Err(crate::SimError::InvalidCommand("Choose two completed landings in different ponds".into()));
-        }
-        sim.ponds.routes.insert(endpoint_pair(a, b));
-    } else {
-        sim.ponds.routes.remove(&endpoint_pair(a, b));
-    }
-    crate::agents::wake_idle(sim);
-    Ok(())
 }
 
 pub fn can_sail_step(sim: &SimState, from: Cell, to: Cell) -> bool {
@@ -348,6 +332,13 @@ pub fn step(sim: &mut SimState) {
         .filter(|b| b.kind.docks_rafts() && sim.finished(b))
         .map(|b| (b.id, docks(sim, b)))
         .collect();
+    let mut added = false;
+    for (i, (a, _)) in raft_landings.iter().enumerate() {
+        for (b, _) in &raft_landings[i + 1..] {
+            if route_operational(sim, *a, *b) { added |= sim.ponds.routes.insert(endpoint_pair(*a, *b)); }
+        }
+    }
+    if added { crate::agents::wake_idle(sim); }
     sim.fleet.rafts.retain(|b| raft_landings.iter().any(|h| h.0 == b.raft_landing));
     for (id, docks) in &raft_landings {
         let mut owned: Vec<(u32, bool)> = sim.fleet.rafts.iter().filter(|b| b.raft_landing == *id).map(|b| (b.id, b.hauler.is_some())).collect();

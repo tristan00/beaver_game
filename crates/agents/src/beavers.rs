@@ -116,9 +116,7 @@ fn step_move(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, from: Opt
         Dest::Store(dest) => {
             let pond = load_pond(sim, ag.id);
             if rules::ponds::pond_store_space(sim, pond, load.good) <= EPS {
-                if pond != rules::ponds::pond_of_beaver(sim, ag.id) { return drop_load(sim, ag); }
-                ag.path = None;
-                return note(ag, true);
+                return drop_load(sim, ag);
             }
             let target = if open_stores_in_pond(sim, pond, load.good).any(|b| b.id == dest && sim.buildings.store_space(b.id, load.good) > WORK_EPS && place_in_lodge_range(sim, ag.id, b.id) && !rules::predators::building_in_view(sim, b.id)) {
                 dest
@@ -131,12 +129,6 @@ fn step_move(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, from: Opt
                     (ag.task, ag.path) = (Task::Move { from: None, to: Dest::Store(id), good: load.good, haul }, Some(path));
                     id
                 } else {
-                    let blocked = rules::predators::has_threat(sim, Some(ag.id), ag.cell)
-                        && open_stores_in_pond(sim, pond, load.good).any(|b| sim.buildings.store_space(b.id, load.good) > WORK_EPS && place_in_lodge_range(sim, ag.id, b.id));
-                    if blocked && rules::predators::is_refuge(sim, ag.cell) {
-                        ag.path = None;
-                        return note(ag, true);
-                    }
                     return drop_load(sim, ag);
                 }
             };
@@ -157,7 +149,7 @@ fn step_move(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, from: Opt
             record_carry_deeds(sim, ag, target, load.good, taken, haul);
             match res {
                 Ok(got) if got >= load.amount - WORK_EPS => { ag.load = None; ag.task = Task::Idle; note(ag, true); }
-                Ok(got) if got > WORK_EPS => { ag.load = Some(Load { amount: load.amount - got, ..load }); ag.task = carry_task(ag.load); }
+                Ok(got) if got > WORK_EPS => { ag.load = Some(Load { amount: load.amount - got, ..load }); ag.task = Task::Move { from: None, to: Dest::Store(NO_STORE), good, haul }; }
                 _ => drop_load(sim, ag),
             }
         }
@@ -263,7 +255,7 @@ fn haul_choice(sim: &SimState, mound: BuildingId, ag: &Agent) -> Option<Task> {
 }
 
 fn raft_choice(sim: &SimState, dock: BuildingId, ag: &Agent) -> Option<Task> {
-    if frozen(sim) { return None; }
+    if frozen(sim) || ag.load.is_some() { return None; }
     let raft = rules::raft_landing::free_raft_at(sim, dock, ag.cell)
         .filter(|&r| sim.fleet.get(r).is_some_and(|x| {
             in_lodge_range(sim, ag.id, x.cell)
@@ -284,7 +276,7 @@ fn raft_choice(sim: &SimState, dock: BuildingId, ag: &Agent) -> Option<Task> {
     Some(Task::Raft { raft, from, to, good, leg: 0 })
 }
 
-fn next_task(sim: &SimState, duty: &Duty, ag: &Agent) -> Option<Task> {
+fn task_for_duty(sim: &SimState, duty: &Duty, ag: &Agent) -> Option<Task> {
     match duty {
         Duty::None => None,
         Duty::Build(site) => order_task(sim, *site, ag, false),
@@ -294,11 +286,14 @@ fn next_task(sim: &SimState, duty: &Duty, ag: &Agent) -> Option<Task> {
         Duty::Raft(b) => raft_choice(sim, *b, ag),
         Duty::Farm => farm_task_for(sim, ag),
         Duty::Collect(j) => {
-            if let Some(t) = pick_ground_pile(sim, ag, j) { return Some(t); }
+            if ag.load.is_some_and(|l| l.amount >= load_cap(sim, ag.id, l.good) - EPS) { return None; }
+            if ag.load.is_none() && let Some(t) = pick_ground_pile(sim, ag, j) { return Some(t); }
             if let Some(src) = ag.source && j.open_target(sim, src, ag.id) {
                 return Some(Task::Collect { target: src, progress: 0.0 });
             }
-            j.pick(sim, ag.cell).map(|target| Task::Collect { target, progress: 0.0 })
+            j.pick(sim, ag.cell)
+                .filter(|target| ag.load.is_none() || !matches!(target, CollectTarget::Resource(id) if sim.resources.get(*id).is_some_and(|r| r.kind.is_tree())))
+                .map(|target| Task::Collect { target, progress: ag.load.map_or(0.0, |l| l.amount / load_cap(sim, ag.id, l.good)) })
         }
     }
 }
@@ -321,6 +316,9 @@ fn step_work(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, site: Bui
     let job = Job::with_duty(if spend == Spend::Upkeep { JobDuty::Mend } else { JobDuty::Build });
     let labour = dt * LABOUR_PER_DAY * beaver_effort(sim, ag, job);
     let ok = rules::work::apply_labour(sim, ag, site, cell, kind, progress, labour, spend, is_upkeep);
+    if kind == WorkKind::Build && sim.work.place(site).is_some_and(|p| p.site.as_ref().is_some_and(|s| s.is_done())) {
+        ag.task = Task::Idle;
+    }
     note(ag, ok);
 }
 
@@ -328,10 +326,7 @@ fn try_start_work(sim: &mut SimState, ag: &mut Agent, fit: bool, force: bool) ->
     if !fit { ag.next_work_probe = 0.0; return false; }
     if !force && sim.time_days < ag.next_work_probe { return false; }
     let duty = duty_of(sim, ag, fit);
-    let mut task = next_task(sim, &duty, ag);
-    if task.is_none() {
-        task = retarget_idle(sim, ag);
-    }
+    let task = next_task(sim, &duty, ag);
     ag.next_work_probe = sim.time_days + if task.is_some() { WORK_PROBE_DAYS } else { WORK_PROBE_DAYS * 3.0 };
     match task {
         Some(t) => { ag.path = None; ag.task = t; true }
@@ -366,7 +361,6 @@ fn tick(sim: &mut SimState, ag: &mut Agent, dt: f32) {
         ag.task = Task::Rest;
     }
     if matches!(ag.task, Task::Rest) && !matches!(ag.assignment, Some(Assignment::Resource(_, _))) {
-        ag.source = None;
         step_rest(sim, ag, dt, fit);
         return;
     }
@@ -381,7 +375,9 @@ fn tick(sim: &mut SimState, ag: &mut Agent, dt: f32) {
     }
     if !matches!(ag.task, Task::Idle | Task::Collect { .. } | Task::Move { from: None, to: Dest::Store(_), .. }) { ag.source = None; }
 
-    match ag.task.clone() {
+    let previous = ag.task.clone();
+    let had_load = ag.load.is_some();
+    match previous.clone() {
         Task::Idle => {
             ag.path = None;
             if ag.load.is_some() && load_pond(sim, ag.id) != rules::ponds::pond_of_beaver(sim, ag.id) {
@@ -407,8 +403,26 @@ fn tick(sim: &mut SimState, ag: &mut Agent, dt: f32) {
             if !matches!(duty, Duty::Sentry(b) if b == lookout) { ag.path = None; ag.task = Task::Idle; }
             else if match walk_beside(sim, ag, dt, &place_cells(sim, lookout)) { Some(true) => true, Some(false) => false, None => { abandon(ag); false } } {
                 note(ag, true);
+                ag.watch_days += dt;
+                if ag.watch_days >= WATCH_DAYS { ag.task = Task::Idle; }
             }
         }
+    }
+    let retarget = match previous {
+        Task::Collect { .. } => !matches!(ag.task, Task::Collect { .. }),
+        Task::Work { site, cell, kind, .. } => !matches!(ag.task, Task::Work { site: s, cell: c, kind: k, .. } if (s, c, k) == (site, cell, kind)),
+        Task::Farm { .. } => !matches!(ag.task, Task::Farm { .. }),
+        Task::Raft { .. } => !matches!(ag.task, Task::Raft { .. }),
+        Task::Watch { .. } => !matches!(ag.task, Task::Watch { .. }),
+        Task::Move { haul: true, .. } => matches!(ag.task, Task::Idle),
+        Task::Move { from: Some(Source::Pile(_)), .. } if matches!(duty, Duty::Collect(_)) =>
+            (!had_load && ag.load.is_some()) || matches!(ag.task, Task::Idle),
+        _ => false,
+    };
+    ag.retarget |= retarget;
+    if ag.retarget && fit {
+        ag.path = None;
+        ag.task = next_task(sim, &duty, ag).unwrap_or_else(|| carry_task(ag.load));
     }
     if was_active && matches!(ag.task, Task::Idle) && ag.next_work_probe <= sim.time_days { ag.next_work_probe = 0.0; }
 }
@@ -446,28 +460,18 @@ fn mark_unreachable(sim: &mut SimState, target: CollectTarget) {
 
 fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target: CollectTarget) {
     let job = match duty { Duty::Collect(j) => Some(j), _ => None };
-    let finish_partial = |sim: &SimState, ag: &mut Agent| {
-        ag.path = None;
-        let part = ag.load.filter(|l| l.amount < load_cap(sim, ag.id, l.good) - EPS);
-        let next = part
-            .filter(|_| job.is_none_or(|j| pick_ground_pile(sim, ag, j).is_none()))
-            .and_then(|_| job?.pick(sim, ag.cell))
-            .filter(|&t| t != target && !matches!(t, CollectTarget::Resource(id) if sim.resources.get(id).is_some_and(|r| r.kind.is_tree())));
-        ag.task = match next {
-            Some(t) => Task::Collect { target: t, progress: part.map_or(0.0, |l| l.amount / load_cap(sim, ag.id, l.good)) },
-            None => carry_task(ag.load),
-        };
-    };
     let (cell, res) = match target {
         CollectTarget::Strata(cell, role) => {
             if !job.is_some_and(|j| j.permits_strata(sim, cell, role)) || rules::predators::in_view(sim, cell) {
-                return finish_partial(sim, ag);
+                ag.source = Some(target);
+                return abandon(ag);
             }
             (cell, None)
         }
         CollectTarget::Resource(rid) => {
             let Some(res) = sim.resources.get(rid).filter(|r| job.is_some_and(|j| j.permits(&sim.fields, r, true)) && !rules::predators::in_view(sim, r.cell)).cloned() else {
-                return finish_partial(sim, ag);
+                ag.source = Some(target);
+                return abandon(ag);
             };
             if ag.load.is_none() && res.kind.is_tree() && res.amount >= res.max_amount - EPS
                 && job.is_some_and(|j| pick_ground_pile(sim, ag, j).is_some())
@@ -548,7 +552,7 @@ fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target
         set_load(sim, ag, Load::new(g, amount, false), rules::ponds::pond_of_beaver(sim, ag.id));
         ag.task = if amount >= full - EPS { carry_task(ag.load) } else { Task::Collect { target, progress: amount / full } };
     } else {
-        finish_partial(sim, ag);
+        abandon(ag);
     }
 }
 
@@ -571,10 +575,6 @@ fn step_raft(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, raft: u32
     }
     if leg <= 4 && (!(from == home || to == home) || !rules::stock::raft_dispatch_enabled(sim, home)
         || !raft_landing::route_operational(sim, from, to)) {
-        if ag.load.is_some() && raft_landing::route_authorized(sim, from, to) {
-            ag.path = None;
-            return;
-        }
         return let_go(sim, ag);
     }
     let next = |ag: &mut Agent, leg: u8| { ag.path = None; ag.task = Task::Raft { raft, from, to, good, leg }; };
@@ -586,7 +586,7 @@ fn step_raft(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, raft: u32
             if walk(sim, ag, dt, |sim, ag| safe_path(sim, ag.id, ag.sight, ag.cell, Goal::Cell(b.cell))).is_none() { return let_go(sim, ag); }
         }
         1 | 3 | 5 => {
-            let dest_id = match leg { 1 => from, 3 => to, _ => b.raft_landing };
+            let dest_id = match leg { 1 => from, 3 => to, _ if ag.load.is_some() => from, _ => b.raft_landing };
             let target = sim.buildings.building(dest_id).map(|x| raft_landing::docks(sim, x)).unwrap_or_default();
             if target.contains(&ag.cell) { return next(ag, leg + 1); }
             if ag.path.as_ref().and_then(|p| p.steps.first()).is_some_and(|st| !raft_landing::can_sail_step(sim, ag.cell, st.0)) { ag.path = None; }
@@ -625,6 +625,13 @@ fn step_raft(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, raft: u32
                 ag.load = (load.amount - taken > WORK_EPS).then(|| Load { amount: load.amount - taken, ..load });
             }
             note(ag, true);
+            next(ag, 5);
+        }
+        6 if ag.load.is_some() => {
+            let load = ag.load.unwrap();
+            let taken = stow(sim, from, load, producer(sim, ag)).unwrap_or(0.0);
+            ag.load = (load.amount - taken > WORK_EPS).then_some(Load { amount: load.amount - taken, ..load });
+            if ag.load.is_some() { drop_load(sim, ag); }
             next(ag, 5);
         }
         _ => let_go(sim, ag),
@@ -919,7 +926,7 @@ fn step_farm(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, seedbed: 
         FarmJob::Deposit { species } => {
             let cells = place_cells(sim, seedbed);
             match walk_beside(sim, ag, dt, &cells) {
-                None => return abandon(ag),
+                None => return return_seedling(sim, ag, seedbed, species, false),
                 Some(false) => return,
                 Some(true) => {}
             }
@@ -1116,7 +1123,28 @@ fn reaches_place(sim: &SimState, who: BeaverId, from: Cell, b: BuildingId) -> bo
     can_reach_beside(sim, Some(who), from, &place_cells(sim, b))
 }
 
-fn retarget_idle(sim: &mut SimState, ag: &mut Agent) -> Option<Task> {
+fn next_task(sim: &mut SimState, duty: &Duty, ag: &mut Agent) -> Option<Task> {
+    if !sim.colony.beaver(ag.id).is_some_and(|b| b.can_work() && !b.resting) { return None; }
+    let next = task_for_duty(sim, duty, ag);
+    let changed = ag.source.is_some_and(|old| match &next {
+        Some(Task::Collect { target, .. }) => old != *target,
+        Some(Task::Move { from: Some(Source::Pile(_)), .. }) => true,
+        _ => false,
+    });
+    if !ag.retarget && next.is_some() && !changed { return next; }
+    ag.retarget = false;
+    ag.watch_days = 0.0;
+    let previous = std::mem::replace(&mut ag.task, Task::Idle);
+    sim.agents.by_id.insert(ag.id, ag.clone());
+    let rotated = rules::jobs::rotate_worker(sim, ag.id);
+    *ag = sim.agents.by_id.remove(&ag.id).unwrap();
+    if rotated {
+        ag.source = None;
+        return if ag.load.is_some() { Some(carry_task(ag.load)) } else { task_for_duty(sim, &duty_of(sim, ag, true), ag) };
+    }
+    ag.task = previous;
+    if next.is_some() { return next; }
+    if ag.load.is_some() { return Some(carry_task(ag.load)); }
     let (who, at) = (ag.id, ag.cell);
     let seat = sim.work.slot_of(who);
     let (current, role) = match (seat, ag.assignment) {
@@ -1158,7 +1186,7 @@ fn retarget_idle(sim: &mut SimState, ag: &mut Agent) -> Option<Task> {
             })
             .collect();
         cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        cands.into_iter().find_map(|(_, b)| next_task(sim, &duty_at(sim, who, b, 0, role), ag).map(|t| (b, 0, t)))
+        cands.into_iter().find_map(|(_, b)| task_for_duty(sim, &duty_at(sim, who, b, 0, role), ag).map(|t| (b, 0, t)))
     } else {
         let mut best: Option<((std::cmp::Reverse<bool>, usize, usize, BuildingId), usize, Task)> = None;
         for b in places {
@@ -1173,7 +1201,7 @@ fn retarget_idle(sim: &mut SimState, ag: &mut Agent) -> Option<Task> {
             if sim.buildings.building(b).is_some_and(|x| sim.buildings.unusable(x, &sim.water.depth)) || !reaches_place(sim, who, at, b) { continue; }
             let key = (std::cmp::Reverse(sim.maintenance.jobs.contains_key(&b)), crowd(b), place_dist(sim, at, b), b);
             if best.as_ref().is_some_and(|(cur, _, _)| key >= *cur) { continue; }
-            if let Some(t) = next_task(sim, &duty_at(sim, who, b, slot, role), ag) {
+            if let Some(t) = task_for_duty(sim, &duty_at(sim, who, b, slot, role), ag) {
                 best = Some((key, slot, t));
             }
         }

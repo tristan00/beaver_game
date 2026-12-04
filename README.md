@@ -16,17 +16,19 @@ You are a beaver family that found its spot to start a colony. Water is your saf
 
 ### Pond supplies and raft routes
 
-Each pond has its own stores and workers. Buildings keep their pond when water levels change. The first pond brings nearby founding supplies and the founding beavers into the same economy. Builders can help establish an unoccupied site using supplies from their home pond.
+Each pond has its own stores and workers. Pond identities, buildings, and directives persist when water levels change or dam extensions connect and separate water. A new dam joins an existing pond only when most of both water areas overlap; established ponds never automatically merge. Shared water cells count toward only one pond. Buildings can join a newly formed pond at their location. The first pond brings nearby founding supplies and the founding beavers into the same economy. Builders can help establish an unoccupied site using supplies from their home pond.
 
-To move goods between ponds, finish two raft landings and select **Establish** beside the other landing in either landing's inspector. Assign a rafter and enable dispatch at one endpoint, or let a managing leader do both. Rafts carry surplus goods to ponds whose reserves or construction sites need them. Haulers can use **Fill** to bring goods from local stores to a landing. Managed ponds stage exports automatically when a hauler can reach the stores and landing. Deep, connected water and passable gates or locks keep the route operating. A blockage pauses loaded trips until passage returns.
+Raft routes establish automatically between completed landings in different ponds when the water route is navigable. Assign a rafter and enable dispatch at one endpoint, or let a managing leader do both. Rafts carry surplus goods to ponds whose reserves or construction sites need them. Haulers can use **Fill** to bring goods from local stores to a landing. Managed ponds stage exports automatically when a hauler can reach the stores and landing. Deep, connected water and passable gates or locks keep the route operating. A blockage pauses loaded trips until passage returns.
 
 The stock ledger and supply tooltips show usable stock. The tooltips also show inaccessible stock and goods carried in transit. A raft shipment belongs to the source pond until it reaches the destination landing.
 
+Every active directive places one free, instant ground stockpile if its pond has none. This happens independently of building priorities and does not require a builder.
+
 ### Specialist jobs and pond directives
 
-With **No directive**, you choose specialist jobs. Optional **Auto assign** fills idle jobs starting with the least-staffed eligible role. It leaves workers who already have jobs in place.
+With **No directive**, you choose specialist jobs. Optional **Auto assign** fills idle jobs starting with the least-staffed eligible role. It leaves workers who already have jobs in place. Auto assign enabled before the first dam carries over to the first pond automatically.
 
-After settling two inhabited ponds, select a directive to distribute workers using `crates/world/content/directives.toml`. Balanced weights every job at 1. Harvest doubles Forager and Planter; Timber doubles Feller and Planter; Mudworks doubles MudDigger; Stonework doubles Pebbler; Projects doubles Builder, Mender, Hauler, and MudDigger. Jobs keep their assignments when storage is full or work is temporarily unavailable. Required workplaces and their actual slots still apply. Select **No directive** to stop leader reassignment.
+After settling two inhabited ponds, select a directive to distribute workers using `crates/world/content/directives.toml`. Balanced weights every job at 1. Harvest doubles Forager and Planter; Timber doubles Feller and Planter; Mudworks doubles MudDigger; Stonework doubles Pebbler; Projects doubles Builder, Mender, Hauler, and MudDigger. When a pond has fewer workers than available roles, workers rotate through those roles in proportion to the same weights when their existing work logic retargets. Deliveries and rest do not themselves advance rotation; workers continue their current target while it still has work. A role with no target advances to the next turn. Rotation has no daily timer, and its position is saved. With at least one worker per available role, the normal weighted allocation stays in place. Rotation does not react to food levels, full storage, or temporarily unavailable work; workers carrying goods finish their delivery before reassignment. Required workplaces and their actual slots still apply. Select **No directive** to stop leader reassignment.
 
 Each directive lists building weights, `maximum` (0 means unlimited), and `disable_overcrowded`. Full storage triggers expansion, occupied housing triggers another lodge, and other configured buildings are built when absent. Pending buildings count toward maxima and prevent duplicate orders. Higher weight wins; TOML order breaks ties. All directives share the same initial building settings; Lookout has a maximum of one. Old Grow selections load as Balanced.
 
@@ -191,3 +193,15 @@ Water plants grow in ponds and slow shallows, and become inaccessible when water
 | **Deer** | Wildlife | 15 | Food plants, seedlings | Grazes across the valley; unafraid of beavers, flees wolves, and is hunted by wolves. |
 | **Bird** | Wildlife | 10 | Food plants, ground food piles | Roams and pecks at plants and dropped food; flies away from beavers and wolves. |
 | **Wolf** | Predator | 3 | Beavers on land, rabbits, deer | Hunts on land and never enters water. Beavers spotted far from water are at risk; Sentries at Lookouts spot wolves early and warn nearby beavers. |
+
+### Diagnostic logs
+
+Gameplay writes JSONL event logs automatically in `logs` beside the saves directory (`%LOCALAPPDATA%\Beaver Colony\logs` on Windows). Each session starts with a full state snapshot. Records contain a sequence number, UTC Unix timestamp in milliseconds, simulation tick, precise game day, and game calendar date.
+
+Beaver records identify names and IDs, pond and family, role, assignment, task and target, cargo and ownership, waiting reason, rest state, health, and travel. Trips record starts and ends; movement records retain the cells traversed. Role, task, cargo, target, and waiting changes are recorded after every simulation step, not just when the UI refreshes. Player commands and their results are recorded even while paused.
+
+Building records include construction and upgrade materials/progress, pause and operational status, repair blockers, stores, staffing, gates, dam-cell integrity and height, and canal status. Building numeric changes are compared at two-decimal precision; each new game day writes full snapshots including needs, work progress, and pond resource availability. Removal records retain the previous entity state and any recorded cause of death.
+
+Files roll at 64 MiB and the latest eight files are retained. Buffers flush every real second, after commands, and at orderly shutdown. Logging failures appear in-game. Logging starts with this build; it cannot reconstruct actions that happened before logging was enabled.
+
+Pending facing or reinforcement upgrades no longer prevent routine repair. Repairs leave the upgrade queued and preserve its delivered materials and progress.

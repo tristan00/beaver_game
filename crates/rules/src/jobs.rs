@@ -184,8 +184,9 @@ fn free_workers(sim: &SimState, pond: Option<PondId>) -> impl Iterator<Item = Be
         && !is_busy(sim, b.id) && available(sim, b.id)).map(|b| b.id)
 }
 
-fn pick_pond(sim: &SimState, pond: Option<PondId>, at: Cell, require_range: bool) -> Option<(AddPreview, usize)> {
+fn pick_pond(sim: &SimState, pond: Option<PondId>, at: Cell, require_range: bool, only: Option<BeaverId>) -> Option<(AddPreview, usize)> {
     free_workers(sim, pond)
+        .filter(|&id| only.is_none_or(|who| who == id))
         .filter(|&id| !require_range || crate::agents::in_lodge_range(sim, id, at))
         .filter_map(|id| sim.agents.get(id).map(|a| (id, d2(a.cell, at))))
         .min_by_key(|&(id, d)| (d, id)).map(|(who, d)| (AddPreview { who }, d))
@@ -200,17 +201,17 @@ pub fn empty_slot(sim: &SimState, b: BuildingId, role: Option<Job>) -> Option<(u
 
 pub fn add_beaver_check(sim: &SimState, b: BuildingId) -> Result<AddPreview, String> {
     let (_, _, at) = empty_slot(sim, b, None).ok_or_else(|| workplace_error_reason(sim, b))?;
-    pick_pond(sim, Some(crate::ponds::pond_of_building(sim, b)), at, true).map(|p| p.0).ok_or_else(|| {
+    pick_pond(sim, Some(crate::ponds::pond_of_building(sim, b)), at, true, None).map(|p| p.0).ok_or_else(|| {
         if free_workers(sim, None).next().is_some() { "No free beaver within lodge range".into() } else { "No free beavers".into() }
     })
 }
 
-fn role_target_pond(sim: &SimState, pond: Option<PondId>, role: Job) -> Option<(BuildingId, usize, AddPreview)> {
+fn role_target_pond(sim: &SimState, pond: Option<PondId>, role: Job, only: Option<BeaverId>) -> Option<(BuildingId, usize, AddPreview)> {
     sim.work.places.iter()
         .filter(|p| pond.is_none_or(|pid| crate::ponds::pond_of_building(sim, p.building) == pid))
         .filter_map(|p| {
             let (i, _, at) = empty_slot(sim, p.building, Some(role))?;
-            let (pv, d) = pick_pond(sim, pond, at, true)?;
+            let (pv, d) = pick_pond(sim, pond, at, true, only)?;
             Some((d, p.building, i, pv))
         }).min_by_key(|t| (t.0, t.1)).map(|t| (t.1, t.2, t.3))
 }
@@ -236,14 +237,14 @@ fn building_problem(sim: &SimState, pond: Option<PondId>, role: Job) -> String {
 pub fn role_add_check_pond(sim: &SimState, pond: Option<PondId>, role: Job) -> Result<AddPreview, String> {
     if free_workers(sim, pond).next().is_none() { return Err("No free beavers in pond".into()); }
     if role.is_seated() {
-        return role_target_pond(sim, pond, role)
+        return role_target_pond(sim, pond, role, None)
             .map(|(_, _, pv)| pv)
             .ok_or_else(|| building_problem(sim, pond, role));
     }
     if let Some(kind) = gather_kind(role) && let Some(need) = kind.row().needs && !crate::agents::tools_at_hand(sim, kind) {
         return Err(format!("Needs a {}", need.name().to_lowercase()));
     }
-    if let Some((who, _)) = send_out_who_pond(sim, pond, role) {
+    if let Some((who, _)) = send_out_who_pond(sim, pond, role, None) {
         return Ok(AddPreview { who });
     }
     if role.requires().is_some() {
@@ -295,7 +296,7 @@ pub fn staff_building(sim: &mut SimState, b: BuildingId, delta: i32) -> Result<(
     for n in 0..delta.unsigned_abs() {
         let step = if delta > 0 {
             let (slot, _, at) = empty_slot(sim, b, None).ok_or_else(|| invalid(workplace_error_reason(sim, b)))?;
-            let (pv, _) = pick_pond(sim, Some(crate::ponds::pond_of_building(sim, b)), at, true).ok_or_else(|| invalid(if free_workers(sim, None).next().is_some() { "No free beaver within lodge range" } else { "No free beavers" }))?;
+            let (pv, _) = pick_pond(sim, Some(crate::ponds::pond_of_building(sim, b)), at, true, None).ok_or_else(|| invalid(if free_workers(sim, None).next().is_some() { "No free beaver within lodge range" } else { "No free beavers" }))?;
             place_by_hand(sim, b, slot, pv.who)
         } else {
             free_last(sim, b, None).map(|_| ())
@@ -328,9 +329,13 @@ pub fn set_paused(sim: &mut SimState, b: BuildingId, paused: bool) -> Result<(),
 }
 
 fn assign_one_role(sim: &mut SimState, pond: PondId, role: Job) -> Result<(), SimError> {
-    match role_target_pond(sim, Some(pond), role) {
+    assign_role(sim, pond, role, None)
+}
+
+fn assign_role(sim: &mut SimState, pond: PondId, role: Job, only: Option<BeaverId>) -> Result<(), SimError> {
+    match role_target_pond(sim, Some(pond), role, only) {
         Some((b, slot, pv)) => place_by_hand(sim, b, slot, pv.who),
-        None => match send_out_who_pond(sim, Some(pond), role) {
+        None => match send_out_who_pond(sim, Some(pond), role, only) {
             Some((who, a)) => {
                 sim.work.vacate(who);
                 if let Assignment::Mend(Some(b)) = a { crate::agents::mark_mending(sim, b); }
@@ -423,16 +428,20 @@ pub struct Staffing {
     pub weight: u32,
 }
 
-pub fn staffing_plan(sim: &SimState, pond: PondId) -> Vec<Staffing> {
-    let Some(config) = crate::ponds::directive(sim, pond).config() else { return Vec::new() };
+fn staffing_available(sim: &SimState, who: BeaverId) -> bool {
+    available(sim, who) && sim.agents.get(who).is_some_and(|a| matches!(a.task, crate::agents::Task::Idle | crate::agents::Task::Rest))
+}
+
+fn staffing(sim: &SimState, pond: PondId) -> (usize, usize, Vec<(usize, Staffing)>) {
+    let Some(config) = crate::ponds::directive(sim, pond).config() else { return (0, 0, Vec::new()) };
     let workers: Vec<_> = sim.colony.beavers.iter().filter(|b| b.can_work()
         && crate::ponds::pond_of_beaver(sim, b.id) == pond).collect();
-    let mut left = workers.iter().filter(|b| available(sim, b.id)).count();
+    let left = workers.iter().filter(|b| staffing_available(sim, b.id)).count();
     let roles = slot_jobs(sim);
     let places: Vec<_> = working_places(sim, Some(pond)).collect();
-    let mut plan: Vec<_> = Job::by_priority().into_iter().map(|role| {
+    let plan: Vec<_> = Job::by_priority().into_iter().map(|role| {
         let current = workers.iter().filter(|b| roles.get(&b.id).is_some_and(|&(r, _)| r == role)).count();
-        let occupied = workers.iter().filter(|b| !available(sim, b.id)
+        let occupied = workers.iter().filter(|b| !staffing_available(sim, b.id)
             && roles.get(&b.id).is_some_and(|&(r, _)| r == role)).count();
         let limit = if role.is_seated() {
             places.iter().filter(|p| p.site.is_none()).flat_map(|p| &p.slots).filter(|s| s.role == role).count()
@@ -443,6 +452,52 @@ pub fn staffing_plan(sim: &SimState, pond: PondId) -> Vec<Staffing> {
         } else { workers.len() };
         (limit, Staffing { role, current, target: occupied, weight: config.jobs[&role] })
     }).collect();
+    (workers.len(), left, plan)
+}
+
+fn rotation_cycle(workers: usize, plan: &[(usize, Staffing)]) -> Vec<Job> {
+    let eligible: Vec<_> = plan.iter().filter(|(limit, row)| *limit > 0 && row.weight > 0).map(|(_, row)| row).collect();
+    if workers == 0 || workers >= eligible.len() { return Vec::new(); }
+    let rounds = eligible.iter().map(|row| row.weight).max().unwrap_or(0);
+    let mut cycle = Vec::new();
+    for round in 0..rounds { cycle.extend(eligible.iter().filter(|row| row.weight > round).map(|row| row.role)); }
+    cycle
+}
+
+pub fn rotate_worker(sim: &mut SimState, who: BeaverId) -> bool {
+    if !sim.agents.get(who).is_some_and(|a| a.queue.is_empty() && matches!(a.task, crate::agents::Task::Idle | crate::agents::Task::Rest))
+        || !sim.colony.beaver(who).is_some_and(|b| b.can_work() && !b.resting) { return false; }
+    let pond = crate::ponds::pond_of_beaver(sim, who);
+    let (workers, _, plan) = staffing(sim, pond);
+    let cycle = rotation_cycle(workers, &plan);
+    if cycle.is_empty() { return false; }
+    let previous = role_of(sim, who);
+    let owner = crate::agents::load_pond(sim, who);
+    let mut load = sim.agents.by_id.get_mut(&who).unwrap().load.take();
+    sim.work.vacate(who);
+    sim.agents.assign(who, None);
+    let mut assigned = false;
+    for _ in 0..cycle.len() {
+        let turn = sim.ponds.rotation_turns.entry(pond).or_default();
+        let role = cycle[(*turn % cycle.len() as u64) as usize];
+        *turn = turn.wrapping_add(1);
+        if assign_role(sim, pond, role, Some(who)).is_ok() { assigned = true; break; }
+    }
+    if previous != role_of(sim, who) && let Some(cargo) = load.take() {
+        crate::agents::drop_owned(sim, sim.agents.get(who).unwrap().cell, cargo, owner);
+        sim.ponds.load_owners.remove(&who);
+    }
+    let ag = sim.agents.by_id.get_mut(&who).unwrap();
+    ag.load = load;
+    ag.task = crate::agents::carry_task(load);
+    assigned
+}
+
+pub fn staffing_plan(sim: &SimState, pond: PondId) -> Vec<Staffing> {
+    let (workers, mut left, mut plan) = staffing(sim, pond);
+    if !rotation_cycle(workers, &plan).is_empty() {
+        return plan.into_iter().map(|(_, mut row)| { row.target = row.current; row }).collect();
+    }
     while left > 0 {
         let next = plan.iter_mut().filter(|(limit, row)| row.weight > 0 && row.target < *limit)
             .min_by(|(_, a), (_, b)| {
@@ -469,9 +524,15 @@ pub fn auto_assign_pond(sim: &mut SimState, pond: PondId) {
 }
 
 pub(crate) fn apply_staffing(sim: &mut SimState, pond: PondId) {
+    let (workers, _, rows) = staffing(sim, pond);
+    if !rotation_cycle(workers, &rows).is_empty() {
+        let free: Vec<_> = free_workers(sim, Some(pond)).collect();
+        for who in free { rotate_worker(sim, who); }
+        return;
+    }
     let plan = staffing_plan(sim, pond);
     let workers: Vec<_> = sim.colony.beavers.iter()
-        .filter(|b| b.can_work() && crate::ponds::pond_of_beaver(sim, b.id) == pond && available(sim, b.id))
+        .filter(|b| b.can_work() && crate::ponds::pond_of_beaver(sim, b.id) == pond && staffing_available(sim, b.id))
         .map(|b| b.id).collect();
     for row in &plan {
         if row.current <= row.target { continue; }
@@ -505,7 +566,7 @@ pub fn step_auto_assign(sim: &mut SimState) {
     for pond in ponds { auto_assign_pond(sim, pond); }
 }
 
-fn pick_work_target(sim: &SimState, pond: Option<PondId>, is_mender: bool) -> Option<(BeaverId, Assignment)> {
+fn pick_work_target(sim: &SimState, pond: Option<PondId>, is_mender: bool, only: Option<BeaverId>) -> Option<(BeaverId, Assignment)> {
     let target = sim.buildings.buildings.iter()
         .filter(|b| pond.is_none_or(|pid| if is_mender { crate::ponds::pond_of_building(sim, b.id) == pid }
             else { pond_project(sim, pid, b.id) })
@@ -515,7 +576,7 @@ fn pick_work_target(sim: &SimState, pond: Option<PondId>, is_mender: bool) -> Op
                 crate::agents::place_needs_builders(sim, b.id)
                     && sim.work.place(b.id).is_some_and(|p| place_wait(sim, p, false).is_none())
             })
-        .filter_map(|b| pick_pond(sim, pond, b.pos, true).map(|(pv, d)| {
+        .filter_map(|b| pick_pond(sim, pond, b.pos, true, only).map(|(pv, d)| {
             let staff = if is_mender { crate::agents::menders_on(sim, b.id) } else { crate::agents::builders_on(sim, b.id) };
             (staff, d, b.id, pv.who)
         }))
@@ -524,19 +585,19 @@ fn pick_work_target(sim: &SimState, pond: Option<PondId>, is_mender: bool) -> Op
     if let Some((_, _, bid, who)) = target {
         return Some((who, mk(Some(bid))));
     }
-    Some((pick_pond(sim, pond, pond_center(sim, pond), false)?.0.who, mk(None)))
+    Some((pick_pond(sim, pond, pond_center(sim, pond), false, only)?.0.who, mk(None)))
 }
 
-fn send_out_who_pond(sim: &SimState, pond: Option<PondId>, role: Job) -> Option<(BeaverId, Assignment)> {
+fn send_out_who_pond(sim: &SimState, pond: Option<PondId>, role: Job, only: Option<BeaverId>) -> Option<(BeaverId, Assignment)> {
     if role.is_seated() { return None; }
     match role.duty() {
-        Duty::Mend => pick_work_target(sim, pond, true),
-        Duty::Build => pick_work_target(sim, pond, false),
+        Duty::Mend => pick_work_target(sim, pond, true, only),
+        Duty::Build => pick_work_target(sim, pond, false, only),
         Duty::Farm => {
             let req = role.requires()?;
             sim.buildings.buildings.iter()
                 .filter(|b| b.kind == req && pond.is_none_or(|pid| crate::ponds::pond_of_building(sim, b.id) == pid) && crate::agents::usable_building(sim, b))
-                .filter_map(|b| pick_pond(sim, pond, b.pos, true).map(|(pv, d)| (d, b.id, pv.who)))
+                .filter_map(|b| pick_pond(sim, pond, b.pos, true, only).map(|(pv, d)| (d, b.id, pv.who)))
                 .min_by_key(|t| (t.0, t.1))
                 .map(|(_, _, who)| (who, Assignment::Farm))
         }
@@ -548,7 +609,7 @@ fn send_out_who_pond(sim: &SimState, pond: Option<PondId>, role: Job) -> Option<
                 if !crate::agents::tools_at_hand(sim, k) { return None; }
                 Some(k)
             };
-            let who = pick_pond(sim, pond, pond_center(sim, pond), false)?.0.who;
+            let who = pick_pond(sim, pond, pond_center(sim, pond), false, only)?.0.who;
             let max = sim.world.size.saturating_sub(1);
             let area = crate::agents::lodge_area(sim, who).unwrap_or(crate::work::Area { min: (0, 0), max: (max, max) });
             Some((who, kind.map_or(Assignment::Strata(role, area), |k| Assignment::Area(k, area))))

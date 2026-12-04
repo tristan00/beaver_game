@@ -8,7 +8,6 @@ buildings = [
     { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
     { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
     { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
-    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
 ]
 
 [[directive]]
@@ -22,7 +21,6 @@ buildings = [
     { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
     { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
     { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
-    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
 ]
 
 [[directive]]
@@ -36,7 +34,6 @@ buildings = [
     { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
     { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
     { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
-    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
 ]
 
 [[directive]]
@@ -50,7 +47,6 @@ buildings = [
     { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
     { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
     { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
-    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
 ]
 
 [[directive]]
@@ -64,7 +60,6 @@ buildings = [
     { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
     { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
     { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
-    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
 ]
 
 [[directive]]
@@ -77,6 +72,5 @@ buildings = [
     { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
     { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
     { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
-    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
 ]
 

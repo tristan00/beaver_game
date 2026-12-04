@@ -100,6 +100,10 @@ fn switch_label(mask: u8) -> String {
     if s.is_empty() { "Shut".into() } else { s }
 }
 
+fn gate_drop(s: &sim::SimState, id: BuildingId, level: f32) -> String {
+    sim::gates::drop_at(s, id, level).map_or_else(|| "—".into(), |drop| format!("{drop:.2} m"))
+}
+
 pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::Gate, pond: Option<f32>, show_lock: bool, usable: Result<(), &str>) {
     let brought = supplied(s, id, g.cell);
     let wanted = g.wanted();
@@ -108,12 +112,11 @@ pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::G
         _ => pond.unwrap_or(g.sill()),
     };
     let lock = !g.switch && sim::locks::is_lock(s, g.cell);
-    let asl = s.world.sea_level_m;
     let (col, tip) = if g.built && g.pending.is_none() {
         if g.switch {
             (WOOD, Tip::name("Directional switch").line("Open sides", switch_label(g.switch_mask())))
         } else {
-            (WOOD, Tip::name(setting_name(g.setting)).line("Sill", format!("{:.2} m", g.sill() + asl)))
+            (WOOD, Tip::name(setting_name(g.setting)).line("Drop", gate_drop(s, id, g.sill())))
         }
     } else if g.built {
         (WARN, Tip::name(format!("To be {}", if g.switch { switch_label(g.switch_mask()) } else { setting_name(wanted).into() })).line("A builder will set it", ""))
@@ -147,8 +150,8 @@ pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::G
                 let on = std::mem::discriminant(&wanted) == std::mem::discriminant(&setting);
                 let tip = match setting {
                     GateSetting::Shut => Tip::name("Shut").line("No water gets through", ""),
-                    GateSetting::Level(_) => Tip::name("Level").line("Holds the pond at the sill", "").line("Sill", format!("{:.2} m", g.sill_of(setting) + asl)),
-                    GateSetting::Open => Tip::name("Open").line("Lets the pond down", "").line("Floor", format!("{:.2} m", g.floor + asl)),
+                    GateSetting::Level(_) => Tip::name("Level").line("Holds the pond at the sill", "").line("Drop", gate_drop(s, id, g.sill_of(setting))),
+                    GateSetting::Open => Tip::name("Open").line("Lets the pond down", "").line("Lowers the sill completely", ""),
                     GateSetting::Direct(_) => Tip::name("Switch"),
                 };
                 let look = if on { Small::On } else { Small::Idle };
@@ -158,7 +161,7 @@ pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::G
                 };
             }
             if matches!(wanted, GateSetting::Level(_)) {
-                sill_steps(r, id, g, level_at, asl);
+                sill_steps(r, s, id, g, level_at);
             }
         }
         r.spacer();
@@ -173,14 +176,14 @@ pub fn gate_row(u: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::G
     row.bg(FAINT);
 }
 
-fn sill_steps(r: &mut Ui, id: BuildingId, g: &sim::gates::Gate, level_at: f32, asl: f32) {
+fn sill_steps(r: &mut Ui, s: &sim::SimState, id: BuildingId, g: &sim::gates::Gate, level_at: f32) {
     let sill = g.sill_of(GateSetting::Level(level_at));
     let step = sim::canals::GATE_STEP;
     let down = sill > g.floor + 1e-3;
     let up = sill < g.top - 1e-3;
     let cm = format!("{:.0} cm", step * 100.0);
     r.small_button(Some(Icon::Minus), None, down.then_some(HudAction::Cmd(sim::Command::SetGate { building: id, cell: g.cell, setting: GateSetting::Level(sill - step) })), Tip::name("Lower the sill").line(if down { cm.as_str() } else { "As low as it goes" }, ""), Small::Idle);
-    r.bold(format!("{:.2} m", sill + asl), 12.0, INK).tip(Tip::name("Sill").line("The pond is held here", ""));
+    r.bold(gate_drop(s, id, sill), 12.0, INK).tip(Tip::name("Drop").line("From the selected sill down to the water below", ""));
     r.small_button(Some(Icon::Plus), None, up.then_some(HudAction::Cmd(sim::Command::SetGate { building: id, cell: g.cell, setting: GateSetting::Level(sill + step) })), Tip::name("Raise the sill").line(if up { cm.as_str() } else { "As high as it goes" }, ""), Small::Idle);
 }
 
@@ -323,7 +326,7 @@ pub fn chips(c: &Ctx, u: &mut Ui, id: BuildingId, gates: &[sim::gates::Gate], ro
             let (text, col) = match brought {
                 Some((got, need)) => (format!("{}/{}", got.floor() as i64, need.round() as i64), WARN),
                 None if g.switch => (switch_label(g.switch_mask()), INK),
-                None => (format!("{} m", num(g.sill() - g.floor)), INK),
+                None => (gate_drop(s, id, g.sill()), INK),
             };
             let picked = c.hud.gate_sel == Some((id, g.cell));
             let v = r.row(3.0, |x| {
@@ -341,7 +344,7 @@ pub fn chips(c: &Ctx, u: &mut Ui, id: BuildingId, gates: &[sim::gates::Gate], ro
             let tip = match brought {
                 Some(_) => Tip::name(name).line("Brought", "of what it needs"),
                 None if g.switch => Tip::name(name).line("Open sides", switch_label(g.switch_mask())),
-                None => Tip::name(name).line(setting_name(g.setting), format!("sill {:.2} m", g.sill() + s.world.sea_level_m)),
+                None => Tip::name(name).line(setting_name(g.setting), format!("{} drop", gate_drop(s, id, g.sill()))),
             };
             v.tip(tip).action(HudAction::GateChip(id, g.cell));
         }

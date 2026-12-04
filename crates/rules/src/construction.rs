@@ -91,6 +91,7 @@ impl SimState {
             }
         }
         self.buildings.buildings.retain(|b| b.id != id);
+        crate::gates::sync(self);
         self.fields.remove_seedbed(id);
         self.ponds.routes.retain(|&(a, b)| a != id && b != id);
         crate::supply::tidy(self);
@@ -145,6 +146,7 @@ impl SimState {
         self.work.fills.remove(&id);
         self.maintenance.mending.remove(&id);
         self.buildings.buildings.retain(|b| b.id != id);
+        crate::gates::sync(self);
         self.fields.remove_seedbed(id);
         self.ponds.routes.retain(|&(a, b)| a != id && b != id);
         crate::supply::tidy(self);

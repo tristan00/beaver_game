@@ -39,7 +39,6 @@ pub enum Command {
     PlaceField { seedbed: buildings::BuildingId, species: crate::fields::Species, cells: Vec<water::Cell> },
     RemoveField { field: crate::fields::FieldId },
     SetFieldHarvest { field: crate::fields::FieldId, harvest: crate::fields::HarvestAt },
-    SetRaftRoute { a: buildings::BuildingId, b: buildings::BuildingId, on: bool },
 }
 
 impl SimState {
@@ -117,10 +116,6 @@ impl SimState {
                 let r = self.cancel_site(building).map(|_| ());
                 if r.is_ok() { ponds::invalidate(self); }
                 r
-            }
-            Command::SetRaftRoute { a, b, on } => {
-                ponds::step(self);
-                crate::raft_landing::set_route(self, a, b, on)
             }
             Command::SetBalance { building, on } => {
                 let ok = self.buildings.building(building).is_some_and(|b| b.is_complete() && (b.kind.balances() || b.kind.balances_rafts()));

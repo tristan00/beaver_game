@@ -57,13 +57,17 @@ fn dam_mut(sim: &mut SimState, id: BuildingId) -> Result<&mut Dam, SimError> {
 
 pub fn drop(sim: &SimState, d: &Dam) -> Option<f32> {
     let level = d.pond.as_ref()?.level;
+    downstream_level(sim, d).map(|tail| (level - tail).max(0.0))
+}
+
+pub fn downstream_level(sim: &SimState, d: &Dam) -> Option<f32> {
     let n = sim.height.width();
     let on_dam: HashSet<Cell> = d.cells.iter().map(|c| c.cell).collect();
     let below: Vec<Cell> = d.line().filter_map(|c| offset(c.cell, d.downstream, d.rows as i32, n)).filter(|c| !on_dam.contains(c)).collect();
     if below.is_empty() { return None; }
     let wet: Vec<f32> = below.iter().filter(|&&c| depth(sim, c) > crate::buildings::WET_DEPTH).map(|&c| surface(sim, c)).collect();
     let tail = if wet.is_empty() { below.iter().map(|&c| ground(sim, c)).fold(f32::INFINITY, f32::min) } else { wet.iter().sum::<f32>() / wet.len() as f32 };
-    Some((level - tail).max(0.0))
+    Some(tail)
 }
 
 pub fn gate_cells(d: &Dam, cell: Cell) -> Vec<Cell> {
@@ -617,6 +621,7 @@ pub fn drop_gate(sim: &mut SimState, id: BuildingId, cell: Cell) -> Result<(), S
     let d = dam_mut(sim, id)?;
     d.gates.retain(|g| g.cell != cell);
     d.pond_day = f64::NEG_INFINITY;
+    crate::gates::sync(sim);
     Ok(())
 }
 

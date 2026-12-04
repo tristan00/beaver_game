@@ -184,6 +184,7 @@ impl SimState {
         self.time_days += dt_days as f64;
         self.cached_now = Some((self.time_days, self.water.sky.at(self.time_days)));
         self.steps += 1;
+        gates::sync(self);
         self.water.step(&self.height, dt_days);
         self.water.sync_env_to_height(&mut self.height);
         self.forestry.step_flood_days(dt_days, &self.water.depth)?;

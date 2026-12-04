@@ -177,6 +177,8 @@ pub struct Water {
     env_dam_z: Vec<f32>,
     #[serde(default)]
     pub switches: std::collections::BTreeMap<Cell, (u8, f32)>,
+    #[serde(skip)]
+    gate_faces: std::collections::BTreeMap<(Cell, Cell), (f32, bool, f32)>,
     pub ice_any: bool,
     since_ice: f64,
     hyd_accum: f32,
@@ -230,6 +232,7 @@ impl Clone for Water {
             dam_cells: self.dam_cells.clone(),
             env_dam_z: self.env_dam_z.clone(),
             switches: self.switches.clone(),
+            gate_faces: self.gate_faces.clone(),
             ice_any: self.ice_any,
             since_ice: self.since_ice,
             hyd_accum: self.hyd_accum,
@@ -277,6 +280,7 @@ impl Clone for Water {
         self.dam_cells.clone_from(&src.dam_cells);
         self.env_dam_z.clone_from(&src.env_dam_z);
         self.switches.clone_from(&src.switches);
+        self.gate_faces.clone_from(&src.gate_faces);
         self.ice_any = src.ice_any;
         self.since_ice = src.since_ice;
         self.hyd_accum = src.hyd_accum;
@@ -386,6 +390,7 @@ impl Water {
             dam_cells: Vec::new(),
             env_dam_z: vec![0.0; nn],
             switches: std::collections::BTreeMap::new(),
+            gate_faces: std::collections::BTreeMap::new(),
             ice_any: false,
             since_ice: 0.0,
             hyd_accum: 0.0,
@@ -536,18 +541,26 @@ impl Water {
         for (bit_a, bit_b, dir, (dx, dy)) in dirs {
             let mut fc = open;
             let mut crest = f32::NEG_INFINITY;
+            let mut aperture = 1.0f32;
             if let Some((m, z)) = mine && m & bit_a != 0 {
                 crest = crest.max(z);
+                aperture = 0.0;
             }
             let (nx, ny) = (cell.0 as isize + dx, cell.1 as isize + dy);
             if nx >= 0 && ny >= 0 && (nx as usize) < n && (ny as usize) < n {
-                if let Some((m, z)) = self.switches.get(&(nx as usize, ny as usize)).copied() && m & bit_b != 0 {
+                let other = (nx as usize, ny as usize);
+                if let Some((m, z)) = self.switches.get(&other).copied() && m & bit_b != 0 {
                     crest = crest.max(z);
+                    aperture = 0.0;
+                }
+                if let Some(&(z, _, opening)) = self.gate_faces.get(&(cell.min(other), cell.max(other))) {
+                    crest = crest.max(z);
+                    aperture = aperture.min(opening);
                 }
             }
             if crest.is_finite() {
                 fc.crest_z = crest;
-                fc.aperture = 0.0;
+                fc.aperture = aperture;
             }
             self.env.set_face_control(cell.0, cell.1, dir, fc);
         }
@@ -581,17 +594,41 @@ impl Water {
     }
 
     pub fn sync_switches(&mut self) {
-        let items: Vec<Cell> = self.switches.keys().copied().collect();
+        let items: std::collections::BTreeSet<Cell> = self.switches.keys().copied()
+            .chain(self.gate_faces.keys().flat_map(|&(a, b)| [a, b])).collect();
         for c in items {
             self.sync_faces_around(c);
         }
+    }
+
+    pub fn set_gate_faces(&mut self, faces: std::collections::BTreeMap<(Cell, Cell), (f32, bool, f32)>) {
+        if self.gate_faces == faces { return; }
+        let cells: std::collections::BTreeSet<_> = self.gate_faces.keys().chain(faces.keys()).flat_map(|&(a, b)| [a, b]).collect();
+        self.gate_faces = faces;
+        for c in cells { self.sync_faces_around(c); }
+        self.revision = self.revision.wrapping_add(1);
+        self.nav_revision = self.nav_revision.wrapping_add(1);
+        self.topology_revision = self.topology_revision.wrapping_add(1);
+        self.topology_dirty = true;
     }
 
     pub fn switch_mask(&self, cell: Cell) -> u8 {
         self.switches.get(&cell).map_or(0, |&(m, _)| m)
     }
 
+    pub fn blocked_masks(&self) -> std::collections::BTreeMap<Cell, u8> {
+        let mut masks: std::collections::BTreeMap<_, _> = self.switches.iter().map(|(&c, &(m, _))| (c, m)).collect();
+        for (&(a, b), &(_, blocked, _)) in &self.gate_faces {
+            if !blocked { continue; }
+            let (ma, mb) = if a.0 == b.0 { (SWITCH_S, SWITCH_N) } else { (SWITCH_E, SWITCH_W) };
+            *masks.entry(a).or_default() |= ma;
+            *masks.entry(b).or_default() |= mb;
+        }
+        masks
+    }
+
     pub fn face_blocked(&self, a: Cell, b: Cell) -> bool {
+        if self.gate_faces.get(&(a.min(b), a.max(b))).is_some_and(|&(_, blocked, _)| blocked) { return true; }
         if self.switches.is_empty() {
             return false;
         }

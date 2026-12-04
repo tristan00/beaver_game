@@ -175,10 +175,14 @@ pub(crate) struct SimulationThread {
     fog_disabled: Option<bool>,
 }
 
-fn receive_sim(mut sim_thread: ResMut<SimulationThread>, mut sim: ResMut<Sim>) {
+fn receive_sim(mut sim_thread: ResMut<SimulationThread>, mut sim: ResMut<Sim>, mut notices: ResMut<crate::hud::Notices>, time: Res<Time>) {
     if sim_thread.instance != sim.0.instance { return; }
     let Some(snapshot) = sim_thread.sim_thread.as_ref().and_then(|w| w.poll()) else { return; };
     sim_thread.pending.retain(|(sequence, _)| *sequence > snapshot.acknowledged);
+    if let Some(error) = snapshot.diagnostic_error {
+        error!("{error}");
+        notices.push(vec![(crate::icons::Icon::Cross, crate::hud::BAD)], error, time.elapsed_secs());
+    }
     for result in snapshot.results {
         if let Err(error) = result.result {
             error!("command {} failed on simulation owner: {}", result.sequence, error);
@@ -214,7 +218,7 @@ fn send_commands(mut sim_thread: ResMut<SimulationThread>, mut sim: ResMut<Sim>,
     }
 }
 
-pub(crate) fn step_sim(time: Res<Time<Real>>, mut clock: ResMut<SimClock>, mut sim: ResMut<Sim>, mut sim_thread: ResMut<SimulationThread>) {
+pub(crate) fn step_sim(time: Res<Time<Real>>, mut clock: ResMut<SimClock>, mut sim: ResMut<Sim>, mut sim_thread: ResMut<SimulationThread>, mut notices: ResMut<crate::hud::Notices>) {
     if sim.0.colony.is_collapsed() {
         clock.paused = true;
     }
@@ -223,7 +227,18 @@ pub(crate) fn step_sim(time: Res<Time<Real>>, mut clock: ResMut<SimClock>, mut s
         sim.0.fog.set_disabled(no_fog);
     }
     if sim_thread.instance != sim.0.instance || sim_thread.sim_thread.is_none() {
-        sim_thread.sim_thread = Some(sim::runtime::SimThread::spawn(sim.0.clone()));
+        let saves = crate::savegame::save_dir();
+        let logs = saves.parent().unwrap_or(std::path::Path::new(".")).join("logs");
+        let owner = match sim::runtime::SimThread::spawn_logged(sim.0.clone(), &logs) {
+            Ok(owner) => owner,
+            Err(error) => {
+                let message = format!("Diagnostic logging unavailable: {error}");
+                error!("{message}");
+                notices.push(vec![(crate::icons::Icon::Cross, crate::hud::BAD)], message, time.elapsed_secs());
+                sim::runtime::SimThread::spawn(sim.0.clone())
+            }
+        };
+        sim_thread.sim_thread = Some(owner);
         sim_thread.instance = sim.0.instance;
         sim_thread.next_sequence = 0;
         sim_thread.pending.clear();

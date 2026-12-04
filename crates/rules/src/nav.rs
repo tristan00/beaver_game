@@ -475,13 +475,14 @@ impl NavGrid {
         let ice=sim.water.ice.as_slice();
         for (i,&d) in depth.iter().enumerate() {self.surface.as_mut_slice()[i]=self.surface_now(i,d,ice[i]);}
         let had_sw = !self.switches.is_empty();
-        if sim.water.switches.is_empty() {
+        let masks = sim.water.blocked_masks();
+        if masks.is_empty() {
             self.switches.clear();
             if had_sw { self.labelled.clear(); }
         } else {
             self.switches.resize(depth.len(), 0);
             self.switches.fill(0);
-            for (&(x, y), &(mask, _)) in &sim.water.switches {
+            for (&(x, y), &mask) in &masks {
                 let i = y * w + x;
                 if i < self.switches.len() { self.switches[i] = mask; }
             }

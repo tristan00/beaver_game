@@ -4273,6 +4273,7 @@ dependencies = [
  "postcard",
  "rules",
  "serde",
+ "serde_json",
  "world",
 ]
 

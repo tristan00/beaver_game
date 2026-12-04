@@ -264,9 +264,18 @@ pub fn needs_work(sim: &SimState, b: BuildingId, upkeep: bool) -> bool {
 pub fn wait_reason(sim: &SimState, p: &Workplace, upkeep: bool) -> Option<crate::jobs::Wait> {
     use crate::jobs::Wait;
     if p.paused { return Some(Wait::Paused); }
-    if let Some(g) = crate::agents::site_waits_on(sim, p) { return Some(Wait::Good(g)); }
     let bd = sim.buildings.building(p.building)?;
+    let repairing = upkeep && (crate::maintenance::needs_mending(sim, bd)
+        || crate::dams::has_work_for(sim, p.building, true) || crate::canals::has_work_for(sim, p.building, true));
+    if !repairing && let Some(g) = crate::agents::site_waits_on(sim, p) { return Some(Wait::Good(g)); }
     let pond = crate::ponds::pond_of_building(sim, p.building);
+    if repairing && crate::maintenance::needs_mending(sim, bd) && !crate::maintenance::mend_ready(sim, p.building) {
+        let spot = Spot::building(p.building);
+        if let Some((good, _)) = crate::supply::needs(sim, spot).into_iter().find(|&(g, _)|
+            crate::supply::missing(sim, spot, g) > EPS && !crate::agents::has_good_source(sim, pond, g)) {
+            return Some(Wait::Good(good));
+        }
+    }
     if bd.dam.is_some() && crate::dams::has_work_for(sim, p.building, upkeep) {
         let mat = crate::dams::material();
         if !crate::agents::has_good_source(sim, pond, mat) { return Some(Wait::Good(mat)); }
@@ -318,7 +327,7 @@ pub fn orders(sim: &SimState, site: BuildingId, ag: &Agent, upkeep: bool) -> Vec
         return out;
     }
     let has_refit = sim.maintenance.jobs.contains_key(&site);
-    if bd.dam.is_some() && !has_refit {
+    if bd.dam.is_some() && (upkeep || !has_refit) {
         if !upkeep {
             if let Some(c) = crate::dams::gate_job(sim, site, &crate::dams::gates_claimed(sim, site, ag.id)) {
                 out.push(Order::Work { cell: Some(c), kind: WorkKind::Gate });
@@ -335,9 +344,9 @@ pub fn orders(sim: &SimState, site: BuildingId, ag: &Agent, upkeep: bool) -> Vec
                 out.push(Order::Carry { good: mat, want: crate::dams::sticks_per_step(), target: c });
             }
         }
-        return out;
+        if !out.is_empty() || !has_refit { return out; }
     }
-    if bd.canal.is_some() && !has_refit {
+    if bd.canal.is_some() && (upkeep || !has_refit) {
         let job = crate::canals::next_job(sim, site, ag.cell, &crate::canals::claimed(sim, site, ag.id), upkeep);
         if let Some((c, true)) = job {
             out.push(Order::Work { cell: Some(c), kind: WorkKind::Gate });
@@ -360,7 +369,7 @@ pub fn orders(sim: &SimState, site: BuildingId, ag: &Agent, upkeep: bool) -> Vec
                 out.push(Order::Work { cell: Some(c), kind: WorkKind::Dig });
             }
         }
-        return out;
+        if !out.is_empty() || !has_refit { return out; }
     }
     if bd.is_complete() && !has_refit { return out; }
     if let Some(progress) = sim.work.place(site).and_then(|p| p.site.as_ref()) {
@@ -398,12 +407,7 @@ pub fn validate_work(sim: &SimState, ag: &mut Agent, on_site: bool, is_mend: boo
                     ag.task = Task::Idle;
                     return false;
                 }
-                ag.task = match crate::dams::next_cell(sim, site, ag.cell, &crate::dams::claimed(sim, site, ag.id), upkeep)
-                    .filter(|&nc| crate::agents::can_reach_beside(sim, Some(ag.id), ag.cell, &[nc]))
-                {
-                    Some(nc) => Task::Work { site, cell: Some(nc), kind: WorkKind::Dam, progress: 0.0 },
-                    None => crate::agents::carry_task(ag.load),
-                };
+                ag.task = crate::agents::carry_task(ag.load);
                 return false;
             }
         }

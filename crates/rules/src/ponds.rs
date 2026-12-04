@@ -1,6 +1,6 @@
 pub use crate::tuning::ponds::*;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::buildings::{BuildingId, Good};
 use crate::colony::{BeaverId, Stage};
@@ -82,6 +82,8 @@ impl PondDirective {
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Ponds {
+    #[serde(skip)]
+    pub rotation_turns: BTreeMap<PondId, u64>,
     pub leaders: BTreeMap<PondId, BeaverId>,
     pub shore_limits: BTreeMap<(PondId, Job), u16>,
     pub auto_assign: BTreeSet<PondId>,
@@ -176,33 +178,50 @@ struct WaterBody {
 fn water_bodies(sim: &SimState) -> Vec<WaterBody> {
     let mut out = Vec::new();
     for b in &sim.buildings.buildings {
-        if let Some(p) = b.dam.as_deref().and_then(|d| d.pond.as_ref()) && !p.flooded.is_empty() {
-            out.push((b.id, p.flooded.clone()));
-        }
-    }
-    for b in &sim.buildings.buildings {
-        if b.kind.is_pond_excavation() && let Some(k) = b.canal.as_deref() {
+        if let Some(d) = b.dam.as_deref() {
+            out.push((b.id, d.pond.as_ref().map_or_else(Vec::new, |p| p.flooded.clone())));
+        } else if b.kind.is_pond_excavation() && let Some(k) = b.canal.as_deref() {
             let flooded = crate::canals::flooded_cells(sim, k);
-            if flooded.len() >= 4 {
-                out.push((b.id, flooded));
-            }
+            out.push((b.id, if flooded.len() >= 4 { flooded } else { Vec::new() }));
         }
     }
+    let owner = |id| {
+        let own = PondId::of_dam(id);
+        let prior = sim.ponds.building_pond_of(id);
+        if sim.ponds.claims.contains_key(&own) { Some(id) }
+        else if sim.ponds.claims.contains_key(&prior) { prior.dam() }
+        else { None }
+    };
+    out.sort_by_key(|(id, _)| (owner(*id).is_none(), *id));
     let mut bodies: Vec<WaterBody> = Vec::new();
     for (dam, cells) in out {
-        let mut body = WaterBody { dam, dams: vec![dam], cells: cells.into_iter().collect() };
-        for i in (0..bodies.len()).rev() {
-            if !body.cells.is_disjoint(&bodies[i].cells) {
-                let other = bodies.remove(i);
-                body.dams.extend(other.dams);
-                body.cells.extend(other.cells);
-            }
+        let cells: HashSet<_> = cells.into_iter().collect();
+        let known = owner(dam);
+        if cells.is_empty() && known.is_none() { continue; }
+        let shared = || bodies.iter().filter_map(|body| {
+            let overlap = cells.intersection(&body.cells).count();
+            (overlap * 2 > cells.len() && overlap * 2 > body.cells.len()).then_some((overlap, body.dam))
+        }).max_by_key(|&(overlap, id)| (overlap, std::cmp::Reverse(id))).map(|(_, id)| id);
+        let root = known.or_else(shared).unwrap_or(dam);
+        if let Some(body) = bodies.iter_mut().find(|body| body.dam == root) {
+            body.dams.push(dam);
+            body.cells.extend(cells);
+        } else {
+            bodies.push(WaterBody { dam: root, dams: vec![dam], cells });
         }
-        body.dam = *body.dams.iter().min_by_key(|&&id| {
-            (!sim.names.ponds.iter().any(|p| p.dam == Some(id) && p.settled()), id)
-        }).expect("water body has a dam");
-        bodies.push(body);
     }
+    let mut territory = HashMap::new();
+    for body in &bodies {
+        let origin = sim.ponds.claims.get(&PondId::of_dam(body.dam)).copied()
+            .or_else(|| sim.buildings.building(body.dam).map(|b| b.pos)).unwrap();
+        for &cell in &body.cells {
+            let candidate = (crate::agents::dist2(cell, origin), body.dam);
+            let assigned = territory.entry(cell).or_insert(candidate);
+            *assigned = (*assigned).min(candidate);
+        }
+    }
+    for body in &mut bodies { body.cells.retain(|c| territory[c].1 == body.dam); }
+    bodies.retain(|body| !body.cells.is_empty() || sim.ponds.claims.contains_key(&PondId::of_dam(body.dam)));
     bodies
 }
 
@@ -433,39 +452,6 @@ fn refresh_leaders(sim: &mut SimState) {
     sim.ponds.leader_aura = auras;
 }
 
-fn merge_ponds(sim: &mut SimState, aliases: &BTreeMap<PondId, PondId>) {
-    for (&from, &to) in aliases {
-        let p = &mut sim.ponds;
-        for owner in p.building_pond.values_mut() { if *owner == from { *owner = to; } }
-        for owner in p.beaver_pond.values_mut().chain(p.pile_owners.values_mut()).chain(p.load_owners.values_mut()) {
-            if *owner == from { *owner = to; }
-        }
-        if let Some(leader) = p.leaders.remove(&from) { p.leaders.entry(to).or_insert(leader); }
-        if let Some(directive) = p.directives.remove(&from) { p.directives.entry(to).or_insert(directive); }
-        if p.auto_assign.remove(&from) { p.auto_assign.insert(to); }
-        for role in Job::by_priority() {
-            if let Some(limit) = p.shore_limits.remove(&(from, role)) { p.shore_limits.entry((to, role)).or_insert(limit); }
-        }
-        p.claims.remove(&from);
-        let delivered: Vec<_> = p.delivered_owners.keys().filter(|key| key.2 == from).copied().collect();
-        for key in delivered {
-            let amount = p.delivered_owners.remove(&key).unwrap();
-            *p.delivered_owners.entry((key.0, key.1, to)).or_default() += amount;
-        }
-        for totals in [&mut sim.buildings.stores.pond_in, &mut sim.buildings.stores.pond_out] {
-            for good in Good::all() {
-                if let Some(amount) = totals.remove(&(from, good)) { *totals.entry((to, good)).or_default() += amount; }
-            }
-        }
-        sim.ledger.merge_pond(from, to);
-        if sim.names.ponds.iter().any(|p| p.dam == to.dam()) {
-            sim.names.ponds.retain(|p| p.dam != from.dam());
-        } else if let Some(name) = sim.names.ponds.iter_mut().find(|p| p.dam == from.dam()) {
-            name.dam = to.dam();
-        }
-    }
-}
-
 pub fn step(sim: &mut SimState) {
     let day = sim.time_days.floor() as i64;
     let key = (day, sim.buildings.buildings.len(), sim.colony.beavers.len());
@@ -481,9 +467,7 @@ pub fn step(sim: &mut SimState) {
     }
     if need_water {
         let bodies = water_bodies(sim);
-        let aliases: BTreeMap<_, _> = bodies.iter().flat_map(|body| body.dams.iter()
-            .filter(|&&id| id != body.dam).map(|&id| (PondId::of_dam(id), PondId::of_dam(body.dam)))).collect();
-        merge_ponds(sim, &aliases);
+        let established: BTreeSet<_> = sim.ponds.claims.keys().copied().collect();
         let mut water = BTreeMap::new();
         let mut flooded = BTreeMap::new();
         let mut dam_pond = BTreeMap::new();
@@ -491,7 +475,7 @@ pub fn step(sim: &mut SimState) {
             let pid = PondId::of_dam(body.dam);
             let area = body.cells.len();
             let (sx, sy) = body.cells.iter().fold((0, 0), |(x, y), c| (x + c.0, y + c.1));
-            let center = (sx / area, sy / area);
+            let center = if area == 0 { sim.ponds.claims[&pid] } else { (sx / area, sy / area) };
             for id in body.dams { dam_pond.insert(id, pid); }
             water.insert(pid, (area, center));
             let origin = sim.buildings.building(BuildingId(pid.0)).map_or(center, |b| b.pos);
@@ -509,8 +493,12 @@ pub fn step(sim: &mut SimState) {
         for b in &sim.buildings.buildings {
             let pid = if let Some(&pid) = dam_pond.get(&b.id) {
                 pid
+            } else if b.dam.is_some() || b.kind.is_pond_excavation() {
+                PondId::NONE
             } else {
-                sim.ponds.pos_pond(b.centre())
+                let prior = sim.ponds.building_pond_of(b.id);
+                let at = sim.ponds.pos_pond(b.centre());
+                if established.contains(&prior) && (at == PondId::NONE || established.contains(&at)) { prior } else { at }
             };
             bld_map.insert(b.id, pid);
         }
@@ -542,6 +530,9 @@ pub fn step(sim: &mut SimState) {
         bev_map.insert(b.id, pid);
     }
     sim.ponds.beaver_pond = bev_map;
+    if sim.ponds.claims.len() == 1 && sim.ponds.auto_assign.remove(&PondId::NONE) {
+        sim.ponds.auto_assign.insert(*sim.ponds.claims.keys().next().unwrap());
+    }
 
     let mut counts: BTreeMap<PondId, usize> = BTreeMap::new();
     for &pid in sim.ponds.beaver_pond.values() {

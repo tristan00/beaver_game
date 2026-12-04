@@ -96,6 +96,8 @@ pub struct Agent {
     pub source: Option<CollectTarget>,
     #[serde(default)] pub queue: VecDeque<Assignment>,
     #[serde(skip)] pub sight: f32,
+    #[serde(skip)] pub watch_days: f32,
+    #[serde(skip)] pub retarget: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -135,7 +137,7 @@ impl Agents {
             move_state: MoveState::None, load: None, path: None, inside: false, stuck_ticks: 0,
             load_ease: 0.0, speed: 1.0, swim_speed: 1.0, trail: Vec::new(), history: VecDeque::new(),
             next_work_probe: 0.0, next_home_probe: 0.0,
-            source: None, queue: VecDeque::new(), sight: 0.0,
+            source: None, queue: VecDeque::new(), sight: 0.0, watch_days: 0.0, retarget: false,
         });
     }
     pub fn assign(&mut self, id: BeaverId, a: Option<Assignment>) -> bool {
@@ -161,6 +163,8 @@ impl Agent {
     pub fn reset_for(&mut self, a: Option<Assignment>) {
         (self.next_work_probe, self.next_home_probe, self.step_frac, self.stuck_ticks) = (0.0, 0.0, 0.0, 0);
         self.assignment = a;
+        self.watch_days = 0.0;
+        self.retarget = false;
         self.path = None;
         self.trail.clear();
         self.move_state = if matches!(a, Some(Assignment::Go(_))) { MoveState::Moving } else { MoveState::None };

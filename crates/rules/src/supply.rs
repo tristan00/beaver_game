@@ -35,8 +35,12 @@ pub fn set_labour(sim: &mut SimState, s: Spot, amount: f32) {
     }
 }
 
+fn repairing(sim: &SimState, s: Spot) -> bool {
+    s.cell.is_none() && sim.buildings.building(s.building).is_some_and(|b| crate::maintenance::needs_mending(sim, b))
+}
+
 pub fn is_site(sim: &SimState, s: Spot) -> bool {
-    s.cell.is_none() && sim.work.place(s.building).is_some_and(|p| p.site.is_some())
+    s.cell.is_none() && !repairing(sim, s) && sim.work.place(s.building).is_some_and(|p| p.site.is_some())
 }
 
 pub fn cells(sim: &SimState, s: Spot) -> Vec<Cell> {
@@ -76,8 +80,8 @@ pub fn needs(sim: &SimState, s: Spot) -> Vec<Amount> {
                 }
             }
         }
-    } else if let Some(site) = sim.work.place(s.building).and_then(|p| p.site.as_ref()) {
-        return site.needed.clone();
+    } else if is_site(sim, s) {
+        return sim.work.place(s.building).unwrap().site.as_ref().unwrap().needed.clone();
     } else if let Some(b) = sim.buildings.building(s.building).filter(|b| crate::maintenance::needs_mending(sim, b)) {
         let (rates, _) = crate::maintenance::mend_rates(b);
         let left = (1.0 - b.condition + crate::maintenance::MEND_MARGIN).min(1.0);
@@ -101,14 +105,14 @@ pub fn fetch_floor(sim: &SimState, s: Spot) -> f32 {
 }
 
 pub fn delivered(sim: &SimState, s: Spot, good: Good) -> f32 {
-    if s.cell.is_none() && let Some(site) = sim.work.place(s.building).and_then(|p| p.site.as_ref()) {
+    if is_site(sim, s) && let Some(site) = sim.work.place(s.building).and_then(|p| p.site.as_ref()) {
         return site.delivered.iter().filter(|a| a.0 == good).map(|a| a.1).sum();
     }
     sim.supplies.at.get(&s).and_then(|v| v.iter().find(|a| a.0 == good)).map_or(0.0, |a| a.1)
 }
 
 pub fn missing(sim: &SimState, s: Spot, good: Good) -> f32 {
-    if s.cell.is_none() && let Some(site) = sim.work.place(s.building).and_then(|p| p.site.as_ref()) {
+    if is_site(sim, s) && let Some(site) = sim.work.place(s.building).and_then(|p| p.site.as_ref()) {
         return site.missing(good);
     }
     needs(sim, s).iter().find(|a| a.0 == good).map_or(0.0, |a| (a.1 - delivered(sim, s, good)).max(0.0))

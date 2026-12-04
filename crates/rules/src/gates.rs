@@ -58,7 +58,58 @@ pub fn finish_gate(g: &mut Gate) {
 }
 pub fn apply_across(sim: &mut SimState, g: Gate, cells: &[Cell]) -> Result<(), SimError> {
     for &cell in cells { apply(sim, &Gate { cell, ..g })?; }
+    sync(sim);
     Ok(())
+}
+
+fn flow_cells(sim: &SimState, building: BuildingId, cell: Cell) -> Vec<Cell> {
+    let Some(k) = crate::canals::canal(sim, building) else { return gate_cells(sim, building, cell) };
+    let route: Vec<_> = k.route().map(|c| c.cell).collect();
+    let (dx, dy) = crate::locks::line_dir(&route, cell);
+    let project = |c: Cell| {
+        let (x, y) = (c.0 as f32 - cell.0 as f32, c.1 as f32 - cell.1 as f32);
+        (x * dx + y * dy, -x * dy + y * dx)
+    };
+    let (lo, hi) = k.cells.iter().map(|c| project(c.cell)).filter(|&(along, _)| along.abs() <= 2.0)
+        .fold((0.0f32, 0.0f32), |(lo, hi), (_, across)| (lo.min(across), hi.max(across)));
+    let (lo, hi) = (lo - 1.0, hi + 1.0);
+    let reach = lo.abs().max(hi.abs()).ceil() as usize + 1;
+    let half = (dx.abs() + dy.abs()) * 0.5 + 1e-3;
+    (cell.1.saturating_sub(reach)..=(cell.1 + reach).min(sim.world.size - 1))
+        .flat_map(|y| (cell.0.saturating_sub(reach)..=(cell.0 + reach).min(sim.world.size - 1)).map(move |x| (x, y)))
+        .filter(|&c| { let (along, across) = project(c); along.abs() <= half && across >= lo && across <= hi }).collect()
+}
+
+pub fn sync(sim: &mut SimState) {
+    let mut faces = std::collections::BTreeMap::<(Cell, Cell), (f32, bool, f32)>::new();
+    for b in &sim.buildings.buildings {
+        for g in b.gates().iter().filter(|g| g.built) {
+            let (mask, crest, blocked, aperture) = match g.setting {
+                GateSetting::Direct(mask) => (mask, g.top, true, 0.0),
+                _ => (crate::water::SWITCH_ALL, g.sill(), g.lock != LockState::Built && g.setting != GateSetting::Open, 1.0),
+            };
+            for cell in flow_cells(sim, b.id, g.cell) {
+                for (bit, dx, dy) in [(crate::water::SWITCH_N, 0isize, -1isize), (crate::water::SWITCH_E, 1, 0), (crate::water::SWITCH_S, 0, 1), (crate::water::SWITCH_W, -1, 0)] {
+                    if mask & bit == 0 { continue; }
+                    let (x, y) = (cell.0 as isize + dx, cell.1 as isize + dy);
+                    if x < 0 || y < 0 || x as usize >= sim.world.size || y as usize >= sim.world.size { continue; }
+                    let other = (x as usize, y as usize);
+                    let face = faces.entry((cell.min(other), cell.max(other))).or_insert((crest, blocked, aperture));
+                    face.0 = face.0.max(crest);
+                    face.1 |= blocked;
+                    face.2 = face.2.min(aperture);
+                }
+            }
+        }
+    }
+    sim.water.set_gate_faces(faces);
+}
+
+pub fn restore(sim: &mut SimState) {
+    let gates: Vec<_> = sim.buildings.buildings.iter().flat_map(|b| b.gates().iter().filter(|g| g.built)
+        .flat_map(|g| gate_cells(sim, b.id, g.cell).into_iter().map(move |cell| Gate { cell, ..*g }))).collect();
+    for g in gates { let _ = apply(sim, &g); }
+    sync(sim);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -110,18 +161,10 @@ impl Gate {
     }
 }
 
-pub fn apply(sim: &mut SimState, g: &Gate) -> Result<(), SimError> {
+fn apply(sim: &mut SimState, g: &Gate) -> Result<(), SimError> {
     if !g.built { return Ok(()); }
-    match g.setting {
-        GateSetting::Direct(mask) => {
-            sim.water.set_gate(g.cell, 0.0).map_err(|e| invalid(e.to_string()))?;
-            sim.water.set_switch(g.cell, mask, g.top).map_err(|e| invalid(e.to_string()))
-        }
-        _ => {
-            sim.water.clear_switch(g.cell).map_err(|e| invalid(e.to_string()))?;
-            sim.water.set_gate(g.cell, (g.sill() - ground(sim, g.cell)).max(0.0)).map_err(|e| invalid(e.to_string()))
-        }
-    }
+    sim.water.clear_switch(g.cell).map_err(|e| invalid(e.to_string()))?;
+    sim.water.set_gate(g.cell, 0.0).map_err(|e| invalid(e.to_string()))
 }
 
 pub fn request(g: &mut Gate, setting: GateSetting) -> Result<(), SimError> {
@@ -191,6 +234,13 @@ pub fn work(sim: &mut SimState, building: BuildingId, cell: Cell, amount: f32) -
 
 pub fn gate_of(sim: &SimState, building: BuildingId, cell: Cell) -> Option<Gate> {
     sim.buildings.building(building)?.gates().iter().find(|g| g.cell == cell).copied()
+}
+
+pub fn drop_at(sim: &SimState, building: BuildingId, level: f32) -> Option<f32> {
+    let b = sim.buildings.building(building)?;
+    let tail = if let Some(d) = b.dam.as_deref() { crate::dams::downstream_level(sim, d) }
+        else { b.canal.as_deref().and_then(|k| crate::canals::downstream_level(sim, k)) }?;
+    Some((level - tail).max(0.0))
 }
 
 pub fn set_gate(sim: &mut SimState, building: BuildingId, cell: Cell, setting: GateSetting) -> Result<(), SimError> {

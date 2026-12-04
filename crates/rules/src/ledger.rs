@@ -70,26 +70,6 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    pub(crate) fn merge_pond(&mut self, from: PondId, to: PondId) {
-        if let Some(open) = &mut self.open {
-            for totals in [&mut open.pond_in, &mut open.pond_out] {
-                for good in Good::all() {
-                    if let Some(amount) = totals.remove(&(from, good)) { *totals.entry((to, good)).or_default() += amount; }
-                }
-            }
-        }
-        for day in &mut self.colony {
-            if let Some(old) = day.ponds.remove(&from) {
-                let pond = day.ponds.entry(to).or_default();
-                for good in Good::all() {
-                    pond.produced[good] += old.produced[good];
-                    pond.consumed[good] += old.consumed[good];
-                    pond.stock[good] += old.stock[good];
-                }
-            }
-        }
-    }
-
     pub fn closes_day(&self, time_days: f64) -> bool {
         let today = time_days.max(0.0).floor() as u64;
         self.open.as_ref().is_some_and(|o| today > o.day)

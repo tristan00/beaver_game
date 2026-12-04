@@ -245,8 +245,8 @@ fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Buildin
     });
     for other in s.buildings.buildings.iter().filter(|o| o.is_complete() && o.kind.docks_rafts()
         && sim::ponds::pond_of_building(s, o.id) != pid) {
-        let on = sim::raft_landing::route_authorized(s, id, other.id);
-        let status = if !on { "Establish" } else if !sim::raft_landing::route_operational(s, id, other.id) {
+        let connected = sim::raft_landing::route_operational(s, id, other.id);
+        let status = if !connected {
             "Blocked"
         } else if sim::raft_landing::route_staffed(s, id) || sim::raft_landing::route_staffed(s, other.id) {
             "Operating"
@@ -254,10 +254,7 @@ fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Buildin
         u.row(7.0, |r| {
             r.text(format!("{} · landing {}", sim::ponds::pond_label(s, sim::ponds::pond_of_building(s, other.id)), other.id.0), 11.0, INK);
             r.spacer();
-            r.small_button(Some(Icon::Raft), Some(status),
-                Some(HudAction::Cmd(sim::Command::SetRaftRoute { a: id, b: other.id, on: !on })),
-                Tip::name(if on { "Remove raft route" } else { "Establish raft route" }),
-                if on { Small::On } else { Small::Idle });
+            r.text(status, 11.0, if connected { GOOD } else { WARN });
         });
     }
     for rf in &rafts {

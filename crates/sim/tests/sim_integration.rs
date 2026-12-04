@@ -686,6 +686,126 @@ fn test_pond(s: &mut SimState, y: usize, flooded: Vec<(usize, usize)>) -> sim::p
 }
 
 #[test]
+fn hydraulic_controls_seal_straight_diagonal_and_widened_canals() {
+    use sim::gates::{Gate, GateSetting, LockState};
+    for diagonal in [false, true] {
+        for kind in ["gate", "lock", "switch"] {
+            let mut s = small_valley_sim();
+            let n = s.world.size;
+            let source = (3, 8);
+            for (i, z) in s.height.as_mut_slice().iter_mut().enumerate() { *z = 5.0 + (n - i / n) as f32 * 0.001; }
+            *s.height.get_mut(source.0, source.1).unwrap() = 4.0;
+            s.water.env.set_all_borders(env::BorderCondition::Closed);
+            s.fog.reveal_all();
+            s.resources.keep(|_| false);
+            s.resources.boulders.clear();
+            s.water.env.water.h.fill(0.0);
+            s.water.env.water.h[source.1 * n + source.0] = 0.6;
+            s.water.refresh(&s.height);
+            let drawn: Vec<_> = if diagonal {
+                std::iter::once(source).chain((1..=12).flat_map(|i| [(3 + i, 8 + i - 1), (3 + i, 8 + i)])).collect()
+            } else { (3..=17).map(|x| (x, 8)).collect() };
+            let canal = sim::canals::place(&mut s, &drawn).unwrap();
+            let route: Vec<_> = sim::canals::canal(&s, canal).unwrap().route().map(|c| c.cell).collect();
+            let anchor = route[route.len() / 2];
+            let floor = sim::canals::canal(&s, canal).unwrap().cells.iter().find(|c| c.cell == anchor).unwrap().target;
+            let mut gate = Gate::new(anchor, floor, 5.5);
+            gate.built = true;
+            gate.lock = if kind == "lock" { LockState::Built } else { LockState::None };
+            gate.switch = kind == "switch";
+            if gate.switch { gate.setting = GateSetting::Direct(sim::water::SWITCH_ALL); }
+            sim::canals::canal_mut(&mut s, canal).unwrap().gates.push(gate);
+            sim::gates::restore(&mut s);
+            for widened in [false, true] {
+                let before = sim::canals::canal(&s, canal).unwrap().cells.len();
+                if widened {
+                    sim::canals::grow(&mut s, canal, sim::CanalGrowth::Widen, &[]).unwrap();
+                    assert!(sim::canals::canal(&s, canal).unwrap().cells.len() > before);
+                }
+                let cells = sim::canals::canal(&s, canal).unwrap().cells.clone();
+                for c in &cells {
+                    let cut = s.height.get(c.cell.0, c.cell.1).unwrap() - c.target;
+                    if cut > 0.0 { s.water.dig_canal(&mut s.height, &[c.cell], cut, true).unwrap(); }
+                }
+                for c in &mut sim::canals::canal_mut(&mut s, canal).unwrap().cells { c.done = true; }
+                if diagonal {
+                    for c in [(anchor.0 - 1, anchor.1 + 1), (anchor.0 + 1, anchor.1 - 1)] {
+                        let cut = (s.height.get(c.0, c.1).unwrap() - floor - 0.1).max(0.0);
+                        if cut > 0.0 { s.water.dig_canal(&mut s.height, &[c], cut, false).unwrap(); }
+                    }
+                }
+                let head = floor + 0.5;
+                let direction = if diagonal { (1.0, 1.0) } else { (1.0, 0.0) };
+                let settings = if kind == "switch" {
+                    vec![(GateSetting::Direct(sim::water::SWITCH_ALL), false), (GateSetting::Direct(0), true),
+                        (GateSetting::Direct(sim::water::SWITCH_E), false), (GateSetting::Direct(sim::water::SWITCH_ALL), false)]
+                } else {
+                    vec![(GateSetting::Shut, false), (GateSetting::Open, true),
+                        (GateSetting::Level(floor + 0.8), false), (GateSetting::Level(floor + 0.1), true), (GateSetting::Shut, false)]
+                };
+                for (setting, open) in settings {
+                    let g = &mut sim::canals::canal_mut(&mut s, canal).unwrap().gates[0];
+                    g.pending = Some(setting);
+                    sim::canals::turn_gate(&mut s, canal, anchor).unwrap();
+                    if widened {
+                        let tmp = std::env::temp_dir().join("beaver_widened_control.sav");
+                        save::save(&s, "widened_control", &tmp).unwrap();
+                        s = save::load(&tmp).unwrap().1;
+                        std::fs::remove_file(tmp).unwrap();
+                        s.water.env.set_all_borders(env::BorderCondition::Closed);
+                    }
+                    assert_eq!(sim::canals::canal(&s, canal).unwrap().gates[0].cell, anchor);
+                    s.water.env.water.h.fill(0.0);
+                    s.water.env.water.qx.fill(0.0);
+                    s.water.env.water.qy.fill(0.0);
+                    for c in &cells {
+                        let along = (c.cell.0 as f32 - anchor.0 as f32) * direction.0 + (c.cell.1 as f32 - anchor.1 as f32) * direction.1;
+                        if along < -2.0 {
+                            let i = c.cell.1 * n + c.cell.0;
+                            s.water.env.water.h[i] = (head - s.water.env.strata.z[i]).max(0.0);
+                        }
+                    }
+                    s.water.env.water.step(&s.water.env.strata, &s.water.env.climate.ice_m, 1.0, 60.0);
+                    let downstream: f32 = cells.iter().filter(|c| (c.cell.0 as f32 - anchor.0 as f32) * direction.0
+                        + (c.cell.1 as f32 - anchor.1 as f32) * direction.1 > 2.0)
+                        .map(|c| s.water.env.water.h[c.cell.1 * n + c.cell.0]).sum();
+                    if open { assert!(downstream > 0.01, "{kind} diagonal={diagonal} widened={widened}: open passage blocked ({downstream})"); }
+                    else { assert!(downstream < 1e-4, "{kind} diagonal={diagonal} widened={widened} setting={setting:?}: closed passage leaked ({downstream})"); }
+                }
+            }
+            s.apply(Command::RemoveGate { building: canal, cell: anchor }).unwrap();
+            assert!(!s.water.face_blocked(anchor, (anchor.0 + 1, anchor.1)));
+            assert!(s.water.env.water.fx_ctrl[anchor.1 * (n - 1) + anchor.0].crest_z < floor);
+        }
+    }
+}
+
+#[test]
+fn gate_level_drop_matches_downstream_water_independent_of_sea_level() {
+    let mut s = small_valley_sim();
+    let pond = test_pond(&mut s, 20, (14..=19).map(|y| (20, y)).collect());
+    let id = pond.dam().unwrap();
+    let dam = sim::dams::dam(&s, id).unwrap();
+    let tail = sim::dams::downstream_level(&s, dam).unwrap();
+    let level = dam.pond.as_ref().unwrap().level;
+    assert_eq!(sim::gates::drop_at(&s, id, level), sim::dams::drop(&s, dam));
+    let gate = sim::gates::Gate::new((20, 20), tail - 0.5, tail + 2.0);
+    let sill = gate.sill_of(sim::GateSetting::Level(tail + 0.8));
+    for altitude in [0.0, 345.0, 1800.0] {
+        s.world.sea_level_m = altitude;
+        assert!((sim::gates::drop_at(&s, id, sill).unwrap() - 0.8).abs() < 1e-4);
+        assert_eq!(sim::gates::drop_at(&s, id, gate.floor), Some(0.0));
+    }
+    let route: Vec<_> = (20..=24).map(|x| (x, 12)).collect();
+    let canal = sim::canals::place(&mut s, &route).unwrap();
+    *s.water.depth.get_mut(24, 12).unwrap() = 0.5;
+    let tail = sim::gates::surface(&s, (24, 12));
+    sim::canals::canal_mut(&mut s, canal).unwrap().status = Some(sim::canals::CanalStatus { source_level: tail + 0.8, ..Default::default() });
+    assert_eq!(sim::gates::drop_at(&s, canal, tail + 0.8), sim::canals::end_drop(&s, sim::canals::canal(&s, canal).unwrap()));
+    assert!((sim::gates::drop_at(&s, canal, tail + 0.8).unwrap() - 0.8).abs() < 1e-4);
+}
+
+#[test]
 fn economy_first_dam_keeps_founders_connected_to_starting_stock() {
     let mut s = small_valley_sim();
     s.resources.keep(|_| false);
@@ -721,7 +841,43 @@ fn economy_first_dam_keeps_founders_connected_to_starting_stock() {
 }
 
 #[test]
-fn dams_sharing_water_merge_existing_communities_and_keep_the_original_name() {
+fn auto_assign_moves_from_no_pond_to_only_the_first_pond() {
+    use sim::ponds::PondId;
+    for enabled in [false, true] {
+        let mut s = small_valley_sim();
+        s.apply(Command::SetAutoAssign { pond: PondId::NONE, on: enabled }).unwrap();
+        let tmp = std::env::temp_dir().join("beaver_initial_auto_assign.sav");
+        save::save(&s, "auto_assign", &tmp).unwrap();
+        let (_, restored) = save::load(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        s = restored;
+        assert_eq!(sim::ponds::auto_assign(&s, PondId::NONE), enabled);
+        let first = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
+        sim::ponds::step(&mut s);
+        assert_eq!(sim::ponds::auto_assign(&s, first), enabled);
+        assert!(!sim::ponds::auto_assign(&s, PondId::NONE));
+        save::save(&s, "auto_assign", &tmp).unwrap();
+        let (_, restored) = save::load(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        assert_eq!(sim::ponds::auto_assign(&restored, first), enabled);
+        assert!(!sim::ponds::auto_assign(&restored, PondId::NONE));
+        let second = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
+        sim::ponds::step(&mut s);
+        assert_eq!(sim::ponds::auto_assign(&s, first), enabled);
+        assert!(!sim::ponds::auto_assign(&s, second));
+        s.apply(Command::SetAutoAssign { pond: first, on: false }).unwrap();
+        sim::ponds::invalidate(&mut s);
+        sim::ponds::step(&mut s);
+        assert!(!sim::ponds::auto_assign(&s, first));
+        save::save(&s, "auto_assign", &tmp).unwrap();
+        let (_, restored) = save::load(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        assert!(restored.ponds.auto_assign.is_empty());
+    }
+}
+
+#[test]
+fn established_ponds_keep_ownership_when_water_overlaps_and_separates() {
     use sim::buildings::Good;
     let mut s = small_valley_sim();
     s.time_days = 130.0;
@@ -737,40 +893,93 @@ fn dams_sharing_water_merge_existing_communities_and_keep_the_original_name() {
     sim::agents::place_beavers(&mut s);
     sim::ponds::step(&mut s);
     sim::names::step(&mut s);
-    let original_name = sim::ponds::pond_name(&s, first);
-    let leader = s.ponds.leaders[&first];
+    let names = [sim::ponds::pond_name(&s, first), sim::ponds::pond_name(&s, second)];
+    let leaders = s.ponds.leaders.clone();
     let food = Good::food();
     s.buildings.stores.put_at(local, food, 5.0).unwrap();
     s.buildings.stores.put_at(remote, food, 10.0).unwrap();
-    assert_eq!(sim::ponds::list(&s).len(), 2);
-    assert!(sim::ponds::directives_unlocked(&s));
-    assert_eq!(sim::ponds::pond_of_building(&s, remote), second);
-
-    let dam = s.buildings.buildings.iter_mut().find(|b| b.id == second.dam().unwrap()).unwrap();
-    dam.dam.as_mut().unwrap().pond.as_mut().unwrap().flooded = (7..=15).map(|y| (20, y)).collect();
-    sim::ponds::invalidate(&mut s);
+    sim::ponds::set_directive(&mut s, first, sim::PondDirective::Balanced).unwrap();
+    let timber = sim::PondDirective::Supply(Good::of("Sticks"));
+    sim::ponds::set_directive(&mut s, second, timber).unwrap();
+    sim::ponds::set_auto_assign(&mut s, second, true);
+    sim::ponds::set_shore_limit(&mut s, second, sim::jobs::Job::of("Builder"), Some(12));
+    let third = test_pond(&mut s, 20, (16..=23).map(|y| (20, y)).collect());
     sim::ponds::step(&mut s);
-    sim::names::step(&mut s);
+    s.buildings.buildings.iter_mut().find(|b| b.id == third.dam().unwrap()).unwrap()
+        .dam.as_mut().unwrap().pond.as_mut().unwrap().flooded = (7..=33).map(|y| (20, y)).collect();
+    for flooded in [(7..=33).map(|y| (20, y)).collect(), Vec::new(), (26..=33).map(|y| (20, y)).collect()] {
+        s.buildings.buildings.iter_mut().find(|b| b.id == second.dam().unwrap()).unwrap()
+            .dam.as_mut().unwrap().pond.as_mut().unwrap().flooded = flooded;
+        sim::ponds::invalidate(&mut s);
+        sim::ponds::step(&mut s);
+        sim::names::name_ponds(&mut s);
+        let bytes = postcard::to_stdvec(&s).unwrap();
+        s = postcard::from_bytes(&bytes).unwrap();
+        sim::ponds::step(&mut s);
+        sim::names::name_ponds(&mut s);
+        assert_eq!(sim::ponds::list(&s).len(), 3);
+        assert_eq!(sim::ponds::pond_of_building(&s, third.dam().unwrap()), third);
+        for (pond, name) in [first, second].into_iter().zip(&names) {
+            assert_eq!(sim::ponds::pond_name(&s, pond), *name);
+            assert_eq!(s.ponds.leaders.get(&pond), leaders.get(&pond));
+        }
+        assert_eq!(sim::ponds::pond_of_building(&s, home), first);
+        assert_eq!(sim::ponds::pond_of_building(&s, other_home), second);
+        assert_eq!(sim::ponds::pond_of_building(&s, remote), second);
+        assert_eq!(sim::ponds::pond_of_building(&s, second.dam().unwrap()), second);
+        assert_eq!(sim::ponds::pond_stock(&s, first, food).0, 5.0);
+        assert_eq!(sim::ponds::pond_stock(&s, second, food).0, 10.0);
+        assert_eq!(sim::ponds::directive(&s, first), sim::PondDirective::Balanced);
+        assert_eq!(sim::ponds::directive(&s, second), timber);
+        assert!(sim::ponds::auto_assign(&s, second));
+        assert_eq!(sim::ponds::shore_limit(&s, second, sim::jobs::Job::of("Builder")), Some(12));
+        for a in [first, second, third] {
+            for b in [first, second, third].into_iter().filter(|&b| b != a) {
+                assert!(sim::ponds::pond_water_cells(&s, a).unwrap().is_disjoint(sim::ponds::pond_water_cells(&s, b).unwrap()));
+            }
+        }
+    }
+}
 
-    let ponds = sim::ponds::list(&s);
-    assert_eq!(ponds.len(), 1);
-    assert_eq!(ponds[0].id, first);
-    assert_eq!(ponds[0].name, original_name);
-    assert_eq!(ponds[0].water_cells, 9);
-    assert_eq!(ponds[0].population, s.colony.beavers.len());
-    assert_eq!(ponds[0].leader, Some(leader));
-    assert!(!sim::ponds::directives_unlocked(&s));
-    assert_eq!(sim::ponds::pond_of_building(&s, second.dam().unwrap()), first);
-    assert_eq!(sim::ponds::pond_of_building(&s, other_home), first);
-    assert_eq!(sim::ponds::pond_of_building(&s, remote), first);
-    assert_eq!(sim::ponds::pond_stock(&s, first, food).0, 15.0);
-    assert_eq!(sim::names::pond_name(&s, second.dam().unwrap()), Some(original_name.as_str()));
-    assert_eq!(sim::names::pond_name(&s, home), None);
-    assert_eq!(s.names.ponds.iter().filter(|p| p.dam.is_some()).count(), 1);
-    sim::ponds::invalidate(&mut s);
+#[test]
+fn additional_dams_keep_one_pond_through_water_changes_and_reload() {
+    let mut s = small_valley_sim();
+    let first = test_pond(&mut s, 10, (7..=14).map(|y| (20, y)).collect());
+    sim::ponds::step(&mut s);
+    sim::names::name_ponds(&mut s);
+    let name = sim::ponds::pond_name(&s, first);
+    let second = test_pond(&mut s, 13, (7..=15).map(|y| (20, y)).collect());
     sim::ponds::step(&mut s);
     assert_eq!(sim::ponds::list(&s).len(), 1);
-    assert_eq!(sim::ponds::pond_stock(&s, first, food).0, 15.0);
+    assert_eq!(sim::ponds::pond_water_cells(&s, first).unwrap().len(), 9);
+    for flooded in [Vec::new(), (26..=33).map(|y| (20, y)).collect(), (7..=15).map(|y| (20, y)).collect()] {
+        s.buildings.buildings.iter_mut().find(|b| b.id == second.dam().unwrap()).unwrap()
+            .dam.as_mut().unwrap().pond.as_mut().unwrap().flooded = flooded;
+        let bytes = postcard::to_stdvec(&s).unwrap();
+        s = postcard::from_bytes(&bytes).unwrap();
+        sim::ponds::step(&mut s);
+        sim::names::name_ponds(&mut s);
+        assert_eq!(sim::ponds::list(&s).len(), 1);
+        assert_eq!(sim::ponds::pond_of_building(&s, second.dam().unwrap()), first);
+        assert_eq!(sim::ponds::pond_name(&s, first), name);
+        assert_eq!(s.names.ponds.iter().filter(|p| p.dam.is_some()).count(), 1);
+    }
+}
+
+#[test]
+fn new_dam_with_minor_overlap_forms_its_own_pond() {
+    let mut s = small_valley_sim();
+    let first = test_pond(&mut s, 10, (7..=20).map(|y| (20, y)).collect());
+    sim::ponds::step(&mut s);
+    let second = test_pond(&mut s, 30, (20..=33).map(|y| (20, y)).collect());
+    sim::ponds::step(&mut s);
+    assert_eq!(sim::ponds::list(&s).len(), 2);
+    assert_eq!(sim::ponds::pond_of_building(&s, first.dam().unwrap()), first);
+    assert_eq!(sim::ponds::pond_of_building(&s, second.dam().unwrap()), second);
+    let a = sim::ponds::pond_water_cells(&s, first).unwrap();
+    let b = sim::ponds::pond_water_cells(&s, second).unwrap();
+    assert!(a.is_disjoint(b));
+    assert_eq!(a.len() + b.len(), 27);
 }
 
 #[test]
@@ -813,7 +1022,7 @@ fn economy_separate_ponds_keep_separate_stock_and_account_for_unusable_food() {
 }
 
 #[test]
-fn economy_raft_route_requires_authorization_and_survives_save_and_interruption() {
+fn economy_raft_route_establishes_automatically_and_survives_save_and_interruption() {
     let mut s = small_valley_sim();
     s.resources.keep(|_| false);
     s.time_days = 130.0;
@@ -829,8 +1038,19 @@ fn economy_raft_route_requires_authorization_and_survives_save_and_interruption(
     for y in 5..36 { *s.water.depth.get_mut(20, y).unwrap() = 0.5; }
     sim::agents::place_beavers(&mut s);
     sim::ponds::step(&mut s);
+    s.buildings.buildings.iter_mut().find(|x| x.id == b).unwrap().status = sim::buildings::Status::Site;
+    sim::raft_landing::step(&mut s);
+    assert!(!sim::raft_landing::route_established(&s, a, b));
+    s.buildings.buildings.iter_mut().find(|x| x.id == b).unwrap().status = sim::buildings::Status::Complete;
+    s.water.set_switch((20, 20), sim::water::SWITCH_ALL, 10.0).unwrap();
+    sim::raft_landing::step(&mut s);
+    assert!(!sim::raft_landing::route_established(&s, a, b));
+    s.water.clear_switch((20, 20)).unwrap();
     sim::raft_landing::step(&mut s);
     assert!(sim::raft_landing::joined(&s, a, b));
+    assert!(sim::raft_landing::route_established(&s, a, b));
+    assert!(sim::raft_landing::route_established(&s, b, a));
+    assert!(!sim::raft_landing::route_operational(&s, a, a));
     let sticks = sim::buildings::Good::of("Sticks");
     s.buildings.stores.put_at(a, sticks, 42.0).unwrap();
     let project = test_building(&mut s, BuildingKind::of("StickPile"), (19, 30));
@@ -845,8 +1065,6 @@ fn economy_raft_route_requires_authorization_and_survives_save_and_interruption(
     s.agents.by_id.get_mut(&worker).unwrap().cell = raft.cell;
     sim::jobs::place_by_hand(&mut s, b, 0, worker).unwrap();
     s.apply(Command::SetBalance { building: b, on: true }).unwrap();
-    assert_eq!(sim::stock::raft_balance_move(&s, b), None);
-    s.apply(Command::SetRaftRoute { a, b, on: true }).unwrap();
     assert_eq!(sim::stock::raft_balance_move(&s, b), Some((a, b, sticks)));
     let source_project = test_building(&mut s, BuildingKind::of("StickPile"), (19, 10));
     sim::ponds::step(&mut s);
@@ -881,9 +1099,9 @@ fn economy_raft_route_requires_authorization_and_survives_save_and_interruption(
     sim::raft_landing::step(&mut s);
     assert!(!sim::raft_landing::route_operational(&s, a, b));
     assert_eq!(sim::stock::raft_balance_move(&s, b), None);
-    let held_at = s.agents.get(worker).unwrap().cell;
-    for _ in 0..16 { advance(&mut s); }
-    assert_eq!(s.agents.get(worker).unwrap().cell, held_at);
+    advance(&mut s);
+    assert!(!matches!(s.agents.get(worker).unwrap().task, sim::agents::Task::Raft { .. }));
+    assert!(s.fleet.rafts.iter().all(|r| r.hauler != Some(worker)));
     assert_eq!(s.agents.get(worker).unwrap().load, Some(loaded));
     assert_eq!(sim::stock::totals(&s, Some(source), sticks).in_transit, loaded.amount);
     assert_eq!(sim::stock::totals(&s, Some(destination), sticks).in_transit, 0.0);
@@ -908,9 +1126,9 @@ fn economy_raft_route_requires_authorization_and_survives_save_and_interruption(
     save::save(&s, "route_test", &tmp).unwrap();
     let (_, mut restored) = save::load(&tmp).unwrap();
     std::fs::remove_file(&tmp).unwrap();
-    assert!(sim::raft_landing::route_authorized(&restored, b, a));
-    restored.apply(Command::SetRaftRoute { a: b, b: a, on: false }).unwrap();
-    assert!(!sim::raft_landing::route_authorized(&restored, a, b));
+    assert!(sim::raft_landing::route_established(&restored, b, a));
+    sim::raft_landing::step(&mut restored);
+    assert!(sim::raft_landing::route_established(&restored, a, b));
 }
 
 
@@ -989,6 +1207,771 @@ fn no_directive_fills_lowest_staffed_role_without_moving_workers() {
     assert_eq!(sim::jobs::jobs_board_pond(&s, Some(pond)).into_iter().find(|row| row.role == least).unwrap().filled, 1);
 }
 
+fn directive_rotation_sim(workers: usize) -> (SimState, sim::ponds::PondId) {
+    let mut s = small_valley_sim();
+    while s.colony.beavers.len() < workers { s.colony.spawn_founders(&[(14, 9)]); }
+    s.colony.beavers.truncate(workers);
+    s.time_days = 130.0;
+    s.resources.keep(|_| false);
+    let pond = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
+    let second = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
+    let home = test_building(&mut s, BuildingKind::home(), (14, 9));
+    for b in &mut s.colony.beavers { b.lodge = Some(home); }
+    settle_second_pond(&mut s, second, (14, 29));
+    (s, pond)
+}
+
+#[test]
+fn directives_rotate_small_workforces_by_weight_and_keep_large_allocations_stable() {
+    use sim::jobs::Job;
+    let roles = ["Builder", "Forager", "Feller", "MudDigger", "Mender"].map(Job::of);
+    for workers in [1, 2, 5, 8] {
+        for config in &sim::content::content().directives {
+            let (mut s, pond) = directive_rotation_sim(workers);
+            sim::ponds::set_directive(&mut s, pond, sim::PondDirective::from_config(config)).unwrap();
+            sim::pond_ai::step_pond(&mut s, pond);
+            let rounds: u32 = roles.iter().map(|role| config.jobs[role]).sum();
+            let mut total = [0usize; 5];
+            let mut stable = None;
+            for _ in 0..rounds {
+                let plan = sim::jobs::staffing_plan(&s, pond);
+                let targets: Vec<_> = roles.iter().map(|role| plan.iter().find(|r| r.role == *role).unwrap().target).collect();
+                assert_eq!(targets.iter().sum::<usize>(), workers, "{}", config.name);
+                assert!(plan.iter().all(|r| r.current == r.target), "{}", config.name);
+                s.time_days += 2.0;
+                sim::pond_ai::step_pond(&mut s, pond);
+                assert_eq!(targets, roles.iter().map(|role| sim::jobs::staffing_plan(&s, pond).iter().find(|r| r.role == *role).unwrap().target).collect::<Vec<_>>());
+                if workers >= roles.len() {
+                    assert!(targets.iter().all(|&n| n > 0));
+                    if let Some(prior) = &stable { assert_eq!(prior, &targets); }
+                    stable = Some(targets.clone());
+                }
+                for (i, target) in targets.into_iter().enumerate() { total[i] += target; }
+                let ready: Vec<_> = s.colony.beavers.iter().filter(|b| sim::ponds::pond_of_beaver(&s, b.id) == pond).map(|b| b.id).collect();
+                for who in ready { sim::jobs::rotate_worker(&mut s, who); }
+            }
+            if workers < roles.len() {
+                for (role, total) in roles.into_iter().zip(total) {
+                    assert_eq!(total, workers * config.jobs[&role] as usize, "{} {role:?}", config.name);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotation_keeps_carried_goods_and_stops_with_no_directive() {
+    let (mut s, pond) = directive_rotation_sim(2);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let who = s.colony.beavers.iter().find(|b| sim::jobs::role_of(&s, b.id) == Some(sim::jobs::Job::of("Builder"))).unwrap().id;
+    let load = sim::agents::Load::new(sim::buildings::Good::of("Sticks"), 2.0, true);
+    s.agents.by_id.get_mut(&who).unwrap().load = Some(load);
+    s.time_days += 1.0;
+    sim::pond_ai::step_pond(&mut s, pond);
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+    assert_eq!(s.agents.get(who).unwrap().load.unwrap().amount, 2.0);
+    s.agents.by_id.get_mut(&who).unwrap().load = None;
+    sim::jobs::rotate_worker(&mut s, who);
+    assert_ne!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::None).unwrap();
+    let before: Vec<_> = s.colony.beavers.iter().map(|b| sim::jobs::role_of(&s, b.id)).collect();
+    s.time_days += 1.0;
+    sim::pond_ai::step_pond(&mut s, pond);
+    assert_eq!(before, s.colony.beavers.iter().map(|b| sim::jobs::role_of(&s, b.id)).collect::<Vec<_>>());
+}
+
+#[test]
+fn rotation_continues_the_same_building_after_delivering_materials() {
+    use sim::agents::{Assignment, Dest, Load, Task};
+    use sim::buildings::Good;
+    let (mut s, pond) = directive_rotation_sim(2);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let who = s.colony.beavers[0].id;
+    let site = test_building(&mut s, BuildingKind::of("FoodCache"), (14, 13));
+    s.buildings.buildings.iter_mut().find(|b| b.id == site).unwrap().status = sim::buildings::Status::Site;
+    let good = Good::of("Sticks");
+    s.work.start_site(site, &[(good, 2.0)], 10.0).unwrap();
+    sim::ponds::step(&mut s);
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.assignment = Some(Assignment::Build(Some(site)));
+    ag.load = Some(Load::new(good, 2.0, true));
+    ag.task = Task::Move { from: None, to: Dest::Work(sim::supply::Spot::building(site)), good, haul: false };
+    ag.cell = (13, 13);
+    s.time_days = 140.25;
+    sim::pond_ai::step_pond(&mut s, pond);
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert!(s.agents.get(who).unwrap().load.is_none());
+    assert_eq!(s.agents.get(who).unwrap().assignment, Some(Assignment::Build(Some(site))));
+    assert_eq!(sim::supply::missing(&s, sim::supply::Spot::building(site), good), 0.0);
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert!(matches!(s.agents.get(who).unwrap().task, Task::Work { site: target, .. } if target == site));
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+    assert_eq!(s.time_days, 140.25);
+}
+
+#[test]
+fn gathering_rotates_on_a_new_resource_target_but_keeps_the_current_one() {
+    use sim::agents::{Assignment, CollectTarget, Task};
+    use sim::resources::ResourceKind;
+    for active in [false, true] {
+        let (mut s, pond) = directive_rotation_sim(2);
+        s.water.depth.as_mut_slice().fill(0.0);
+        s.water.ice.as_mut_slice().fill(0.0);
+        sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+        sim::pond_ai::step_pond(&mut s, pond);
+        if !active { sim::ponds::set_directive(&mut s, pond, sim::PondDirective::None).unwrap(); }
+        let who = s.colony.beavers[1].id;
+        s.colony.beavers[0].resting = true;
+        let kind = ResourceKind::food_plant(false);
+        let first = s.resources.add(kind, (15, 13), 4.0);
+        let second = s.resources.add(kind, (16, 13), 4.0);
+        let ag = s.agents.by_id.get_mut(&who).unwrap();
+        ag.assignment = Some(Assignment::Area(kind, sim::work::Area { min: (14, 12), max: (17, 14) }));
+        ag.source = Some(CollectTarget::Resource(first));
+        ag.task = Task::Idle;
+        ag.cell = (15, 12);
+        sim::agents::step(&mut s, STEP_DAYS);
+        assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Forager")));
+        assert!(matches!(s.agents.get(who).unwrap().task, Task::Collect { target: CollectTarget::Resource(id), .. } if id == first));
+        s.resources.get_mut(first).unwrap().amount = 0.0;
+        let ag = s.agents.by_id.get_mut(&who).unwrap();
+        ag.task = Task::Idle;
+        ag.next_work_probe = 0.0;
+        sim::agents::step(&mut s, STEP_DAYS);
+        if active {
+            assert_ne!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Forager")));
+        } else {
+            assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Forager")));
+            assert!(matches!(s.agents.get(who).unwrap().task, Task::Collect { target: CollectTarget::Resource(id), .. } if id == second));
+        }
+    }
+}
+
+#[test]
+fn retargeting_partial_loads_uses_rotation_for_every_directive() {
+    use sim::agents::{Assignment, CollectTarget, Load, Task};
+    use sim::buildings::Good;
+    use sim::resources::ResourceKind;
+    let directives = std::iter::once(sim::PondDirective::None)
+        .chain(sim::content::content().directives.iter().map(sim::PondDirective::from_config));
+    for directive in directives {
+        let (mut s, pond) = directive_rotation_sim(2);
+        s.water.depth.as_mut_slice().fill(0.0);
+        s.water.ice.as_mut_slice().fill(0.0);
+        sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+        sim::pond_ai::step_pond(&mut s, pond);
+        sim::ponds::set_directive(&mut s, pond, directive).unwrap();
+        s.ponds.rotation_turns.insert(pond, 0);
+        let who = s.colony.beavers[1].id;
+        s.colony.beavers[0].resting = true;
+        let kind = ResourceKind::food_plant(false);
+        let first = s.resources.add(kind, (15, 13), 0.0);
+        let second = s.resources.add(kind, (16, 13), 4.0);
+        let ag = s.agents.by_id.get_mut(&who).unwrap();
+        ag.assignment = Some(Assignment::Area(kind, sim::work::Area { min: (14, 12), max: (17, 14) }));
+        ag.source = Some(CollectTarget::Resource(first));
+        ag.task = Task::Collect { target: CollectTarget::Resource(first), progress: 0.25 };
+        ag.cell = (15, 12);
+        ag.load = Some(Load::new(Good::food(), 1.0, false));
+        sim::agents::step(&mut s, STEP_DAYS);
+        let ag = s.agents.get(who).unwrap();
+        if directive == sim::PondDirective::None {
+            assert_eq!(ag.load.unwrap().amount, 1.0);
+            assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Forager")));
+            assert!(matches!(ag.task, Task::Collect { target: CollectTarget::Resource(id), .. } if id == second));
+        } else {
+            assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")), "{directive:?}");
+            assert!(ag.load.is_none());
+            assert_eq!(sim::ponds::pond_piles(&s, pond, Good::food()), 1.0);
+        }
+    }
+}
+
+#[test]
+fn retargeting_to_ground_piles_uses_rotation() {
+    use sim::agents::{Assignment, CollectTarget, Source, Task};
+    use sim::buildings::Good;
+    for active in [false, true] {
+        let (mut s, pond) = directive_rotation_sim(2);
+        s.water.depth.as_mut_slice().fill(0.0);
+        s.water.ice.as_mut_slice().fill(0.0);
+        sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+        sim::pond_ai::step_pond(&mut s, pond);
+        if !active { sim::ponds::set_directive(&mut s, pond, sim::PondDirective::None).unwrap(); }
+        s.ponds.rotation_turns.insert(pond, 0);
+        let who = s.colony.beavers[1].id;
+        s.colony.beavers[0].resting = true;
+        let role = sim::jobs::Job::of("MudDigger");
+        s.work.piles.drop_at((15, 13), Good::of("Mud"), 4.0, s.time_days);
+        let ag = s.agents.by_id.get_mut(&who).unwrap();
+        ag.assignment = Some(Assignment::Strata(role, sim::work::Area { min: (14, 12), max: (17, 14) }));
+        ag.source = Some(CollectTarget::Strata((16, 13), role));
+        ag.task = Task::Idle;
+        ag.cell = (15, 12);
+        sim::agents::step(&mut s, STEP_DAYS);
+        if active {
+            assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+            assert_eq!(s.ponds.rotation_turns[&pond], 1);
+        } else {
+            assert_eq!(sim::jobs::role_of(&s, who), Some(role));
+            assert!(matches!(s.agents.get(who).unwrap().task, Task::Move { from: Some(Source::Pile(_)), .. }));
+            assert_eq!(s.ponds.rotation_turns[&pond], 0);
+        }
+        assert_eq!(s.work.piles.items[0].amount, 4.0);
+    }
+}
+
+#[test]
+fn resting_does_not_forget_the_target_before_retargeting() {
+    use sim::agents::{Assignment, CollectTarget, Task};
+    use sim::resources::ResourceKind;
+    let (mut s, pond) = directive_rotation_sim(2);
+    s.water.depth.as_mut_slice().fill(0.0);
+    s.water.ice.as_mut_slice().fill(0.0);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    s.ponds.rotation_turns.insert(pond, 0);
+    let who = s.colony.beavers[1].id;
+    s.colony.beavers[0].resting = true;
+    let kind = ResourceKind::food_plant(false);
+    let first = s.resources.add(kind, (15, 13), 0.0);
+    s.resources.add(kind, (16, 13), 4.0);
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.assignment = Some(Assignment::Area(kind, sim::work::Area { min: (14, 12), max: (17, 14) }));
+    ag.source = Some(CollectTarget::Resource(first));
+    ag.task = Task::Rest;
+    ag.cell = (15, 12);
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+}
+
+#[test]
+fn every_job_retargets_after_completing_its_work_unit() {
+    use sim::agents::{Assignment, CollectTarget, Dest, FarmJob, Load, Task, WorkKind};
+    use sim::buildings::{Good, Status};
+    use sim::fields::{Field, FieldCell, FieldId, Species};
+    use sim::resources::ResourceKind;
+    for role in sim::jobs::Job::by_priority() {
+        let (mut s, pond) = directive_rotation_sim(2);
+        s.water.depth.as_mut_slice().fill(0.0);
+        s.water.ice.as_mut_slice().fill(0.0);
+        sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+        sim::pond_ai::step_pond(&mut s, pond);
+        let who = s.colony.beavers[1].id;
+        s.colony.beavers[0].resting = true;
+        s.agents.assign(who, None);
+        let kind = if role.is_seated() { role.building_kind().unwrap() }
+            else { role.requires().unwrap_or(BuildingKind::of("FoodCache")) };
+        let station = test_building(&mut s, kind, (22, 12));
+        for c in s.buildings.building(station).unwrap().cells() { *s.water.depth.get_mut(c.0, c.1).unwrap() = 0.2; }
+        sim::ponds::step(&mut s);
+        if role.is_seated() { s.work.assign(station, 0, who).unwrap(); }
+        let cell = (16, 16);
+        let mut at = (16, 15);
+        let mut load = None;
+        let (assignment, task) = match role.duty() {
+            sim::jobs::Duty::Gather => {
+                let (assignment, target, good) = if let Some(st) = role.strata() {
+                    let i = cell.1 * s.world.size + cell.0;
+                    s.water.env.strata.active[st.material.idx()][i] = 0.2;
+                    s.water.env.groundwater.moisture[i] = 0.95;
+                    (Assignment::Strata(role, sim::work::Area { min: cell, max: cell }), CollectTarget::Strata(cell, role), st.good)
+                } else {
+                    let tree = role == sim::jobs::Job::of("Feller");
+                    let kind = if tree { ResourceKind::felled() } else { ResourceKind::food_plant(false) };
+                    let target = s.resources.add(kind, cell, 100.0);
+                    (Assignment::Area(if tree { ResourceKind::tree() } else { kind }, sim::work::Area { min: cell, max: cell }), CollectTarget::Resource(target), if tree { Good::of("Sticks") } else { Good::food() })
+                };
+                load = Some(Load::new(good, sim::agents::load_cap(&s, who, good) - 0.001, false));
+                (Some(assignment), Task::Collect { target, progress: 0.99 })
+            }
+            sim::jobs::Duty::Build => {
+                s.buildings.buildings.iter_mut().find(|b| b.id == station).unwrap().status = Status::Site;
+                s.work.start_site(station, &[], 0.05).unwrap();
+                at = (21, 12);
+                (Some(Assignment::Build(Some(station))), Task::Work { site: station, cell: None, kind: WorkKind::Build, progress: 0.0 })
+            }
+            sim::jobs::Duty::Mend => {
+                s.buildings.buildings.iter_mut().find(|b| b.id == station).unwrap().condition = 0.99;
+                s.maintenance.mending.insert(station);
+                let spot = sim::supply::Spot::building(station);
+                for (g, amount) in sim::supply::needs(&s, spot) { sim::supply::deposit_owned(&mut s, spot, g, amount, pond); }
+                at = (21, 12);
+                (Some(Assignment::Mend(Some(station))), Task::Work { site: station, cell: None, kind: WorkKind::Mend, progress: 0.0 })
+            }
+            sim::jobs::Duty::Farm => {
+                let field = FieldId(1);
+                s.fields.items.push(Field::new(field, station, Species::parse("Aspen").unwrap(), vec![FieldCell { cell, loam: 1.0 }]));
+                s.fields.rebuild_index();
+                (Some(Assignment::Farm), Task::Farm { seedbed: station, job: FarmJob::Tend { field, cell, weed: None }, progress: 0.0 })
+            }
+            sim::jobs::Duty::Haul => {
+                let store = s.buildings.buildings.iter().find(|b| b.kind == BuildingKind::of("Stockpile") && sim::ponds::pond_of_building(&s, b.id) == pond).unwrap();
+                at = (store.pos.0.saturating_sub(1), store.pos.1);
+                load = Some(Load::new(Good::food(), 2.0, true));
+                (None, Task::Move { from: None, to: Dest::Store(store.id), good: Good::food(), haul: true })
+            }
+            sim::jobs::Duty::Raft => {
+                at = (21, 12);
+                s.fleet.rafts.push(sim::raft_landing::Raft { id: 99, raft_landing: station, cell: at, hauler: Some(who) });
+                (None, Task::Raft { raft: 99, from: station, to: station, good: Good::food(), leg: 6 })
+            }
+            sim::jobs::Duty::Watch => {
+                at = (21, 12);
+                (None, Task::Watch { lookout: station })
+            }
+        };
+        let ag = s.agents.by_id.get_mut(&who).unwrap();
+        ag.assignment = assignment;
+        ag.task = task;
+        ag.cell = at;
+        ag.load = load;
+        let turn = if role == sim::jobs::Job::of("Forager") { 0 } else { 1 };
+        s.ponds.rotation_turns.insert(pond, turn);
+        assert_eq!(sim::jobs::role_of(&s, who), Some(role));
+        for _ in 0..200 {
+            s.time_days += STEP_DAYS as f64;
+            sim::agents::step(&mut s, STEP_DAYS);
+            if s.ponds.rotation_turns[&pond] != turn { break; }
+        }
+        assert_ne!(sim::jobs::role_of(&s, who), Some(role), "{role:?} {:?}", s.agents.get(who).unwrap().task);
+        assert_eq!(s.ponds.rotation_turns[&pond], turn + 1, "{role:?}");
+        match role.duty() {
+            sim::jobs::Duty::Gather => assert!(s.agents.get(who).unwrap().load.is_none() && !s.work.piles.items.is_empty()),
+            sim::jobs::Duty::Build => assert!(s.buildings.building(station).unwrap().is_complete()),
+            sim::jobs::Duty::Mend => assert_eq!(s.buildings.building(station).unwrap().condition, 1.0),
+            sim::jobs::Duty::Farm => assert_eq!(s.fields.get(FieldId(1)).unwrap().tended, 1.0),
+            sim::jobs::Duty::Haul => assert!(s.agents.get(who).unwrap().load.is_none()),
+            sim::jobs::Duty::Raft => assert!(s.fleet.rafts.iter().all(|r| r.hauler != Some(who))),
+            sim::jobs::Duty::Watch => assert!(s.time_days >= 130.0 + sim::agents::WATCH_DAYS as f64),
+        }
+    }
+}
+
+#[test]
+fn every_job_retargets_when_its_target_is_cancelled() {
+    use sim::agents::{Assignment, CollectTarget, Dest, FarmJob, Source, Task, WorkKind};
+    use sim::buildings::{BuildingId, Good};
+    use sim::resources::ResourceKind;
+    for (role, active) in sim::jobs::Job::by_priority().into_iter().flat_map(|role| [true, false].map(move |active| (role, active))) {
+        let (mut s, pond) = directive_rotation_sim(2);
+        s.water.depth.as_mut_slice().fill(0.0);
+        s.water.ice.as_mut_slice().fill(0.0);
+        sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+        sim::pond_ai::step_pond(&mut s, pond);
+        if !active { sim::ponds::set_directive(&mut s, pond, sim::PondDirective::None).unwrap(); }
+        let who = s.colony.beavers[1].id;
+        s.colony.beavers[0].resting = true;
+        s.agents.assign(who, None);
+        let kind = if role.is_seated() { role.building_kind().unwrap() } else { role.requires().unwrap_or(BuildingKind::of("FoodCache")) };
+        let station = test_building(&mut s, kind, (22, 12));
+        for c in s.buildings.building(station).unwrap().cells() { *s.water.depth.get_mut(c.0, c.1).unwrap() = 0.2; }
+        sim::ponds::step(&mut s);
+        if role.is_seated() { s.work.assign(station, 0, who).unwrap(); }
+        let missing = BuildingId(99999);
+        let area = sim::work::Area { min: (16, 16), max: (16, 16) };
+        let (assignment, task) = match role.duty() {
+            sim::jobs::Duty::Gather => {
+                if role.strata().is_some() {
+                    (Some(Assignment::Strata(role, area)), Task::Collect { target: CollectTarget::Strata((1000, 1000), role), progress: 0.0 })
+                } else {
+                    let kind = if role == sim::jobs::Job::of("Feller") { ResourceKind::tree() } else { ResourceKind::food_plant(false) };
+                    (Some(Assignment::Area(kind, area)), Task::Collect { target: CollectTarget::Resource(sim::resources::ResourceId(99999)), progress: 0.0 })
+                }
+            }
+            sim::jobs::Duty::Build => (Some(Assignment::Build(Some(missing))), Task::Work { site: missing, cell: None, kind: WorkKind::Build, progress: 0.0 }),
+            sim::jobs::Duty::Mend => (Some(Assignment::Mend(Some(missing))), Task::Work { site: missing, cell: None, kind: WorkKind::Mend, progress: 0.0 }),
+            sim::jobs::Duty::Farm => (Some(Assignment::Farm), Task::Farm { seedbed: station, job: FarmJob::Tend { field: sim::fields::FieldId(99999), cell: (16, 16), weed: None }, progress: 0.0 }),
+            sim::jobs::Duty::Haul => (None, Task::Move { from: Some(Source::Store(missing)), to: Dest::Store(missing), good: Good::food(), haul: true }),
+            sim::jobs::Duty::Raft => (None, Task::Raft { raft: 99999, from: station, to: missing, good: Good::food(), leg: 0 }),
+            sim::jobs::Duty::Watch => (None, Task::Watch { lookout: missing }),
+        };
+        let ag = s.agents.by_id.get_mut(&who).unwrap();
+        ag.assignment = assignment;
+        ag.task = task;
+        ag.cell = (16, 15);
+        let turn = if role == sim::jobs::Job::of("Forager") { 0 } else { 1 };
+        s.ponds.rotation_turns.insert(pond, turn);
+        sim::agents::step(&mut s, STEP_DAYS);
+        if active { assert_ne!(sim::jobs::role_of(&s, who), Some(role), "{role:?}"); }
+        else { assert_eq!(sim::jobs::role_of(&s, who), Some(role), "{role:?}"); }
+        assert_eq!(s.ponds.rotation_turns[&pond], turn + u64::from(active), "{role:?}");
+    }
+}
+
+#[test]
+fn planter_keeps_a_seedling_until_it_is_planted_then_retargets() {
+    use sim::agents::{Assignment, FarmJob, Task};
+    use sim::fields::{Field, FieldCell, FieldId, Species};
+    let (mut s, pond) = directive_rotation_sim(2);
+    s.water.depth.as_mut_slice().fill(0.0);
+    s.water.ice.as_mut_slice().fill(0.0);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let who = s.colony.beavers[1].id;
+    s.colony.beavers[0].resting = true;
+    let seedbed = test_building(&mut s, BuildingKind::of("Seedbed"), (22, 12));
+    sim::ponds::step(&mut s);
+    let species = Species::parse("Aspen").unwrap();
+    let cell = (16, 16);
+    assert!(sim::fields::can_plant(&s, species, cell));
+    s.fields.items.push(Field::new(FieldId(1), seedbed, species, vec![FieldCell { cell, loam: 1.0 }]));
+    s.fields.rebuild_index();
+    s.fields.add_stock(seedbed, species, 1);
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.assignment = Some(Assignment::Farm);
+    ag.task = Task::Farm { seedbed, job: FarmJob::Plant { field: FieldId(1), cell, species, from: Some(seedbed) }, progress: 0.0 };
+    ag.cell = (21, 12);
+    s.ponds.rotation_turns.insert(pond, 0);
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert_eq!(s.fields.stock(seedbed, species), 0);
+    assert!(matches!(s.agents.get(who).unwrap().task, Task::Farm { job: FarmJob::Plant { from: None, .. }, .. }));
+    assert_eq!(s.ponds.rotation_turns[&pond], 0);
+    for _ in 0..256 {
+        s.time_days += STEP_DAYS as f64;
+        sim::agents::step(&mut s, STEP_DAYS);
+        if s.ponds.rotation_turns[&pond] > 0 { break; }
+    }
+    assert!(s.resources.at(cell).any(|r| species.matches_resource(r)));
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+    assert_eq!(s.ponds.rotation_turns[&pond], 1);
+}
+
+#[test]
+fn two_workers_can_rotate_through_all_ten_jobs() {
+    let (mut s, pond) = directive_rotation_sim(2);
+    s.water.depth.as_mut_slice().fill(0.2);
+    s.water.ice.as_mut_slice().fill(0.0);
+    for (kind, cell) in [("HaulMound", (22, 7)), ("Seedbed", (25, 7)), ("Lookout", (22, 12)), ("PebbleHeap", (25, 12)), ("RaftLanding", (28, 7))] {
+        test_building(&mut s, BuildingKind::of(kind), cell);
+    }
+    sim::ponds::step(&mut s);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let workers: Vec<_> = s.colony.beavers.iter().filter(|b| sim::ponds::pond_of_beaver(&s, b.id) == pond).map(|b| b.id).collect();
+    assert_eq!(workers.len(), 2);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..20 {
+        for &who in &workers {
+            if let Some(role) = sim::jobs::role_of(&s, who) { seen.insert(role); }
+            assert!(sim::jobs::rotate_worker(&mut s, who));
+        }
+    }
+    assert_eq!(seen, sim::jobs::Job::by_priority().into_iter().collect());
+}
+
+#[test]
+fn rafter_returns_surplus_cargo_and_the_raft_before_retargeting() {
+    use sim::agents::{Load, Task};
+    use sim::buildings::Good;
+    let (mut s, pond) = directive_rotation_sim(2);
+    s.water.depth.as_mut_slice().fill(0.2);
+    s.water.ice.as_mut_slice().fill(0.0);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let who = s.colony.beavers[1].id;
+    s.colony.beavers[0].resting = true;
+    let dock = test_building(&mut s, BuildingKind::of("RaftLanding"), (22, 12));
+    sim::ponds::step(&mut s);
+    let cell = sim::raft_landing::docks(&s, s.buildings.building(dock).unwrap())[0];
+    s.work.assign(dock, 0, who).unwrap();
+    s.agents.assign(who, None);
+    s.fleet.rafts.push(sim::raft_landing::Raft { id: 99, raft_landing: dock, cell, hauler: Some(who) });
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.cell = cell;
+    ag.task = Task::Raft { raft: 99, from: dock, to: dock, good: Good::food(), leg: 6 };
+    ag.load = Some(Load::new(Good::food(), 2.0, true));
+    s.ponds.rotation_turns.insert(pond, 0);
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert!(s.agents.get(who).unwrap().load.is_none());
+    assert_eq!(s.buildings.stores.stock_of(dock, Good::food()), 2.0);
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Rafter")));
+    assert_eq!(s.ponds.rotation_turns[&pond], 0);
+    for _ in 0..3 {
+        sim::agents::step(&mut s, STEP_DAYS);
+        if s.ponds.rotation_turns[&pond] > 0 { break; }
+    }
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+    assert!(s.fleet.get(99).unwrap().hauler.is_none());
+    assert_eq!(s.ponds.rotation_turns[&pond], 1);
+}
+
+#[test]
+fn retarget_keeps_cargo_for_the_same_job_and_drops_it_when_the_job_changes() {
+    use sim::agents::{Assignment, Load, Task};
+    use sim::buildings::Good;
+    let (mut s, pond) = directive_rotation_sim(2);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let who = s.colony.beavers[1].id;
+    let role = sim::jobs::Job::of("MudDigger");
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.assignment = Some(Assignment::Strata(role, sim::work::Area { min: (14, 12), max: (17, 14) }));
+    ag.task = Task::Idle;
+    ag.load = Some(Load::new(Good::of("Mud"), 2.0, true));
+    let cell = ag.cell;
+    s.ponds.rotation_turns.insert(pond, 3);
+    assert!(sim::jobs::rotate_worker(&mut s, who));
+    assert_eq!(sim::jobs::role_of(&s, who), Some(role));
+    assert_eq!(s.agents.get(who).unwrap().load.unwrap().amount, 2.0);
+    assert!(s.work.piles.items.is_empty());
+    s.agents.by_id.get_mut(&who).unwrap().task = Task::Idle;
+    s.ponds.rotation_turns.insert(pond, 2);
+    assert!(sim::jobs::rotate_worker(&mut s, who));
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Feller")));
+    assert!(s.agents.get(who).unwrap().load.is_none());
+    let pile = s.work.piles.items.iter().find(|p| p.good == Good::of("Mud")).unwrap();
+    assert_eq!((pile.cell, pile.amount, pile.booked), (cell, 2.0, true));
+    assert_eq!(s.ponds.pile_pond(pile), pond);
+}
+
+#[test]
+fn completed_work_waits_for_rest_then_retargets_after_reload() {
+    use sim::agents::{Dest, Load, Task};
+    use sim::buildings::Good;
+    let (mut s, pond) = directive_rotation_sim(2);
+    s.water.depth.as_mut_slice().fill(0.0);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let who = s.colony.beavers[1].id;
+    let station = test_building(&mut s, BuildingKind::of("HaulMound"), (22, 12));
+    sim::ponds::step(&mut s);
+    s.work.assign(station, 0, who).unwrap();
+    s.agents.assign(who, None);
+    s.colony.beavers[0].resting = true;
+    s.colony.beavers[1].resting = true;
+    let store = s.buildings.buildings.iter().find(|b| b.kind == BuildingKind::of("Stockpile") && sim::ponds::pond_of_building(&s, b.id) == pond).unwrap();
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.cell = (store.pos.0.saturating_sub(1), store.pos.1);
+    ag.task = Task::Move { from: None, to: Dest::Store(store.id), good: Good::food(), haul: true };
+    ag.load = Some(Load::new(Good::food(), 1.0, true));
+    s.ponds.rotation_turns.insert(pond, 0);
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert!(s.agents.get(who).unwrap().load.is_none());
+    assert!(s.agents.get(who).unwrap().retarget);
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Hauler")));
+    let path = std::env::temp_dir().join("beaver_pending_retarget.sav");
+    save::save(&s, "retarget_test", &path).unwrap();
+    let (_, mut restored) = save::load(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(restored.agents.get(who).unwrap().retarget);
+    restored.colony.beavers.iter_mut().find(|b| b.id == who).unwrap().resting = false;
+    sim::agents::step(&mut restored, STEP_DAYS);
+    assert_eq!(sim::jobs::role_of(&restored, who), Some(sim::jobs::Job::of("Builder")));
+    assert!(!restored.agents.get(who).unwrap().retarget);
+    assert_eq!(restored.ponds.rotation_turns[&pond], 1);
+}
+
+#[test]
+fn watch_progress_survives_saving_and_counts_only_time_at_the_lookout() {
+    use sim::agents::Task;
+    let (mut s, pond) = directive_rotation_sim(2);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let who = s.colony.beavers[1].id;
+    s.colony.beavers[0].resting = true;
+    let station = test_building(&mut s, BuildingKind::of("Lookout"), (22, 12));
+    sim::ponds::step(&mut s);
+    s.work.assign(station, 0, who).unwrap();
+    s.agents.assign(who, None);
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.cell = (14, 9);
+    ag.task = Task::Watch { lookout: station };
+    ag.watch_days = 0.25;
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert_eq!(s.agents.get(who).unwrap().watch_days, 0.25);
+    let path = std::env::temp_dir().join("beaver_watch_progress.sav");
+    save::save(&s, "watch_test", &path).unwrap();
+    let (_, mut restored) = save::load(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(restored.agents.get(who).unwrap().watch_days, 0.25);
+    let ag = restored.agents.by_id.get_mut(&who).unwrap();
+    ag.cell = (21, 12);
+    ag.path = None;
+    sim::agents::step(&mut restored, STEP_DAYS);
+    assert!(restored.agents.get(who).unwrap().watch_days > 0.25);
+    assert_eq!(sim::jobs::role_of(&restored, who), Some(sim::jobs::Job::of("Sentry")));
+}
+
+#[test]
+fn strata_load_completion_retargets_before_delivery_for_every_directive() {
+    use sim::agents::{Assignment, CollectTarget, Dest, Load, Task};
+    for directive in std::iter::once(sim::PondDirective::None)
+        .chain(sim::content::content().directives.iter().map(sim::PondDirective::from_config)) {
+        for role in ["MudDigger", "Pebbler"].map(sim::jobs::Job::of) {
+            let (mut s, pond) = directive_rotation_sim(2);
+            s.water.depth.as_mut_slice().fill(0.0);
+            s.water.ice.as_mut_slice().fill(0.0);
+            sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+            sim::pond_ai::step_pond(&mut s, pond);
+            sim::ponds::set_directive(&mut s, pond, directive).unwrap();
+            s.ponds.rotation_turns.insert(pond, 0);
+            let who = s.colony.beavers[1].id;
+            s.colony.beavers[0].resting = true;
+            let cell = (16, 16);
+            let st = role.strata().unwrap();
+            let i = cell.1 * s.world.size + cell.0;
+            s.water.env.strata.active[st.material.idx()][i] = 0.2;
+            s.water.env.groundwater.moisture[i] = 0.95;
+            let full = sim::agents::load_cap(&s, who, st.good);
+            let ag = s.agents.by_id.get_mut(&who).unwrap();
+            ag.assignment = Some(Assignment::Strata(role, sim::work::Area { min: cell, max: cell }));
+            ag.source = Some(CollectTarget::Strata(cell, role));
+            ag.cell = (16, 15);
+            ag.task = Task::Collect { target: CollectTarget::Strata(cell, role), progress: 0.5 };
+            ag.load = Some(Load::new(st.good, full / 2.0, false));
+            sim::agents::step(&mut s, STEP_DAYS);
+            assert_eq!(sim::jobs::role_of(&s, who), Some(role));
+            assert!(matches!(s.agents.get(who).unwrap().task, Task::Collect { .. }));
+            s.agents.by_id.get_mut(&who).unwrap().load.as_mut().unwrap().amount = full - 0.001;
+            sim::agents::step(&mut s, STEP_DAYS);
+            let ag = s.agents.get(who).unwrap();
+            if directive == sim::PondDirective::None {
+                assert!(ag.load.is_some_and(|l| l.good == st.good && l.amount >= full - 0.001));
+                assert!(matches!(ag.task, Task::Move { from: None, to: Dest::Store(_), .. }), "{directive:?} {role:?} {:?}", ag.task);
+            } else {
+                assert!(ag.load.is_none());
+                assert!(sim::ponds::pond_piles(&s, pond, st.good) >= full - 0.001);
+            }
+            assert_eq!(sim::jobs::role_of(&s, who), Some(if directive == sim::PondDirective::None { role } else { sim::jobs::Job::of("Builder") }), "{directive:?} {role:?}");
+            assert!(sim::agents::strata_harvest_limit(&s, cell, role) > 0.0);
+        }
+    }
+}
+
+#[test]
+fn full_storage_releases_carried_goods_and_allows_retargeting() {
+    use sim::agents::{Assignment, CollectTarget, Dest, Load, Task};
+    use sim::buildings::Good;
+    let (mut s, pond) = directive_rotation_sim(2);
+    s.water.depth.as_mut_slice().fill(0.0);
+    s.water.ice.as_mut_slice().fill(0.0);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let who = s.colony.beavers[1].id;
+    s.colony.beavers[0].resting = true;
+    s.ponds.rotation_turns.insert(pond, 0);
+    let mud = Good::of("Mud");
+    let pile = s.buildings.buildings.iter().find(|b| b.kind == BuildingKind::of("Stockpile") && sim::ponds::pond_of_building(&s, b.id) == pond).unwrap().id;
+    s.buildings.stores.put_at(pile, mud, 25.0).unwrap();
+    let role = sim::jobs::Job::of("MudDigger");
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.assignment = Some(Assignment::Strata(role, sim::work::Area { min: (14, 12), max: (17, 14) }));
+    ag.source = Some(CollectTarget::Strata((15, 13), role));
+    ag.task = Task::Move { from: None, to: Dest::Store(pile), good: mud, haul: false };
+    ag.cell = (15, 12);
+    ag.load = Some(Load::new(mud, 2.0, false));
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert!(s.agents.get(who).unwrap().load.is_none());
+    assert_eq!(s.buildings.stores.stock_of(pile, mud), 25.0);
+    let dropped = s.work.piles.items.iter().find(|p| p.good == mud).unwrap();
+    assert_eq!(dropped.amount, 2.0);
+    assert_eq!(s.ponds.pile_pond(dropped), pond);
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+}
+
+#[test]
+fn rotation_preserves_unfinished_work_and_resumes_its_order_after_reload() {
+    use sim::agents::{Assignment, Task, WorkKind};
+    let (mut s, pond) = directive_rotation_sim(2);
+    sim::ponds::set_directive(&mut s, pond, sim::PondDirective::Balanced).unwrap();
+    sim::pond_ai::step_pond(&mut s, pond);
+    let who = s.colony.beavers[0].id;
+    let site = test_building(&mut s, BuildingKind::of("FoodCache"), (14, 13));
+    s.buildings.buildings.iter_mut().find(|b| b.id == site).unwrap().status = sim::buildings::Status::Site;
+    s.work.start_site(site, &[], 10.0).unwrap();
+    sim::ponds::step(&mut s);
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.assignment = Some(Assignment::Build(Some(site)));
+    ag.task = Task::Work { site, cell: None, kind: WorkKind::Build, progress: 0.0 };
+    ag.cell = (13, 13);
+    s.time_days += 3.0;
+    sim::pond_ai::step_pond(&mut s, pond);
+    sim::jobs::rotate_worker(&mut s, who);
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert_eq!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+    assert!(matches!(s.agents.get(who).unwrap().task, Task::Work { site: target, .. } if target == site));
+    assert!(!s.work.place(site).unwrap().site.as_ref().unwrap().is_done());
+    let tmp = std::env::temp_dir().join("beaver_target_rotation.sav");
+    save::save(&s, "rotation_test", &tmp).unwrap();
+    let (_, restored) = save::load(&tmp).unwrap();
+    std::fs::remove_file(tmp).unwrap();
+    assert_eq!(s.ponds.rotation_turns, restored.ponds.rotation_turns);
+    assert_eq!(s.agents.get(who).unwrap().task, restored.agents.get(who).unwrap().task);
+    s.work.add_labour(site, 10.0).unwrap();
+    let time = s.time_days;
+    for _ in 0..3 { sim::agents::step(&mut s, STEP_DAYS); }
+    assert_eq!(s.time_days, time);
+    assert_ne!(sim::jobs::role_of(&s, who), Some(sim::jobs::Job::of("Builder")));
+}
+
+#[test]
+fn every_directive_places_one_instant_ground_stockpile_despite_pending_stores() {
+    use sim::buildings::{Good, Status};
+    for config in &sim::content::content().directives {
+        let (mut s, pond) = directive_rotation_sim(2);
+        let stockpile = BuildingKind::of("Stockpile");
+        assert!(!config.buildings.iter().any(|rule| rule.building == stockpile));
+        for (kind, at) in [("FoodCache", (14, 13)), ("StickPile", (22, 9)), ("PebbleHeap", (22, 13))] {
+            let kind = BuildingKind::of(kind);
+            let id = test_building(&mut s, kind, at);
+            s.buildings.buildings.iter_mut().find(|b| b.id == id).unwrap().status = Status::Site;
+            s.work.start_site(id, &kind.spec().cost, kind.spec().work).unwrap();
+        }
+        sim::ponds::step(&mut s);
+        assert!(Good::all().all(|good| sim::ponds::pond_store_space(&s, pond, good) == 0.0));
+        sim::pond_ai::step_pond(&mut s, pond);
+        assert!(!s.buildings.buildings.iter().any(|b| b.kind == stockpile));
+        assert!(s.colony.beavers.iter().all(|b| sim::jobs::role_of(&s, b.id).is_none()));
+        sim::ponds::set_directive(&mut s, pond, sim::PondDirective::from_config(config)).unwrap();
+        sim::pond_ai::step_pond(&mut s, pond);
+        let pile = s.buildings.buildings.iter().find(|b| b.kind == stockpile).expect("instant starter storage");
+        let id = pile.id;
+        assert!(pile.is_complete());
+        assert_eq!(sim::ponds::pond_of_building(&s, id), pond);
+        assert_eq!(s.time_days, 130.0);
+        assert!(s.work.place(id).unwrap().site.is_none());
+        for good in Good::all() {
+            assert!(sim::ponds::pond_store_space(&s, pond, good) > 0.0);
+            s.buildings.stores.put_at(id, good, stockpile.spec().capacity).unwrap();
+        }
+        for _ in 0..3 { sim::pond_ai::step_pond(&mut s, pond); }
+        assert_eq!(s.buildings.buildings.iter().filter(|b| b.kind == stockpile).count(), 1);
+    }
+}
+
+#[test]
+fn directives_place_usable_ground_storage_when_a_settled_pond_has_no_water_cells() {
+    use sim::buildings::Good;
+    for config in &sim::content::content().directives {
+        let (mut s, pond) = directive_rotation_sim(2);
+        s.water.depth.as_mut_slice().fill(0.0);
+        s.water.ice.as_mut_slice().fill(0.0);
+        s.buildings.buildings.iter_mut().find(|b| b.id == pond.dam().unwrap()).unwrap().dam.as_mut().unwrap().pond = None;
+        sim::ponds::invalidate(&mut s);
+        sim::ponds::step(&mut s);
+        assert_eq!(sim::ponds::list(&s).iter().find(|p| p.id == pond).unwrap().water_cells, 0);
+        assert!(sim::ponds::is_settled(&s, pond));
+        sim::ponds::set_directive(&mut s, pond, sim::PondDirective::from_config(config)).unwrap();
+        sim::pond_ai::step_pond(&mut s, pond);
+        let piles: Vec<_> = s.buildings.buildings.iter().filter(|b| b.kind == BuildingKind::of("Stockpile")
+            && sim::ponds::pond_of_building(&s, b.id) == pond).collect();
+        assert_eq!(piles.len(), 1, "{}", config.name);
+        let pile = piles[0];
+        assert!(pile.is_complete());
+        assert!(s.work.place(pile.id).unwrap().site.is_none());
+        assert!(Good::all().all(|g| sim::ponds::pond_store_space(&s, pond, g) > 0.0));
+        assert!(s.colony.beavers.iter().filter(|b| sim::ponds::pond_of_beaver(&s, b.id) == pond)
+            .any(|b| sim::agents::can_reach_beside(&s, Some(b.id), s.agents.get(b.id).unwrap().cell, &pile.cells().collect::<Vec<_>>())));
+        sim::pond_ai::step_pond(&mut s, pond);
+        assert_eq!(s.buildings.buildings.iter().filter(|b| b.kind == BuildingKind::of("Stockpile")
+            && sim::ponds::pond_of_building(&s, b.id) == pond).count(), 1);
+    }
+}
+
 #[test]
 fn directive_weights_respect_workplace_slots_and_ignore_full_food_reserves() {
     use sim::buildings::Good;
@@ -1056,6 +2039,55 @@ fn balanced_spreads_jobs_evenly_despite_material_shortages_and_stock_levels() {
 }
 
 #[test]
+fn starter_storage_requests_normal_stores_before_it_is_full() {
+    use sim::buildings::Good;
+    for config in &sim::content::content().directives {
+        let (mut s, pond) = directive_rotation_sim(2);
+        let cells: Vec<_> = s.buildings.buildings.iter().filter_map(|b| b.dam.as_ref())
+            .flat_map(|d| d.cells.iter().map(|c| (c.cell, c.target))).collect();
+        s.water.raise_dam(&cells).unwrap();
+        let pile = test_building(&mut s, BuildingKind::of("Stockpile"), (16, 13));
+        sim::ponds::step(&mut s);
+        assert_eq!(sim::ponds::pond_of_building(&s, pile), pond);
+        sim::ponds::set_directive(&mut s, pond, sim::PondDirective::from_config(config)).unwrap();
+        assert!(Good::all().all(|g| sim::ponds::pond_store_space(&s, pond, g) > 0.0));
+        let choice = |s: &SimState| sim::pond_ai::construction_choice(s, pond).map(|c| c.0);
+        assert_eq!(choice(&s), Some(BuildingKind::of("FoodCache")), "{}", config.name);
+        test_building(&mut s, BuildingKind::of("FoodCache"), (14, 13));
+        sim::ponds::step(&mut s);
+        assert_eq!(choice(&s), Some(BuildingKind::of("StickPile")), "{}", config.name);
+    }
+}
+
+#[test]
+fn unfinished_construction_blocks_every_directive_building_type() {
+    use sim::buildings::Status;
+    for config in &sim::content::content().directives {
+        for kind in ["Lodge", "Lookout", "FoodCache", "StickPile", "PebbleHeap"].map(BuildingKind::of) {
+            let (mut s, pond) = directive_rotation_sim(2);
+            sim::ponds::set_directive(&mut s, pond, sim::PondDirective::from_config(config)).unwrap();
+            assert!(sim::pond_ai::construction_choice(&s, pond).is_none());
+            let cells: Vec<_> = s.buildings.buildings.iter().filter_map(|b| b.dam.as_ref())
+                .flat_map(|d| d.cells.iter().map(|c| (c.cell, c.target))).collect();
+            s.water.raise_dam(&cells).unwrap();
+            assert!(sim::pond_ai::construction_choice(&s, pond).is_some());
+            let site = test_building(&mut s, kind, (14, 13));
+            s.buildings.buildings.iter_mut().find(|b| b.id == site).unwrap().status = Status::Site;
+            s.work.start_site(site, &kind.spec().cost, kind.spec().work).unwrap();
+            sim::ponds::step(&mut s);
+            assert_eq!(sim::ponds::pond_of_building(&s, site), pond);
+            assert!(sim::pond_ai::construction_choice(&s, pond).is_none(), "{} {kind:?}", config.name);
+            sim::pond_ai::step_pond(&mut s, pond);
+            assert_eq!(s.buildings.buildings.iter().filter(|b| !b.is_complete()).count(), 1);
+            assert!(s.buildings.buildings.iter().any(|b| b.kind == BuildingKind::of("Stockpile") && sim::ponds::pond_of_building(&s, b.id) == pond));
+            s.buildings.buildings.iter_mut().find(|b| b.id == site).unwrap().status = Status::Complete;
+            s.work.place_mut(site).unwrap().site = None;
+            assert!(sim::pond_ai::construction_choice(&s, pond).is_some());
+        }
+    }
+}
+
+#[test]
 fn directive_building_needs_use_shared_priorities_limits_and_crowding() {
     use sim::buildings::{Good, Status};
     let mut s = small_valley_sim();
@@ -1065,6 +2097,9 @@ fn directive_building_needs_use_shared_priorities_limits_and_crowding() {
     s.water.ice.as_mut_slice().fill(0.0);
     let pond = test_pond(&mut s, 20, (4..=20).flat_map(|y| (8..=30).map(move |x| (x, y))).collect());
     let second = test_pond(&mut s, 36, (27..=36).flat_map(|y| (8..=30).map(move |x| (x, y))).collect());
+    let cells: Vec<_> = s.buildings.buildings.iter().filter_map(|b| b.dam.as_ref())
+        .flat_map(|d| d.cells.iter().map(|c| (c.cell, c.target))).collect();
+    s.water.raise_dam(&cells).unwrap();
     let home = test_building(&mut s, BuildingKind::home(), (10, 7));
     let food = test_building(&mut s, BuildingKind::of("FoodCache"), (14, 7));
     let sticks = test_building(&mut s, BuildingKind::of("StickPile"), (18, 7));
@@ -1107,7 +2142,7 @@ fn removed_grow_directive_loads_as_balanced() {
 }
 
 #[test]
-fn managed_haul_stages_exports_at_an_authorized_landing() {
+fn managed_haul_stages_exports_at_an_automatically_connected_landing() {
     use sim::buildings::{Good, Status};
 
     let mut s = small_valley_sim();
@@ -1134,7 +2169,7 @@ fn managed_haul_stages_exports_at_an_authorized_landing() {
     assert_eq!(sim::ponds::pond_of_building(&s, local), source);
     assert_eq!(sim::ponds::pond_of_building(&s, project), destination);
     s.buildings.stores.put_at(local, sticks, 42.0).unwrap();
-    s.apply(Command::SetRaftRoute { a, b, on: true }).unwrap();
+    assert!(sim::raft_landing::route_established(&s, a, b));
     settle_second_pond(&mut s, destination, (14, 29));
     s.apply(Command::SetPondDirective { pond: source, directive: sim::PondDirective::Balanced }).unwrap();
     assert!(s.work.fills.is_empty());
@@ -1406,4 +2441,143 @@ fn cultivation_planter_waits_for_local_habitat() {
     }
     assert!(s.resources.at(cell).any(|r| sp.matches_resource(r)));
     assert_eq!(fields::planted_count(&s, s.fields.get(id).unwrap()), 1);
+}
+
+#[test]
+fn pending_facing_keeps_dam_repairs_available_and_preserves_upgrade_progress() {
+    use sim::agents::{Assignment, Load, WorkKind};
+    use sim::buildings::Good;
+    let (mut s, pond) = directive_rotation_sim(2);
+    let dam = pond.dam().unwrap();
+    let cell = (20, 10);
+    let target = sim::dams::dam(&s, dam).unwrap().cells[0].target;
+    s.water.raise_dam(&[(cell, target)]).unwrap();
+    *s.water.dam_integrity.get_mut(cell.0, cell.1).unwrap() = 0.1;
+    let stock = test_building(&mut s, BuildingKind::of("Stockpile"), (16, 11));
+    sim::ponds::step(&mut s);
+    s.buildings.stores.put_at(stock, Good::of("Sticks"), 20.0).unwrap();
+    sim::maintenance::order(&mut s, dam, sim::maintenance::Refit::Facing).unwrap();
+    let upgrade = s.work.place(dam).unwrap().site.clone().unwrap();
+    let mut ag = s.agents.get(s.colony.beavers[0].id).unwrap().clone();
+    ag.assignment = Some(Assignment::Mend(Some(dam)));
+    let orders = sim::work::orders(&s, dam, &ag, true);
+    assert!(matches!(orders.as_slice(), [sim::work::Order::Carry { good, .. }] if *good == Good::of("Sticks")));
+    assert_eq!(sim::work::wait_reason(&s, s.work.place(dam).unwrap(), true), None);
+    assert_eq!(sim::work::wait_reason(&s, s.work.place(dam).unwrap(), false), Some(sim::jobs::Wait::Good(Good::of("Pebbles"))));
+    ag.load = Some(Load::new(Good::of("Sticks"), sim::dams::sticks_per_step(), true));
+    assert!(matches!(sim::work::orders(&s, dam, &ag, true).as_slice(), [sim::work::Order::Work { kind: WorkKind::Dam, .. }]));
+    assert!(sim::work::apply_labour(&mut s, &mut ag, dam, Some(cell), WorkKind::Dam, 0.0, sim::dams::pack_labour(), sim::works::Spend::Upkeep, true));
+    assert!(sim::dams::integrity(&s, cell) > 0.99);
+    assert_eq!(s.maintenance.jobs.get(&dam), Some(&sim::maintenance::Refit::Facing));
+    assert_eq!(s.work.place(dam).unwrap().site.as_ref(), Some(&upgrade));
+    assert!(sim::work::orders(&s, dam, &ag, true).iter().any(|o| matches!(o, sim::work::Order::Supply(_))));
+}
+
+#[test]
+fn pending_upgrade_keeps_building_repair_materials_separate() {
+    use sim::buildings::Good;
+    let mut s = small_valley_sim();
+    let id = test_building(&mut s, BuildingKind::of("FoodCache"), (14, 13));
+    s.buildings.buildings.iter_mut().find(|b| b.id == id).unwrap().condition = 0.5;
+    sim::maintenance::order(&mut s, id, sim::maintenance::Refit::Facing).unwrap();
+    s.work.deliver(id, Good::of("Pebbles"), 0.5).unwrap();
+    let upgrade = s.work.place(id).unwrap().site.clone().unwrap();
+    let spot = sim::supply::Spot::building(id);
+    let needs = sim::supply::needs(&s, spot);
+    assert!(needs.iter().any(|&(g, _)| g == Good::of("Sticks")));
+    assert!(!needs.iter().any(|&(g, _)| g == Good::of("Pebbles")));
+    for (good, amount) in needs { assert!(sim::supply::deposit_owned(&mut s, spot, good, amount, sim::ponds::PondId::NONE) > 0.0); }
+    assert!(sim::maintenance::mend_ready(&s, id));
+    assert!(sim::maintenance::mend(&mut s, id, 100.0));
+    assert_eq!(s.buildings.building(id).unwrap().condition, 1.0);
+    assert_eq!(s.work.place(id).unwrap().site.as_ref(), Some(&upgrade));
+    assert_eq!(s.maintenance.jobs.get(&id), Some(&sim::maintenance::Refit::Facing));
+    assert!(sim::supply::is_site(&s, spot));
+    assert!(sim::supply::needs(&s, spot).iter().any(|&(g, _)| g == Good::of("Pebbles")));
+}
+
+#[test]
+fn diagnostic_logs_include_names_timestamps_roles_travel_and_building_changes() {
+    use sim::agents::{Assignment, Task};
+    let mut s = small_valley_sim();
+    let who = s.colony.beavers[0].id;
+    s.colony.beavers[0].name = "Logtest".into();
+    let building = test_building(&mut s, BuildingKind::of("FoodCache"), (14, 13));
+    let dir = std::env::temp_dir().join(format!("beaver_trace_test_{}", std::process::id()));
+    let mut log = sim::diagnostics::DiagnosticLog::open(&dir, &s).unwrap();
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.assignment = Some(Assignment::Mend(Some(building)));
+    ag.task = Task::Move { from: None, to: sim::agents::Dest::Store(building), good: sim::buildings::Good::of("Sticks"), haul: false };
+    ag.path = Some(sim::nav::Path { steps: vec![((13, 13), sim::nav::Gait::Walk)], cost: 1.0 });
+    s.time_days += STEP_DAYS as f64;
+    s.steps += 1;
+    log.capture(&s).unwrap();
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.cell = (13, 13);
+    ag.trail = vec![((13, 13), sim::nav::Gait::Walk)];
+    ag.path = None;
+    ag.task = Task::Idle;
+    s.work.place_mut(building).unwrap().paused = true;
+    sim::maintenance::order(&mut s, building, sim::maintenance::Refit::Facing).unwrap();
+    s.time_days += STEP_DAYS as f64;
+    s.steps += 1;
+    log.capture(&s).unwrap();
+    log.capture(&s).unwrap();
+    log.finish(&s).unwrap();
+    drop(log);
+    let path = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(rows.iter().all(|r| r["timestamp_unix_ms"].as_u64().is_some() && r["game_day"].as_f64().is_some()));
+    assert!(rows.windows(2).all(|r| r[0]["sequence"].as_u64().unwrap() < r[1]["sequence"].as_u64().unwrap()));
+    assert!(rows.iter().any(|r| r["event"] == "trip_started" && r["data"]["name"] == "Logtest"));
+    assert!(rows.iter().any(|r| r["event"] == "trip_ended" && r["data"]["arrived"] == true));
+    assert_eq!(rows.iter().filter(|r| r["event"] == "travel").count(), 1);
+    assert!(rows.iter().any(|r| r["data"]["state"]["role"] == "Mender" && r["data"]["state"]["name"] == "Logtest"));
+    assert!(rows.iter().any(|r| r["data"]["entity"] == "building" && r["data"]["state"]["refit"] == "Facing" && r["data"]["state"]["paused"] == true));
+    assert_eq!(rows.last().unwrap()["event"], "session_ended");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn simulation_thread_logs_commands_while_paused_and_flushes_on_shutdown() {
+    let s = small_valley_sim();
+    let dir = std::env::temp_dir().join(format!("beaver_thread_trace_test_{}", std::process::id()));
+    let worker = SimThread::spawn_logged(s, &dir).unwrap();
+    worker.command(1, Command::SetAutoAssign { pond: sim::ponds::PondId::NONE, on: true }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if worker.poll().is_some_and(|s| s.acknowledged == 1) { break; }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(worker);
+    let path = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(rows.iter().any(|r| r["event"] == "command" && r["data"]["command"].get("SetAutoAssign").is_some()));
+    assert_eq!(rows.last().unwrap()["event"], "session_ended");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pending_facing_keeps_excavation_desilting_available() {
+    let mut s = small_valley_sim();
+    s.time_days = 130.0;
+    s.resources.keep(|_| false);
+    s.water.ice.as_mut_slice().fill(0.0);
+    test_building(&mut s, BuildingKind::of("Earthworks"), (31, 30));
+    let id = sim::canals::place_area(&mut s, BuildingKind::of("Pond"), sim::work::Area { min: (25, 12), max: (29, 16) }).unwrap();
+    let cells: Vec<_> = {
+        let canal = sim::canals::canal_mut(&mut s, id).unwrap();
+        for c in &mut canal.cells { c.done = true; }
+        canal.cells.iter().map(|c| (c.cell, c.target)).collect()
+    };
+    for &(cell, target) in &cells { *s.height.get_mut(cell.0, cell.1).unwrap() = target; }
+    let (cell, target) = cells[0];
+    *s.height.get_mut(cell.0, cell.1).unwrap() = target + 0.5;
+    sim::maintenance::order(&mut s, id, sim::maintenance::Refit::Facing).unwrap();
+    let ag = s.agents.get(s.colony.beavers[0].id).unwrap();
+    assert!(sim::canals::has_work_for(&s, id, true));
+    assert!(sim::work::orders(&s, id, ag, true).iter().any(|o| matches!(o, sim::work::Order::Work { kind: sim::agents::WorkKind::Dig, .. })));
+    assert_eq!(sim::work::wait_reason(&s, s.work.place(id).unwrap(), true), None);
+    assert_eq!(s.maintenance.jobs.get(&id), Some(&sim::maintenance::Refit::Facing));
 }

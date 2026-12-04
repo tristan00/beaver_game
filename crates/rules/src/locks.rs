@@ -93,7 +93,7 @@ pub struct Frame {
     pub half: f32,
 }
 
-fn line_dir(line: &[Cell], c: Cell) -> (f32, f32) {
+pub(crate) fn line_dir(line: &[Cell], c: Cell) -> (f32, f32) {
     const REACH: f32 = 4.5;
     let pts: Vec<(f32, f32)> = line.iter().map(|o| (o.0 as f32 - c.0 as f32, o.1 as f32 - c.1 as f32)).filter(|p| p.0.hypot(p.1) <= REACH).collect();
     if pts.len() < 2 {
@@ -214,7 +214,8 @@ pub fn build(sim: &mut SimState, cell: Cell) {
     for b in &mut sim.buildings.buildings {
         if let Some(g) = b.gates_mut().iter_mut().find(|g| g.cell == cell && g.lock == LockState::Pending) {
             g.lock = LockState::Built;
-            return;
+            break;
         }
     }
+    crate::gates::sync(sim);
 }

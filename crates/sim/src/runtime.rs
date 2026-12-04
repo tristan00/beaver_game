@@ -18,6 +18,7 @@ pub struct Snapshot {
     pub state: SimState,
     pub acknowledged: u64,
     pub results: Vec<CommandResult>,
+    pub diagnostic_error: Option<String>,
 }
 
 pub struct SimThread {
@@ -29,7 +30,14 @@ pub struct SimThread {
 }
 
 impl SimThread {
-    pub fn spawn(mut state: SimState) -> Self {
+    pub fn spawn(state: SimState) -> Self { Self::spawn_with_log(state, None) }
+
+    pub fn spawn_logged(state: SimState, directory: &std::path::Path) -> std::io::Result<Self> {
+        let log = crate::diagnostics::DiagnosticLog::open(directory, &state)?;
+        Ok(Self::spawn_with_log(state, Some(log)))
+    }
+
+    fn spawn_with_log(mut state: SimState, mut log: Option<crate::diagnostics::DiagnosticLog>) -> Self {
         state.client_commands = None;
         state.colony.events.clear();
         state.water.note_on_request();
@@ -39,6 +47,7 @@ impl SimThread {
         let slot_full = Arc::new(AtomicBool::new(false));
         let worker_full = Arc::clone(&slot_full);
         let thread = thread::Builder::new().name("colony-simulation".into()).spawn(move || {
+            let mut diagnostic_error = None;
             let mut paused = true;
             let mut rate = 0.0;
             let mut acc = 0.0;
@@ -55,7 +64,10 @@ impl SimThread {
                 let mut apply = |input| match input {
                     Input::Stop => false,
                     Input::Clock { paused: p, days_per_second } => {
-                        if paused != p || rate != days_per_second { acc = 0.0; }
+                        if paused != p || rate != days_per_second {
+                            acc = 0.0;
+                            crate::diagnostics::write(&mut log, &mut diagnostic_error, |l| l.event(&state, "clock_changed", serde_json::json!({"paused": p, "days_per_second": days_per_second})));
+                        }
                         paused = p; rate = days_per_second.max(0.0); true
                     }
                     Input::Fog { disabled } => {
@@ -63,7 +75,13 @@ impl SimThread {
                         changed = true; true
                     }
                     Input::Command(sequence, command) => {
+                        let description = serde_json::to_value(&command).unwrap_or_default();
                         let result = state.apply(command);
+                        crate::diagnostics::write(&mut log, &mut diagnostic_error, |l| {
+                            l.event(&state, "command", serde_json::json!({"sequence": sequence, "command": description, "result": result}))?;
+                            l.capture(&state)?;
+                            l.flush()
+                        });
                         acknowledged = sequence;
                         results.push(CommandResult { sequence, result });
                         changed = true; true
@@ -87,10 +105,12 @@ impl SimThread {
                     let mut ran = 0u32;
                     while acc >= STEP_DAYS as f64 && ran < 32 {
                         if let Err(error) = crate::step(&mut state, STEP_DAYS) {
-                            results.push(CommandResult { sequence: acknowledged, result: Err(error) });
+                            results.push(CommandResult { sequence: acknowledged, result: Err(error.clone()) });
+                            crate::diagnostics::write(&mut log, &mut diagnostic_error, |l| l.event(&state, "simulation_error", serde_json::json!({"error": format!("{error}")})));
                             paused = true;
                             break;
                         }
+                        crate::diagnostics::write(&mut log, &mut diagnostic_error, |l| l.capture(&state));
                         acc -= STEP_DAYS as f64;
                         changed = true;
                         ran += 1;
@@ -102,6 +122,8 @@ impl SimThread {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
+                crate::diagnostics::write(&mut log, &mut diagnostic_error, |l| l.flush_due());
+                changed |= diagnostic_error.is_some();
                 if changed && published.elapsed() >= gap && !worker_full.load(Ordering::Acquire) {
                     while let Ok(old) = recycled.try_recv() { spare = Some(old); }
                     state.water.note_changes();
@@ -113,11 +135,11 @@ impl SimThread {
                         }
                     };
                     gap = PUBLISH_EVERY.max(copying.elapsed() * COPY_SHARE);
-                    let snapshot = Snapshot { state: copy, acknowledged, results: results.clone() };
+                    let snapshot = Snapshot { state: copy, acknowledged, results: results.clone(), diagnostic_error: diagnostic_error.clone() };
                     worker_full.store(true, Ordering::Release);
                     match publish.try_send(snapshot) {
                         Ok(()) => {
-                            state.colony.events.clear(); results.clear(); changed = false;
+                            state.colony.events.clear(); results.clear(); diagnostic_error = None; changed = false;
                             published = Instant::now();
                         }
                         Err(mpsc::TrySendError::Full(snapshot)) => { spare = Some(snapshot.state); published = Instant::now(); }
@@ -125,6 +147,8 @@ impl SimThread {
                     }
                 }
             }
+            crate::diagnostics::write(&mut log, &mut diagnostic_error, |l| l.finish(&state));
+            if let Some(error) = diagnostic_error { eprintln!("{error}"); }
         }).expect("start simulation sim_thread");
         Self { input, spares, output: Mutex::new(output), slot_full, thread: Some(thread) }
     }
@@ -150,6 +174,6 @@ impl SimThread {
 impl Drop for SimThread {
     fn drop(&mut self) {
         let _ = self.input.send(Input::Stop);
-        self.thread.take();
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
     }
 }
