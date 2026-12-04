@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rules::agents::*;
 use rules::buildings::{BuildingId, Good, Use};
@@ -246,10 +246,6 @@ fn haul_choice(sim: &SimState, mound: BuildingId, ag: &Agent) -> Option<Task> {
     };
     let store_source = |(from, to, good)| (Source::Store(from), to, good);
     let (from, to, good) = rules::stock::fill_move(sim, pond, ok_pair).map(store_source)
-        .or_else(|| rules::stock::stage_raft_move(sim, pond, ok_pair, |cell, to| {
-            in_lodge_range(sim, ag.id, cell) && can_reach_beside(sim, Some(ag.id), ag.cell, &[cell])
-                && reaches_place(sim, ag.id, ag.cell, to)
-        }))
         .or_else(|| rules::stock::balance_move(sim, pond, Some(mound).filter(|b| sim.work.balanced.contains(b)), ok_pair).map(store_source))?;
     Some(Task::Move { from: Some(from), to: Dest::Store(to), good, haul: true })
 }
@@ -288,10 +284,10 @@ fn task_for_duty(sim: &SimState, duty: &Duty, ag: &Agent) -> Option<Task> {
         Duty::Collect(j) => {
             if ag.load.is_some_and(|l| l.amount >= load_cap(sim, ag.id, l.good) - EPS) { return None; }
             if ag.load.is_none() && let Some(t) = pick_ground_pile(sim, ag, j) { return Some(t); }
-            if let Some(src) = ag.source && j.open_target(sim, src, ag.id) {
+            if let Some(src) = ag.source && ag.excluded_target.is_none_or(|c| match src { CollectTarget::Resource(id) => sim.resources.get(id).is_none_or(|r| r.cell != c), CollectTarget::Strata(cell, _) => cell != c }) && j.open_target(sim, src, ag.id) {
                 return Some(Task::Collect { target: src, progress: 0.0 });
             }
-            j.pick(sim, ag.cell)
+            j.pick(sim, ag.cell, ag.excluded_target)
                 .filter(|target| ag.load.is_none() || !matches!(target, CollectTarget::Resource(id) if sim.resources.get(*id).is_some_and(|r| r.kind.is_tree())))
                 .map(|target| Task::Collect { target, progress: ag.load.map_or(0.0, |l| l.amount / load_cap(sim, ag.id, l.good)) })
         }
@@ -450,14 +446,6 @@ fn step_rest(sim: &mut SimState, ag: &mut Agent, dt: f32, fit: bool) {
     }
 }
 
-fn mark_unreachable(sim: &mut SimState, target: CollectTarget) {
-    let until = sim.time_days + UNREACHABLE_RETRY_DAYS;
-    match target {
-        CollectTarget::Resource(id) => { sim.agents.unreachable.insert(id, until); }
-        CollectTarget::Strata(cell, _) => { sim.agents.unreachable_cells.insert(cell, until); }
-    }
-}
-
 fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target: CollectTarget) {
     let job = match duty { Duty::Collect(j) => Some(j), _ => None };
     let (cell, res) = match target {
@@ -486,7 +474,7 @@ fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target
     match walk_beside(sim, ag, dt, &[cell]) {
         None => {
             if !rules::predators::has_threat(sim, Some(ag.id), ag.cell) {
-                mark_unreachable(sim, target);
+                ag.excluded_target = Some(cell);
             } else {
                 ag.next_work_probe = sim.time_days + WORK_PROBE_DAYS * 3.0;
             }
@@ -499,6 +487,7 @@ fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target
     note(ag, true);
     ag.source = Some(target);
     if let Some((rid, ref res)) = res && res.kind.is_tree() {
+        if !worth_fetching(sim, rules::ponds::pond_of_beaver(sim, ag.id), job.unwrap().good_of(res)) { ag.excluded_target = Some(cell); return abandon(ag); }
         if sim.resources.fell(rid, dt * beaver_effort(sim, ag, Job::gathering(ResourceKind::tree())) * FELL_PER_DAY).expect("tree checked") {
             sim.nav.set(res.cell, Surface::Land);
             let rec = sim.deeds.of(ag.id);
@@ -514,7 +503,7 @@ fn step_collect(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, target
         _ => unreachable!(),
     };
     if ag.load.is_none() && !worth_fetching(sim, rules::ponds::pond_of_beaver(sim, ag.id), good) {
-        mark_unreachable(sim, target);
+        ag.excluded_target = Some(cell);
         ag.task = Task::Idle;
         return;
     }
@@ -747,7 +736,7 @@ fn farm_task(sim: &SimState, seedbed: BuildingId, ag: &Agent) -> Option<Task> {
                     && !claimed_res.contains(&r.id)
                     && in_lodge_range(sim, ag.id, r.cell)
                     && !rules::predators::in_view(sim, r.cell)
-                    && sim.agents.unreachable.get(&r.id).is_none_or(|&u| sim.time_days >= u)
+                    && ag.excluded_target != Some(r.cell)
                     && can_reach_beside(sim, Some(ag.id), ag.cell, &[r.cell])
             };
             let target = match area {
@@ -894,7 +883,7 @@ fn step_farm(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, seedbed: 
             match walk_beside(sim, ag, dt, &[cell]) {
                 None => {
                     if !rules::predators::has_threat(sim, Some(ag.id), ag.cell) {
-                        sim.agents.unreachable.insert(target, sim.time_days + UNREACHABLE_RETRY_DAYS);
+                        ag.excluded_target = Some(cell);
                     } else {
                         ag.next_work_probe = sim.time_days + WORK_PROBE_DAYS * 3.0;
                     }
@@ -1058,29 +1047,6 @@ fn step_follow_parent(sim: &mut SimState, ag: &mut Agent, dt: f32) -> bool {
 }
 
 
-fn measure_shore(sim: &mut SimState) {
-    let day = sim.time_days.floor();
-    let key = (sim.water.nav_revision, sim.water.topology_revision);
-    if sim.ponds.shore_limits.is_empty() || (!sim.agents.shore.1.is_empty() && (sim.agents.shore.0 == day || sim.agents.shore_key == Some(key))) { return; }
-    let (w, h) = (sim.nav.surface.width(), sim.nav.surface.height());
-    let (mut d, mut queue) = (vec![u16::MAX; w * h], VecDeque::new());
-    for (i, s) in sim.nav.surface.as_slice().iter().enumerate() {
-        if matches!(s, Surface::Water | Surface::Canal) { d[i] = 0; queue.push_back(i); }
-    }
-    while let Some(i) = queue.pop_front() {
-        let (x, y) = ((i % w) as i64, (i / w) as i64);
-        for (dx, dy) in [(-1i64, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
-            let (nx, ny) = (x + dx, y + dy);
-            if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                let j = ny as usize * w + nx as usize;
-                if d[j] == u16::MAX { d[j] = d[i] + 1; queue.push_back(j); }
-            }
-        }
-    }
-    sim.agents.shore = (day, d);
-    sim.agents.shore_key = Some(key);
-}
-
 fn tidy(sim: &mut SimState) {
     let alive: std::collections::HashSet<BeaverId> = sim.colony.beavers.iter().map(|b| b.id).collect();
     let mut standing: std::collections::HashMap<BuildingId, bool> = std::collections::HashMap::with_capacity(sim.buildings.buildings.len());
@@ -1125,105 +1091,111 @@ fn reaches_place(sim: &SimState, who: BeaverId, from: Cell, b: BuildingId) -> bo
 
 fn next_task(sim: &mut SimState, duty: &Duty, ag: &mut Agent) -> Option<Task> {
     if !sim.colony.beaver(ag.id).is_some_and(|b| b.can_work() && !b.resting) { return None; }
-    let next = task_for_duty(sim, duty, ag);
-    let changed = ag.source.is_some_and(|old| match &next {
-        Some(Task::Collect { target, .. }) => old != *target,
-        Some(Task::Move { from: Some(Source::Pile(_)), .. }) => true,
-        _ => false,
-    });
-    if !ag.retarget && next.is_some() && !changed { return next; }
-    ag.retarget = false;
-    ag.watch_days = 0.0;
-    let previous = std::mem::replace(&mut ag.task, Task::Idle);
-    sim.agents.by_id.insert(ag.id, ag.clone());
-    let rotated = rules::jobs::rotate_worker(sim, ag.id);
-    *ag = sim.agents.by_id.remove(&ag.id).unwrap();
-    if rotated {
-        ag.source = None;
-        return if ag.load.is_some() { Some(carry_task(ag.load)) } else { task_for_duty(sim, &duty_of(sim, ag, true), ag) };
-    }
-    ag.task = previous;
-    if next.is_some() { return next; }
-    if ag.load.is_some() { return Some(carry_task(ag.load)); }
-    let (who, at) = (ag.id, ag.cell);
-    let seat = sim.work.slot_of(who);
-    let (current, role) = match (seat, ag.assignment) {
-        (Some((b, _, r)), _) => (Some(b), r.duty()),
-        (None, Some(Assignment::Build(cur))) => (cur, JobDuty::Build),
-        (None, Some(Assignment::Mend(cur))) => (cur, JobDuty::Mend),
-        (None, Some(Assignment::Area(kind, area))) => return recentre(sim, ag, |la| Assignment::Area(kind, la), area),
-        (None, Some(Assignment::Strata(role, area))) => return recentre(sim, ag, |la| Assignment::Strata(role, la), area),
-        _ => return None,
-    };
-    if !matches!(role, JobDuty::Build | JobDuty::Gather | JobDuty::Mend) { return None; }
-    let mut places: Vec<BuildingId> = sim.work.places.iter().map(|p| p.building).collect();
-    if role == JobDuty::Mend {
-        places.extend(sim.buildings.buildings.iter().filter(|b| rules::maintenance::needs_mending(sim, b) && sim.work.place(b.id).is_none()).map(|b| b.id));
-    }
-    let mut crowds: std::collections::HashMap<BuildingId, usize> = std::collections::HashMap::new();
-    for p in &sim.work.places {
-        let n = p.slots.iter().filter(|s| s.beaver.is_some_and(|w| w != who)).count();
-        if n > 0 { *crowds.entry(p.building).or_insert(0) += n; }
-    }
-    for a in sim.agents.by_id.values() {
-        if a.id == who { continue; }
-        if let Some(Assignment::Build(Some(b)) | Assignment::Mend(Some(b))) = a.assignment {
-            *crowds.entry(b).or_insert(0) += 1;
+    let excluded = ag.excluded_target;
+    let result = (|| {
+        let next = task_for_duty(sim, duty, ag);
+        let changed = ag.source.is_some_and(|old| match &next {
+            Some(Task::Collect { target, .. }) => old != *target,
+            Some(Task::Move { from: Some(Source::Pile(_)), .. }) => true,
+            _ => false,
+        });
+        if !ag.retarget && next.is_some() && !changed { return next; }
+        ag.retarget = false;
+        ag.watch_days = 0.0;
+        let previous = std::mem::replace(&mut ag.task, Task::Idle);
+        sim.agents.by_id.insert(ag.id, ag.clone());
+        let rotated = rules::jobs::rotate_worker(sim, ag.id);
+        *ag = sim.agents.by_id.remove(&ag.id).unwrap();
+        ag.excluded_target = excluded;
+        if rotated {
+            ag.source = None;
+            return if ag.load.is_some() { Some(carry_task(ag.load)) } else { task_for_duty(sim, &duty_of(sim, ag, true), ag) };
         }
-    }
-    let crowd = |b: BuildingId| crowds.get(&b).copied().unwrap_or(0);
-    let my_pond = rules::ponds::pond_of_beaver(sim, who);
-    let pond_ok = |b: BuildingId| {
-        let site = rules::ponds::pond_of_building(sim, b);
-        site == my_pond || matches!(role, JobDuty::Build | JobDuty::Mend) && rules::ponds::can_work_site(sim, my_pond, site)
-    };
-    let pick = if role == JobDuty::Mend {
-        let mut cands: Vec<(f32, BuildingId)> = places.into_iter()
-            .filter(|&b| Some(b) != current && pond_ok(b) && place_in_lodge_range(sim, who, b) && place_needs_menders(sim, b) && reaches_place(sim, who, at, b))
-            .map(|b| {
-                let d = (place_dist(sim, at, b) as f32).sqrt();
-                (rules::work::urgency(sim, b) / ((1.0 + d / 40.0) * (1.0 + crowd(b) as f32 * 0.5)), b)
-            })
-            .collect();
-        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        cands.into_iter().find_map(|(_, b)| task_for_duty(sim, &duty_at(sim, who, b, 0, role), ag).map(|t| (b, 0, t)))
-    } else {
-        let mut best: Option<((std::cmp::Reverse<bool>, usize, usize, BuildingId), usize, Task)> = None;
-        for b in places {
-            if Some(b) == current || !pond_ok(b) || !place_in_lodge_range(sim, who, b) || (role == JobDuty::Build && !place_needs_builders(sim, b)) { continue; }
-            let slot = match seat {
-                Some((_, _, r)) => {
-                    let Some(s) = sim.work.place(b).filter(|p| place_open(sim, p) && p.site.is_none()).and_then(|p| p.open_seat(|x| x == r)) else { continue };
-                    s.0
-                }
-                None => 0,
-            };
-            if sim.buildings.building(b).is_some_and(|x| sim.buildings.unusable(x, &sim.water.depth)) || !reaches_place(sim, who, at, b) { continue; }
-            let key = (std::cmp::Reverse(sim.maintenance.jobs.contains_key(&b)), crowd(b), place_dist(sim, at, b), b);
-            if best.as_ref().is_some_and(|(cur, _, _)| key >= *cur) { continue; }
-            if let Some(t) = task_for_duty(sim, &duty_at(sim, who, b, slot, role), ag) {
-                best = Some((key, slot, t));
+        ag.task = previous;
+        if next.is_some() { return next; }
+        if ag.load.is_some() { return Some(carry_task(ag.load)); }
+        let (who, at) = (ag.id, ag.cell);
+        let seat = sim.work.slot_of(who);
+        let (current, role) = match (seat, ag.assignment) {
+            (Some((b, _, r)), _) => (Some(b), r.duty()),
+            (None, Some(Assignment::Build(cur))) => (cur, JobDuty::Build),
+            (None, Some(Assignment::Mend(cur))) => (cur, JobDuty::Mend),
+            (None, Some(Assignment::Area(kind, area))) => return recentre(sim, ag, |la| Assignment::Area(kind, la), area),
+            (None, Some(Assignment::Strata(role, area))) => return recentre(sim, ag, |la| Assignment::Strata(role, la), area),
+            _ => return None,
+        };
+        if !matches!(role, JobDuty::Build | JobDuty::Gather | JobDuty::Mend) { return None; }
+        let mut places: Vec<BuildingId> = sim.work.places.iter().map(|p| p.building).collect();
+        if role == JobDuty::Mend {
+            places.extend(sim.buildings.buildings.iter().filter(|b| rules::maintenance::needs_mending(sim, b) && sim.work.place(b.id).is_none()).map(|b| b.id));
+        }
+        let mut crowds: std::collections::HashMap<BuildingId, usize> = std::collections::HashMap::new();
+        for p in &sim.work.places {
+            let n = p.slots.iter().filter(|s| s.beaver.is_some_and(|w| w != who)).count();
+            if n > 0 { *crowds.entry(p.building).or_insert(0) += n; }
+        }
+        for a in sim.agents.by_id.values() {
+            if a.id == who { continue; }
+            if let Some(Assignment::Build(Some(b)) | Assignment::Mend(Some(b))) = a.assignment {
+                *crowds.entry(b).or_insert(0) += 1;
             }
         }
-        best.map(|((_, _, _, to), slot, t)| (to, slot, t))
-    };
-    let (to, slot, task) = pick?;
-    match seat {
-        Some(_) => {
-            if rules::jobs::seat_in_workplace(sim, to, slot, who).is_err() { return None; }
-            ag.assignment = None;
+        let crowd = |b: BuildingId| crowds.get(&b).copied().unwrap_or(0);
+        let my_pond = rules::ponds::pond_of_beaver(sim, who);
+        let pond_ok = |b: BuildingId| {
+            let site = rules::ponds::pond_of_building(sim, b);
+            site == my_pond || matches!(role, JobDuty::Build | JobDuty::Mend) && rules::ponds::can_work_site(sim, my_pond, site)
+        };
+        let pick = if role == JobDuty::Mend {
+            let mut cands: Vec<(f32, BuildingId)> = places.into_iter()
+                .filter(|&b| Some(b) != current && pond_ok(b) && place_in_lodge_range(sim, who, b) && place_needs_menders(sim, b) && reaches_place(sim, who, at, b))
+                .map(|b| {
+                    let d = (place_dist(sim, at, b) as f32).sqrt();
+                    (rules::work::urgency(sim, b) / ((1.0 + d / 40.0) * (1.0 + crowd(b) as f32 * 0.5)), b)
+                })
+                .collect();
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            cands.into_iter().find_map(|(_, b)| task_for_duty(sim, &duty_at(sim, who, b, 0, role), ag).map(|t| (b, 0, t)))
+        } else {
+            let mut best: Option<((std::cmp::Reverse<bool>, usize, usize, BuildingId), usize, Task)> = None;
+            for b in places {
+                if Some(b) == current || !pond_ok(b) || !place_in_lodge_range(sim, who, b) || (role == JobDuty::Build && !place_needs_builders(sim, b)) { continue; }
+                let slot = match seat {
+                    Some((_, _, r)) => {
+                        let Some(s) = sim.work.place(b).filter(|p| place_open(sim, p) && p.site.is_none()).and_then(|p| p.open_seat(|x| x == r)) else { continue };
+                        s.0
+                    }
+                    None => 0,
+                };
+                if sim.buildings.building(b).is_some_and(|x| sim.buildings.unusable(x, &sim.water.depth)) || !reaches_place(sim, who, at, b) { continue; }
+                let key = (std::cmp::Reverse(sim.maintenance.jobs.contains_key(&b)), crowd(b), place_dist(sim, at, b), b);
+                if best.as_ref().is_some_and(|(cur, _, _)| key >= *cur) { continue; }
+                if let Some(t) = task_for_duty(sim, &duty_at(sim, who, b, slot, role), ag) {
+                    best = Some((key, slot, t));
+                }
+            }
+            best.map(|((_, _, _, to), slot, t)| (to, slot, t))
+        };
+        let (to, slot, task) = pick?;
+        match seat {
+            Some(_) => {
+                if rules::jobs::seat_in_workplace(sim, to, slot, who).is_err() { return None; }
+                ag.assignment = None;
+            }
+            None if role == JobDuty::Build => ag.assignment = Some(Assignment::Build(Some(to))),
+            None => { ag.assignment = Some(Assignment::Mend(Some(to))); mark_mending(sim, to); }
         }
-        None if role == JobDuty::Build => ag.assignment = Some(Assignment::Build(Some(to))),
-        None => { ag.assignment = Some(Assignment::Mend(Some(to))); mark_mending(sim, to); }
-    }
-    Some(task)
+        Some(task)
+    })();
+    ag.excluded_target = None;
+    result
 }
 
 fn recentre(sim: &SimState, ag: &mut Agent, make: impl FnOnce(Area) -> Assignment, area: Area) -> Option<Task> {
     let la = lodge_area(sim, ag.id)?;
     if area == la { return None; }
     let next = make(la);
-    let target = Gather::resolve(sim, Some(ag.id), next)?.pick(sim, ag.cell)?;
+    let target = Gather::resolve(sim, Some(ag.id), next)?.pick(sim, ag.cell, ag.excluded_target)?;
     ag.assignment = Some(next);
     Some(Task::Collect { target, progress: 0.0 })
 }
@@ -1276,7 +1248,6 @@ pub fn step(sim: &mut SimState, dt_days: f32) {
     rules::stock::retire_fills(sim);
     let now = sim.time_days;
     sim.work.piles.spoil(now);
-    measure_shore(sim);
     rules::predators::refresh_safety(sim);
     sync_agents(sim);
     tidy(sim);

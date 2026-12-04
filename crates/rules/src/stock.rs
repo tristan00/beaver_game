@@ -254,54 +254,10 @@ fn route_neighbors(sim: &SimState, dock: BuildingId) -> impl Iterator<Item = Bui
     })
 }
 
-fn incoming_reserves(sim: &SimState, pond: PondId, good: Good) -> f32 {
-    sim.agents.by_id.values().filter_map(|a| {
-        let to = match a.task {
-            Task::Raft { to, leg: 3 | 4, .. } | Task::Move { to: Dest::Store(to), .. } => to,
-            _ => return None,
-        };
-        let load = a.load?;
-        (load.good == good && pond_of_building(sim, to) == pond).then_some(load.amount)
-    }).sum()
-}
-
-pub fn reserve_shortfall(sim: &SimState, pond: PondId, good: Good) -> f32 {
-    let target = crate::jobs::reserve_target(sim, pond, good);
-    if target <= crate::work::EPS { return 0.0; }
-    (target - totals(sim, Some(pond), good).usable - incoming_reserves(sim, pond, good)).max(0.0)
-}
-
-pub fn export_demand(sim: &SimState, pond: PondId, good: Good) -> f32 {
-    let partners: std::collections::BTreeSet<_> = sim.ponds.routes.iter()
-        .filter(|&&(a, b)| crate::raft_landing::route_operational(sim, a, b))
-        .filter_map(|&(a, b)| {
-            let (from, to) = (pond_of_building(sim, a), pond_of_building(sim, b));
-            if from == pond { Some(to) } else if to == pond { Some(from) } else { None }
-        }).collect();
-    partners.into_iter().map(|other| reserve_shortfall(sim, other, good)).sum()
-}
-
-fn raft_surplus(sim: &SimState, pond: PondId, good: Good) -> f32 {
-    (totals(sim, Some(pond), good).usable - crate::jobs::reserve_target(sim, pond, good)).max(0.0)
-}
-
-fn raft_committed(sim: &SimState, dock: BuildingId, good: Good) -> f32 {
-    sim.agents.by_id.values().filter_map(|a| {
-        let Task::Raft { to, leg: 3 | 4, .. } = a.task else { return None };
-        let load = a.load?;
-        (to == dock && load.good == good).then_some(load.amount)
-    }).sum()
-}
-
-fn raft_transfer_goal(sim: &SimState, from: BuildingId, to: BuildingId, good: Good) -> f32 {
-    let request = reserve_shortfall(sim, pond_of_building(sim, to), good)
-        .min(sim.buildings.store_space(to, good) - raft_committed(sim, to, good));
-    if request <= crate::work::EPS { return 0.0; }
-    request.min(raft_surplus(sim, pond_of_building(sim, from), good))
-}
-
 pub fn raft_cargo_limit(sim: &SimState, from: BuildingId, to: BuildingId, good: Good) -> f32 {
-    raft_transfer_goal(sim, from, to, good).min(sim.buildings.stores.stock_of(from, good))
+    let source = sim.buildings.stores.stock_of(from, good);
+    let target = sim.buildings.stores.stock_of(to, good);
+    ((source - target) * 0.5).max(0.0).min(source).min(sim.buildings.store_space(to, good))
 }
 
 pub fn raft_objective_at(sim: &SimState, dock: BuildingId) -> bool {
@@ -314,40 +270,15 @@ pub fn raft_balance_move(sim: &SimState, home_dock: BuildingId) -> Option<(Build
     if !raft_dispatch_enabled(sim, home_dock)
         || !sim.buildings.building(home_dock).is_some_and(|b| store_accessible(sim, b)) { return None; }
     route_neighbors(sim, home_dock).flat_map(|other| [(home_dock, other), (other, home_dock)])
-        .flat_map(|(from, to)| Good::all().map(move |g| (from, to, g, raft_cargo_limit(sim, from, to, g))))
-        .filter(|&(from, to, g, qty)| qty > crate::work::EPS && !sim.agents.by_id.values().any(|a|
+        .flat_map(|(from, to)| Good::all().map(move |g| (from, to, g, sim.buildings.stores.stock_of(from, g) - sim.buildings.stores.stock_of(to, g))))
+        .filter(|&(from, to, g, qty)| qty > crate::work::EPS && raft_cargo_limit(sim, from, to, g) > crate::work::EPS && !sim.agents.by_id.values().any(|a|
             matches!(a.task, Task::Raft { from: f, to: t, good, leg: 0..=2, .. } if f == from && good == g
-                && pond_of_building(sim, t) == pond_of_building(sim, to))))
+                && t == to)))
         .max_by(|a, b| a.3.total_cmp(&b.3).then_with(|| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2))))
         .map(|(from, to, g, _)| (from, to, g))
 }
 
-pub fn stage_raft_move(sim: &SimState, pond: PondId, allow_store: impl Fn(BuildingId, BuildingId) -> bool,
-    allow_pile: impl Fn(Cell, BuildingId) -> bool) -> Option<(Source, BuildingId, Good)> {
-    if !managed(sim, pond) { return None; }
-    let moving = in_flight(sim);
-    sim.buildings.buildings.iter().filter(|dock| dock.kind.docks_rafts()
-        && pond_of_building(sim, dock.id) == pond && store_accessible(sim, dock))
-        .find_map(|dock| route_neighbors(sim, dock.id).find_map(|other| {
-            Good::all().find_map(|g| {
-                let requested = raft_transfer_goal(sim, dock.id, other, g).min(crate::raft_landing::RAFT_LOADS * crate::agents::load_size(g));
-                let incoming = incoming_of(&moving, dock.id, g);
-                let staged = sim.buildings.stores.stock_of(dock.id, g) + incoming;
-                let room = sim.buildings.store_space(dock.id, g) - incoming;
-                if requested - staged <= crate::work::EPS || room <= crate::work::EPS { return None; }
-                open_stores_in_pond(sim, pond, g)
-                    .filter(|b| b.id != dock.id && !b.kind.docks_rafts() && allow_store(b.id, dock.id))
-                    .find(|b| sim.buildings.stores.stock_of(b.id, g) - leaving_of(&moving, b.id, g) > crate::work::EPS)
-                    .map(|b| Source::Store(b.id))
-                    .or_else(|| sim.work.piles.items.iter().find(|p| p.good == g && p.amount > crate::work::EPS
-                        && pile_open(sim, pond, p) && allow_pile(p.cell, dock.id)).map(|p| Source::Pile(p.id)))
-                    .map(|source| (source, dock.id, g))
-            })
-        }))
-}
-
 pub fn haul_objective(sim: &SimState, pond: PondId) -> bool {
     fill_move(sim, pond, |_, _| true).is_some()
-        || stage_raft_move(sim, pond, |_, _| true, |_, _| true).is_some()
         || balance_move(sim, pond, None, |_, _| true).is_some()
 }

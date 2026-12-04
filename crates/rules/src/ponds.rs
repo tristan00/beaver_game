@@ -85,7 +85,8 @@ pub struct Ponds {
     #[serde(skip)]
     pub rotation_turns: BTreeMap<PondId, u64>,
     pub leaders: BTreeMap<PondId, BeaverId>,
-    pub shore_limits: BTreeMap<(PondId, Job), u16>,
+    #[serde(serialize_with = "crate::empty_save_map", deserialize_with = "crate::discard_save_map::<_, (PondId, Job), u16>")]
+    retired_shore_limits: (),
     pub auto_assign: BTreeSet<PondId>,
     #[serde(with = "directive_wire")]
     pub(crate) directives: BTreeMap<PondId, PondDirective>,
@@ -276,17 +277,6 @@ pub fn crowding_of(sim: &SimState, id: BeaverId) -> f32 {
 pub fn leader_aura_of(sim: &SimState, id: BeaverId) -> Modifier {
     let pid = pond_of_beaver(sim, id);
     sim.ponds.leader_aura.get(&pid).copied().unwrap_or(Modifier::ZERO)
-}
-
-pub fn shore_limit(sim: &SimState, pond: PondId, role: Job) -> Option<u16> {
-    sim.ponds.shore_limits.get(&(pond, role)).copied()
-}
-
-pub fn set_shore_limit(sim: &mut SimState, pond: PondId, role: Job, cells: Option<u16>) {
-    match cells {
-        Some(n) => { sim.ponds.shore_limits.insert((pond, role), n); }
-        None => { sim.ponds.shore_limits.remove(&(pond, role)); }
-    }
 }
 
 pub fn auto_assign(sim: &SimState, pond: PondId) -> bool {

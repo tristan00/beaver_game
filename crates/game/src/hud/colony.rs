@@ -99,7 +99,6 @@ fn aura_score(m: sim::traits::Modifier) -> f32 {
         + m.rest.abs() + m.mood.abs() + m.learn.abs() + m.crowd_ease.abs()
 }
 
-const SHORE_STEPS: [u16; 4] = [40, 20, 10, 5];
 
 fn free_dot(r: &mut Ui) {
     r.add(VNode::new(Node { width: Val::Px(7.0), height: Val::Px(7.0), border_radius: BorderRadius::all(Val::Px(3.5)), ..default() })).bg(ACCENT);
@@ -200,18 +199,6 @@ fn work_tab(c: &Ctx, u: &mut Ui) {
                     t.bold(format!("+{}", row.filled - 6), 11.0, MUTED);
                 }
             });
-            if role.row().shore_limit {
-                let now = sim::ponds::shore_limit(s, pid, role);
-                let next = match now {
-                    None => Some(SHORE_STEPS[0]),
-                    Some(n) => SHORE_STEPS.iter().copied().find(|&k| k < n),
-                };
-                r.pebble(Icon::Drop, 10.0, HudAction::Cmd(sim::Command::SetShoreLimit { pond: pid, role, cells: next }), if now.is_some() { Peb::On } else { Peb::Idle })
-                    .tip(Tip::name("Distance from water").with_value(now.map_or("Any".into(), |n| format!("{n}"))));
-                if let Some(n) = now {
-                    r.bold(format!("{n}"), 11.0, INK);
-                }
-            }
             let (add_look, add_tip) = match sim::jobs::role_add_check_pond(s, Some(pid), role) {
                 Ok(p) => (Peb::Idle, Tip::name("Add one").line(s.colony.beaver(p.who).map(|b| b.name.clone()).unwrap_or_default(), "free")),
                 Err(why) => (Peb::Faded, Tip::name("Can't add").line(why, "")),
@@ -293,16 +280,10 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
         pond_column(r, "Stock", 125.0, MUTED);
         pond_column(r, "Usable / Cap", 100.0, MUTED);
         pond_column(r, "Net / day", 85.0, MUTED);
-        if active {
-            pond_column(r, "Raft reserve", 105.0, MUTED);
-            pond_column(r, "Route requests", 105.0, MUTED);
-        }
     });
     for g in Good::all() {
         let (have, cap) = sim::ponds::pond_stock(s, pid, g);
-        let target = if active { sim::jobs::reserve_target(s, pid, g) } else { 0.0 };
-        let exports = if active { sim::stock::export_demand(s, pid, g) } else { 0.0 };
-        if !super::panels::staple(g) && have < 0.5 && cap < 0.5 && target < 0.5 && exports < 0.5 { continue; }
+        if !super::panels::staple(g) && have < 0.5 && cap < 0.5 { continue; }
         let net = s.ledger.pond_net_per_day(pid, g);
         u.row(8.0, |r| {
             r.row(5.0, |x| {
@@ -311,13 +292,6 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
             }).style(|n| n.width = Val::Px(125.0));
             pond_column(r, format!("{have:.0} / {cap:.0}"), 100.0, INK);
             pond_column(r, if s.ledger.has_data() { signed(net) } else { "—".into() }, 85.0, MUTED);
-            if active {
-                let goal = if g == Good::food() {
-                    format!("{:.0} / {:.0} days", sim::jobs::food_reserve_days(s, pid), sim::jobs::food_target_days(s, pid))
-                } else if target > 0.0 { format!("{target:.1}") } else { "—".into() };
-                pond_column(r, goal, 105.0, INK);
-                pond_column(r, if exports > 0.0 { format!("{exports:.1}") } else { "—".into() }, 105.0, MUTED);
-            }
         }).tip(super::panels::pond_good_tip(s, pid, g));
     }
 
@@ -475,11 +449,10 @@ fn families_tab(c: &Ctx, u: &mut Ui) {
     if !pending.is_empty() {
         for req in pending {
             let b = &req.candidate;
-            let left = sim::society::Society::days_to_answer(req, s.time_days);
             u.row(8.0, |r| {
                 r.icon(stage_icon(b.stage), 15.0, ACCENT);
                 r.bold(sim::deeds::beaver_full_name(b), 12.0, INK);
-                r.text(format!("asks to join · {:.0}d", left), 11.0, MUTED);
+                r.text("asks to join", 11.0, MUTED);
                 r.spacer();
                 r.small_button(Some(Icon::Journal), Some("Inspect"), Some(HudAction::Overlay(Some(Overlay::Ledger(LedgerView::candidate(req.id))))), Tip::name("Inspect newcomer"), Small::On);
             });

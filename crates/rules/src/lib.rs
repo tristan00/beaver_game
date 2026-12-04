@@ -231,11 +231,7 @@ impl SimState {
             pond_ai::step(self);
         }
         self.explore();
-        self.society.step_expired(self.time_days, &mut self.colony, &self.buildings);
-        if self.society.should_ask(dt_days, self.time_days, &self.colony) {
-            let fph = self.best_pond_food_per_head();
-            self.society.try_raise(self.seed, &self.resources.flora, self.time_days, &mut self.colony, &self.buildings, fph);
-        }
+        self.society.step(self.seed, &self.resources.flora, dt_days, self.time_days, &mut self.colony, &self.buildings.buildings);
         deeds::step(self, dt_days, new_day);
         names::step(self);
         let closes = self.ledger.closes_day(self.time_days);
@@ -245,18 +241,6 @@ impl SimState {
             run::close_day(self, census.water);
         }
         self.ledger.record(self.time_days, &self.buildings.stores, move || census, move || pstocks);
-    }
-
-    pub fn best_pond_food_per_head(&self) -> f32 {
-        let mut best = 0.0f32;
-        for pid in ponds::active_ponds(self) {
-            let pop = self.colony.beavers.iter().filter(|b| ponds::pond_of_beaver(self, b.id) == pid).count();
-            if pop > 0 {
-                let (food, _) = ponds::pond_stored(self, pid, buildings::Good::food());
-                best = best.max(food / pop as f32);
-            }
-        }
-        best
     }
 
     fn pond_stocks_snapshot(&self) -> std::collections::BTreeMap<ponds::PondId, buildings::PerId<buildings::Good, f32>> {
@@ -270,7 +254,7 @@ impl SimState {
     }
 
     pub fn beaver_conception(&self, id: colony::BeaverId) -> Option<Result<f32, &'static str>> {
-        self.colony.conception(id, &self.buildings, &self.water.depth, &self.ponds)
+        self.colony.conception(id, &self.buildings, &self.water.depth)
     }
 
     pub fn census(&self) -> ledger::Census {
@@ -340,3 +324,11 @@ impl_sim_clone!(
         deeds, supplies, ponds
     ]
 );
+
+fn empty_save_map<S: serde::Serializer>(_: &(), serializer: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&std::collections::BTreeMap::<(), ()>::new(), serializer)
+}
+
+fn discard_save_map<'de, D: serde::Deserializer<'de>, K: serde::Deserialize<'de> + Ord, V: serde::Deserialize<'de>>(deserializer: D) -> Result<(), D::Error> {
+    <std::collections::BTreeMap<K, V> as serde::Deserialize>::deserialize(deserializer).map(|_| ())
+}

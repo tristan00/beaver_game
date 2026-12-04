@@ -1144,12 +1144,10 @@ pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Re
         Tool::Field(sp) => {
             use sim::fields::CellFit;
             let r = sim::fields::FIELD_RANGE;
-            let max = s.world.size.saturating_sub(1);
             for b in sim::fields::completed_seedbeds(s) {
                 let (w, d) = b.kind.spec().footprint;
                 let ctr = (b.pos.0 + w / 2, b.pos.1 + d / 2);
-                let area = sim::work::Area { min: (ctr.0.saturating_sub(r), ctr.1.saturating_sub(r)), max: ((ctr.0 + r).min(max), (ctr.1 + r).min(max)) };
-                draw_work_area(&mut g, h, area, false, Color::WHITE.with_alpha(0.35));
+                dashed_ellipse(&mut g, h, (ctr.0 as f32 + 0.5, ctr.1 as f32 + 0.5), r as f32, r as f32, 96, 0.15, Color::WHITE.with_alpha(0.35));
             }
             if let Some(cell) = hover.cell() {
                 let a = hud.drag_from.unwrap_or(cell);

@@ -175,8 +175,8 @@ pub(super) fn headcount_tip(s: &sim::SimState) -> Tip {
     let mut more = Tip::name("Colony");
     for l in breakdown_lines(s, &sim::hud::headcount_breakdown(s), false) { more.push(l); }
     t.push(TipLine::new("Housing", "").nested(more));
-    t.push(match s.society.newcomers(s.time_days, &s.colony, s.best_pond_food_per_head()) {
-        Ok(n) => TipLine::new("Newcomers", format!("{}/y", num(n))),
+    t.push(match s.society.newcomers(s.time_days, &s.colony, &s.buildings.buildings) {
+        Ok(n) => TipLine::new("Newcomers", format!("{n} offers left this year")),
         Err(why) => TipLine::new("Newcomers", why).color(MUTED),
     });
     let infos = sim::ponds::list(s);

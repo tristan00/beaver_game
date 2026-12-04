@@ -373,7 +373,7 @@ fn beavers_tab(c: &Ctx, u: &mut Ui) {
             r.icon(Icon::Beaver, 15.0, ACCENT);
             r.bold("Asking to join:", 12.0, ACCENT);
             for req in pending {
-                let lbl = format!("{} ({:.0}d)", sim::deeds::beaver_full_name(&req.candidate), sim::society::Society::days_to_answer(req, s.time_days));
+                let lbl = sim::deeds::beaver_full_name(&req.candidate);
                 r.small_button(Some(Icon::Journal), Some(&lbl), Some(HudAction::Overlay(Some(Overlay::Ledger(LedgerView::candidate(req.id))))), Tip::name("Inspect candidate"), Small::On);
             }
         }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(4.0); });

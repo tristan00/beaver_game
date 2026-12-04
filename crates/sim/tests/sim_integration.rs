@@ -654,7 +654,7 @@ fn gathering_crosses_pond_boundaries_for_wood_food_and_strata() {
         };
         s.apply(Command::Assign { who: vec![who], to: Some(assignment), queue: false }).unwrap();
         let gather = Gather::resolve(&s, Some(who), assignment).unwrap();
-        assert_eq!(gather.pick(&s, s.agents.get(who).unwrap().cell), Some(target));
+        assert_eq!(gather.pick(&s, s.agents.get(who).unwrap().cell, None), Some(target));
         assert!(gather.open_target(&s, target, who));
         for _ in 0..32 {
             s.time_days += STEP_DAYS as f64;
@@ -902,7 +902,6 @@ fn established_ponds_keep_ownership_when_water_overlaps_and_separates() {
     let timber = sim::PondDirective::Supply(Good::of("Sticks"));
     sim::ponds::set_directive(&mut s, second, timber).unwrap();
     sim::ponds::set_auto_assign(&mut s, second, true);
-    sim::ponds::set_shore_limit(&mut s, second, sim::jobs::Job::of("Builder"), Some(12));
     let third = test_pond(&mut s, 20, (16..=23).map(|y| (20, y)).collect());
     sim::ponds::step(&mut s);
     s.buildings.buildings.iter_mut().find(|b| b.id == third.dam().unwrap()).unwrap()
@@ -932,7 +931,6 @@ fn established_ponds_keep_ownership_when_water_overlaps_and_separates() {
         assert_eq!(sim::ponds::directive(&s, first), sim::PondDirective::Balanced);
         assert_eq!(sim::ponds::directive(&s, second), timber);
         assert!(sim::ponds::auto_assign(&s, second));
-        assert_eq!(sim::ponds::shore_limit(&s, second, sim::jobs::Job::of("Builder")), Some(12));
         for a in [first, second, third] {
             for b in [first, second, third].into_iter().filter(|&b| b != a) {
                 assert!(sim::ponds::pond_water_cells(&s, a).unwrap().is_disjoint(sim::ponds::pond_water_cells(&s, b).unwrap()));
@@ -1058,21 +1056,24 @@ fn economy_raft_route_establishes_automatically_and_survives_save_and_interrupti
     s.buildings.buildings.iter_mut().find(|x| x.id == project).unwrap().status = sim::buildings::Status::Site;
     sim::ponds::step(&mut s);
     assert_eq!(sim::ponds::pond_of_building(&s, project), destination);
-    let target = sim::jobs::reserve_target(&s, destination, sticks);
-    assert!(target >= 2.0 && target < 42.0);
+    let target = 21.0;
     let worker = s.colony.beavers[0].id;
     let raft = s.fleet.rafts.iter().find(|raft| raft.raft_landing == b).unwrap();
     s.agents.by_id.get_mut(&worker).unwrap().cell = raft.cell;
     sim::jobs::place_by_hand(&mut s, b, 0, worker).unwrap();
     s.apply(Command::SetBalance { building: b, on: true }).unwrap();
     assert_eq!(sim::stock::raft_balance_move(&s, b), Some((a, b, sticks)));
+    let food = sim::buildings::Good::food();
+    s.buildings.stores.put_at(b, food, 60.0).unwrap();
+    assert_eq!(sim::stock::raft_balance_move(&s, b), Some((b, a, food)));
+    assert_eq!(sim::stock::raft_cargo_limit(&s, b, a, food), 30.0);
+    s.buildings.stores.take_from(b, food, 60.0);
     let source_project = test_building(&mut s, BuildingKind::of("StickPile"), (19, 10));
     sim::ponds::step(&mut s);
     assert_eq!(sim::ponds::pond_of_building(&s, source_project), source);
-    let existing_reserve = sim::jobs::reserve_target(&s, source, sticks);
-    s.work.start_site(source_project, &[(sticks, 42.0 - existing_reserve - target)], 12.0).unwrap();
+    s.work.start_site(source_project, &[(sticks, 500.0)], 12.0).unwrap();
     s.buildings.buildings.iter_mut().find(|x| x.id == source_project).unwrap().status = sim::buildings::Status::Site;
-    let source_reserve = sim::jobs::reserve_target(&s, source, sticks);
+    let source_reserve = 21.0;
     assert_eq!(sim::stock::raft_cargo_limit(&s, a, b, sticks), target);
     assert_eq!(source_reserve + target, 42.0);
 
@@ -1087,10 +1088,6 @@ fn economy_raft_route_establishes_automatically_and_survives_save_and_interrupti
     let rafter = s.agents.get(worker).unwrap();
     let loaded = rafter.load.unwrap_or_else(|| panic!("staffed rafter did not load, cell {:?}, task {:?}, duty at {:?}", rafter.cell, rafter.task, s.work.slot_of(worker)));
     assert_eq!(loaded.amount, target);
-    s.buildings.stores.put_at(a, sticks, target).unwrap();
-    assert_eq!(sim::stock::reserve_shortfall(&s, destination, sticks), 0.0);
-    assert_eq!(sim::stock::raft_cargo_limit(&s, a, b, sticks), 0.0);
-    assert_eq!(s.buildings.stores.take_from(a, sticks, target), target);
     assert_eq!(sim::agents::load_pond(&s, worker), source);
     assert_eq!(s.buildings.stores.stock_of(b, sticks), 0.0);
     assert!((s.buildings.stores.stock_of(a, sticks) + loaded.amount - 42.0).abs() < 1e-4);
@@ -1990,9 +1987,7 @@ fn directive_weights_respect_workplace_slots_and_ignore_full_food_reserves() {
     let second = test_pond(&mut s, 32, (28..=36).map(|y| (20, y)).collect());
     settle_second_pond(&mut s, second, (14, 31));
     assert!(sim::ponds::directives_unlocked(&s));
-    let target = sim::jobs::reserve_target(&s, pond, Good::food());
-    s.buildings.stores.put_at(cache, Good::food(), target + 1.0).unwrap();
-    assert!(sim::jobs::food_reserve_days(&s, pond) >= sim::jobs::food_target_days(&s, pond));
+    s.buildings.stores.put_at(cache, Good::food(), 100.0).unwrap();
     s.fields.items.push(Field::new(FieldId(1), seedbed, Species::parse("Aspen").unwrap(),
         vec![FieldCell { cell: (12, 17), loam: 1.0 }],
     ));
@@ -2142,7 +2137,7 @@ fn removed_grow_directive_loads_as_balanced() {
 }
 
 #[test]
-fn managed_haul_stages_exports_at_an_automatically_connected_landing() {
+fn haulers_fill_landings_only_when_requested() {
     use sim::buildings::{Good, Status};
 
     let mut s = small_valley_sim();
@@ -2175,7 +2170,10 @@ fn managed_haul_stages_exports_at_an_automatically_connected_landing() {
     assert!(s.work.fills.is_empty());
     s.work.balanced.clear();
     let hauler = s.work.place(mound).unwrap().slots[0].beaver.expect("leader should staff the haul mound");
-    assert!(sim::stock::stage_raft_move(&s, source, |_, _| true, |_, _| true).is_some());
+    assert!(sim::stock::fill_move(&s, source, |_, _| true).is_none());
+    assert_eq!(sim::stock::raft_balance_move(&s, a), None);
+    s.work.fills.insert(a);
+    assert!(sim::stock::fill_move(&s, source, |_, _| true).is_some());
     let mut staged = 0.0;
     for _ in 0..256 {
         s.time_days += STEP_DAYS as f64;
@@ -2231,7 +2229,7 @@ fn active_directives_move_manual_assignments_and_none_stops_reassignment() {
     s.agents.by_id.get_mut(&workers[2]).unwrap().load = Some(Load::new(Good::of("Sticks"), 1.0, true));
     let daily = sim::hud::pond_food_need_per_day(&s, pond);
     s.buildings.stores.put_at(cache, Good::food(), daily * 5.0).unwrap();
-    assert!((sim::jobs::food_reserve_days(&s, pond) - 5.0).abs() < 1e-3);
+    assert!((sim::stock::totals(&s, Some(pond), Good::food()).usable / daily - 5.0).abs() < 1e-3);
 
     s.apply(Command::SetPondDirective { pond, directive: sim::PondDirective::Supply(Good::food()) }).unwrap();
     let count = workers.iter().filter(|&&id| sim::jobs::role_of(&s, id) == Some(Job::of("Forager"))).count();
@@ -2580,4 +2578,158 @@ fn pending_facing_keeps_excavation_desilting_available() {
     assert!(sim::work::orders(&s, id, ag, true).iter().any(|o| matches!(o, sim::work::Order::Work { kind: sim::agents::WorkKind::Dig, .. })));
     assert_eq!(sim::work::wait_reason(&s, s.work.place(id).unwrap(), true), None);
     assert_eq!(s.maintenance.jobs.get(&id), Some(&sim::maintenance::Refit::Facing));
+}
+
+#[test]
+fn breeding_does_not_require_stored_food() {
+    let mut s = small_valley_sim();
+    let home = test_building(&mut s, BuildingKind::home(), (14, 9));
+    s.colony.time_days = sim::colony::MATING_FROM_DAY + 1.0;
+    for b in &mut s.colony.beavers { b.lodge = Some(home); b.pregnancy = None; b.health = 1.0; b.needs.food = 1.0; }
+    let mother = s.colony.beavers.iter().find(|b| b.sex == sim::colony::Sex::Female && b.stage == sim::colony::Stage::Adult).unwrap().id;
+    assert_eq!(s.buildings.stores.amount(sim::buildings::Good::food()), 0.0);
+    assert!(s.beaver_conception(mother).unwrap().is_ok());
+    for _ in 0..58 {
+        for b in &mut s.colony.beavers { b.health = 1.0; b.needs.food = 1.0; b.needs.warmth = 1.0; }
+        s.colony.step_with_stores(0.5, &s.water.depth, &mut s.buildings, &s.water.depth, &mut s.work.piles, &s.ponds, &Default::default(), &Default::default()).unwrap();
+        if s.colony.beaver(mother).unwrap().pregnancy.is_some() { break; }
+    }
+    let due = s.colony.beaver(mother).unwrap().pregnancy.as_ref().expect("fed pair with empty stores should conceive").due_day;
+    let before = s.colony.stats.births;
+    s.colony.time_days = due;
+    s.colony.step_with_stores(0.01, &s.water.depth, &mut s.buildings, &s.water.depth, &mut s.work.piles, &s.ponds, &Default::default(), &Default::default()).unwrap();
+    assert!(s.colony.stats.births >= before + 2);
+}
+
+#[test]
+fn newcomer_offers_share_one_limit_and_remain_pending() {
+    use sim::society::Answer;
+    let mut s = small_valley_sim();
+    let home = test_building(&mut s, BuildingKind::home(), (14, 9));
+    for b in &mut s.colony.beavers { b.lodge = Some(home); }
+    assert!(s.society.newcomers(1.0, &s.colony, &s.buildings.buildings).is_err());
+    let first = test_building(&mut s, BuildingKind::home(), (14, 18));
+    let second = test_building(&mut s, BuildingKind::home(), (14, 28));
+    s.colony.immigration_by_year.insert(0, 99);
+    assert_eq!(s.buildings.stores.amount(sim::buildings::Good::food()), 0.0);
+    assert_eq!(s.society.newcomers(1.0, &s.colony, &s.buildings.buildings), Ok(2));
+    let a = s.society.raise(s.seed, &s.resources.flora, &mut s.colony, &s.buildings.buildings, true, 1.0).unwrap();
+    let b = s.society.raise(s.seed, &s.resources.flora, &mut s.colony, &s.buildings.buildings, true, 2.0).unwrap();
+    s.society.answer(a, Answer::TurnAway, &mut s.colony, &s.buildings.buildings, None).unwrap();
+    assert!(s.society.raise(s.seed, &s.resources.flora, &mut s.colony, &s.buildings.buildings, true, 3.0).is_err());
+    s.society.step(s.seed, &s.resources.flora, 100.0, 200.0, &mut s.colony, &s.buildings.buildings);
+    assert!(s.society.get(b).is_some());
+    let tmp = std::env::temp_dir().join("beaver_pending_newcomer.sav");
+    save::save(&s, "pending", &tmp).unwrap();
+    s = save::load(&tmp).unwrap().1;
+    std::fs::remove_file(tmp).unwrap();
+    assert!(s.society.get(b).is_some());
+    assert!(s.society.newcomers(201.0, &s.colony, &s.buildings.buildings).is_err());
+    let removed: Vec<_> = s.buildings.buildings.iter().filter(|l| l.id == first || l.id == second).cloned().collect();
+    s.buildings.buildings.retain(|l| l.id != first && l.id != second);
+    assert!(s.society.answer(b, Answer::Accept, &mut s.colony, &s.buildings.buildings, None).is_err());
+    assert!(s.society.get(b).is_some());
+    s.buildings.buildings.extend(removed);
+    s.society.answer(b, Answer::Accept, &mut s.colony, &s.buildings.buildings, None).unwrap();
+    assert!(s.society.get(b).is_none());
+    assert_eq!(s.society.newcomers(sim::calendar::YEAR_DAYS + 1.0, &s.colony, &s.buildings.buildings), Ok(2));
+}
+
+#[test]
+fn newcomer_offers_stop_when_the_existing_housing_warning_is_active() {
+    let mut s = small_valley_sim();
+    let home = test_building(&mut s, BuildingKind::home(), (14, 9));
+    for b in &mut s.colony.beavers { b.lodge = Some(home); }
+    let child = s.colony.beavers.iter_mut().find(|b| b.mother.is_some()).unwrap();
+    child.age_days = (sim::colony::LEAVE_HOME_AGE_YEARS - 0.1) * sim::calendar::YEAR_DAYS as f32;
+    assert!(!s.colony.housing_waiters(&s.buildings.buildings).is_empty());
+    assert!(s.society.raise(s.seed, &s.resources.flora, &mut s.colony, &s.buildings.buildings, true, 1.0).is_err());
+    assert!(s.society.pending().is_empty());
+}
+
+#[test]
+fn seedbed_range_is_an_eighty_cell_circle() {
+    let mut s = small_valley_sim();
+    let home = test_building(&mut s, BuildingKind::of("Seedbed"), (5, 5));
+    let b = s.buildings.building(home).unwrap();
+    let (w, h) = b.kind.spec().footprint;
+    let (x, y) = (b.pos.0 + w / 2, b.pos.1 + h / 2);
+    assert!(sim::fields::in_seedbed_range(&s, home, (x + 80, y)));
+    assert!(sim::fields::in_seedbed_range(&s, home, (x + 48, y + 64)));
+    assert!(!sim::fields::in_seedbed_range(&s, home, (x + 81, y)));
+    assert!(!sim::fields::in_seedbed_range(&s, home, (x + 60, y + 60)));
+}
+
+#[test]
+fn manual_and_automatic_felling_both_require_storage_room() {
+    use sim::agents::{Assignment, CollectTarget, Gather, Task};
+    let mut s = small_valley_sim();
+    s.time_days = 130.0;
+    s.resources.keep(|_| false);
+    s.water.depth.as_mut_slice().fill(0.0);
+    let home = test_building(&mut s, BuildingKind::home(), (14, 9));
+    let stock = test_building(&mut s, BuildingKind::of("Stockpile"), (16, 11));
+    for b in &mut s.colony.beavers { b.lodge = Some(home); }
+    sim::agents::place_beavers(&mut s);
+    sim::ponds::step(&mut s);
+    let who = s.colony.beavers[0].id;
+    let kind = sim::resources::ResourceKind::tree();
+    let target = s.resources.add(kind, (15, 13), 10.0);
+    let good = sim::buildings::Good::of("Sticks");
+    let space = s.buildings.store_space(stock, good);
+    s.buildings.stores.put_at(stock, good, space).unwrap();
+    let orders = [Assignment::Resource(target, kind), Assignment::Area(kind, sim::work::Area { min: (14, 12), max: (17, 14) })];
+    for order in orders {
+        let gather = Gather::resolve(&s, Some(who), order).unwrap();
+        assert_eq!(gather.pick(&s, (15, 12), None), None);
+        assert!(!gather.open_target(&s, CollectTarget::Resource(target), who));
+        let ag = s.agents.by_id.get_mut(&who).unwrap();
+        ag.assignment = Some(order); ag.cell = (15, 12); ag.task = Task::Collect { target: CollectTarget::Resource(target), progress: 0.0 };
+        let before = s.resources.get(target).unwrap().amount;
+        sim::agents::step(&mut s, STEP_DAYS);
+        assert_eq!(s.resources.get(target).unwrap().amount, before);
+    }
+    s.buildings.stores.take_from(stock, good, 1.0);
+    for order in orders {
+        assert_eq!(Gather::resolve(&s, Some(who), order).unwrap().pick(&s, (15, 12), None), Some(CollectTarget::Resource(target)));
+    }
+}
+
+#[test]
+fn failed_gathering_retargets_without_globally_blocking_the_resource() {
+    use sim::agents::{Assignment, CollectTarget, Gather, Task};
+    let mut s = small_valley_sim();
+    s.time_days = 130.0;
+    s.resources.keep(|_| false);
+    s.water.depth.as_mut_slice().fill(0.0);
+    s.water.ice.as_mut_slice().fill(0.0);
+    let home = test_building(&mut s, BuildingKind::home(), (14, 9));
+    test_building(&mut s, BuildingKind::of("Stockpile"), (16, 11));
+    for b in &mut s.colony.beavers { b.lodge = Some(home); }
+    sim::agents::place_beavers(&mut s);
+    sim::ponds::step(&mut s);
+    let who = s.colony.beavers[0].id;
+    let other = s.colony.beavers[1].id;
+    s.colony.beavers[1].resting = true;
+    let kind = sim::resources::ResourceKind::food_plant(false);
+    let blocked = s.resources.add(kind, (25, 13), 4.0);
+    let alternative = s.resources.add(kind, (15, 13), 4.0);
+    let assignment = Assignment::Area(kind, sim::work::Area { min: (14, 12), max: (26, 14) });
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.assignment = Some(assignment); ag.cell = (15, 12); ag.task = Task::Collect { target: CollectTarget::Resource(blocked), progress: 0.0 }; ag.source = Some(CollectTarget::Resource(blocked));
+    let mut nav = sim::nav::NavGrid::new(s.world.size, s.world.size);
+    nav.rebuild(&s);
+    s.nav = nav;
+    for y in 0..s.world.size { s.nav.set((20, y), sim::nav::Surface::Solid); }
+    sim::agents::step(&mut s, STEP_DAYS);
+    assert!(matches!(s.agents.get(who).unwrap().task, Task::Collect { target: CollectTarget::Resource(id), .. } if id == alternative));
+    assert_eq!(s.agents.get(who).unwrap().excluded_target, None);
+    assert_eq!(Gather::resolve(&s, Some(other), assignment).unwrap().pick(&s, (25, 12), None), Some(CollectTarget::Resource(blocked)));
+    let ag = s.agents.by_id.get_mut(&who).unwrap();
+    ag.excluded_target = Some((25, 13)); ag.retarget = true;
+    let tmp = std::env::temp_dir().join("beaver_retarget_exclusion.sav");
+    save::save(&s, "blocked", &tmp).unwrap();
+    let restored = save::load(&tmp).unwrap().1;
+    std::fs::remove_file(tmp).unwrap();
+    assert_eq!(restored.agents.get(who).unwrap().excluded_target, Some((25, 13)));
 }

@@ -29,7 +29,6 @@ pub enum Command {
     FillStore { store: buildings::BuildingId, on: bool },
     AnswerJoin { id: society::RequestId, answer: society::Answer, #[serde(default)] pond: Option<ponds::PondId> },
     CancelSite { building: buildings::BuildingId },
-    SetShoreLimit { #[serde(default)] pond: ponds::PondId, role: jobs::Job, cells: Option<u16> },
     SetAutoAssign { #[serde(default)] pond: ponds::PondId, on: bool },
     SetPondLeader { pond: ponds::PondId, beaver: Option<colony::BeaverId> },
     SetPondDirective { pond: ponds::PondId, directive: ponds::PondDirective },
@@ -106,7 +105,6 @@ impl SimState {
             Command::StaffBuilding { building, delta } => jobs::staff_building(self, building, delta),
             Command::SetPaused { building, paused } => jobs::set_paused(self, building, paused),
             Command::AdjustRole { pond, role, delta } => jobs::adjust_role(self, pond, role, delta),
-            Command::SetShoreLimit { pond, role, cells } => { ponds::set_shore_limit(self, pond, role, cells); Ok(()) }
             Command::SetAutoAssign { pond, on } => {
                 ponds::set_auto_assign(self, pond, on);
                 if on { jobs::auto_assign_pond(self, pond); }

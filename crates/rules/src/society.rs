@@ -1,8 +1,7 @@
-pub use crate::tuning::society::*;
 use std::collections::BTreeSet;
 use crate::buildings::BuildingId;
 use crate::colony::{Beaver, Colony};
-use crate::tuning::colony::{JOIN_ADULT_SHARE, JOIN_MAX_PENDING, JOIN_REQUESTS_PER_YEAR};
+use crate::tuning::colony::{JOIN_ADULT_SHARE, JOIN_REQUESTS_PER_YEAR};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct RequestId(pub u64);
@@ -58,8 +57,11 @@ impl Society {
     }
 
     pub fn raise(&mut self, seed: u64, flora: &str, colony: &mut Colony, buildings: &[crate::buildings::Building], adult: bool, sim_time: f64) -> Result<RequestId, SocietyError> {
-        let at = buildings.iter().find(|b| b.is_home_ready()).map(|b| b.pos);
-        let at = at.ok_or_else(|| SocietyError::Colony("colony has no lodge".into()))?;
+        self.newcomers(sim_time, colony, buildings).map_err(|e| SocietyError::Colony(e.into()))?;
+        let available = self.available_homes(colony, buildings);
+        let home = colony.newcomer_homes(buildings, adult).into_iter().find(|id| available.contains(id))
+            .ok_or_else(|| SocietyError::Colony("No free lodge for this newcomer".into()))?;
+        let at = buildings.iter().find(|b| b.id == home).unwrap().pos;
         let id = RequestId(self.next_id);
         self.next_id += 1;
         let mut taken: BTreeSet<String> = colony.beavers.iter().map(|b| b.name.clone()).collect();
@@ -67,68 +69,34 @@ impl Society {
         let name = crate::names::candidate_name(seed, flora, id.0 ^ 0x5EED, &taken);
         let candidate = colony.roll_candidate(adult, name.clone());
         self.requests.push(JoinRequest { id, name, adult, at, arrived_day: sim_time, candidate });
+        let year = (sim_time / crate::calendar::YEAR_DAYS).floor() as i64;
+        self.asked = Some((year, self.asked.filter(|(y, _)| *y == year).map_or(0, |(_, n)| n) + 1));
         Ok(id)
     }
 
-    pub fn newcomers(&self, sim_time: f64, colony: &Colony, food_per_head: f32) -> Result<f32, &'static str> {
-        if colony.migration_remaining() == 0 {
-            return Err("This year's newcomers have joined");
+    fn available_homes(&self, colony: &Colony, buildings: &[crate::buildings::Building]) -> BTreeSet<BuildingId> {
+        let mut homes: BTreeSet<_> = colony.newcomer_homes(buildings, true).into_iter().collect();
+        for request in &self.requests {
+            if let Some(home) = colony.newcomer_homes(buildings, request.adult).into_iter().find(|id| homes.contains(id)) { homes.remove(&home); }
+            else { return BTreeSet::new(); }
         }
-        if colony.beavers.is_empty() || colony.is_collapsed() {
-            return Err("No colony");
-        }
-        if self.requests.len() >= JOIN_MAX_PENDING {
-            return Err("A request is waiting");
-        }
-        if food_per_head < JOIN_MIN_FOOD_PER_HEAD {
-            return Err("Too little food a head");
-        }
+        homes
+    }
+
+    pub fn newcomers(&self, sim_time: f64, colony: &Colony, buildings: &[crate::buildings::Building]) -> Result<u32, &'static str> {
+        if colony.beavers.is_empty() || colony.is_collapsed() { return Err("No colony"); }
         let year = (sim_time / crate::calendar::YEAR_DAYS).floor() as i64;
-        if self.asked.is_some_and(|(y, n)| y == year && n >= crate::colony::MAX_IMMIGRANTS_PER_YEAR) {
-            return Err("This year's newcomers have asked");
-        }
-        Ok(JOIN_REQUESTS_PER_YEAR)
+        let remaining = JOIN_REQUESTS_PER_YEAR.saturating_sub(self.asked.filter(|(y, _)| *y == year).map_or(0, |(_, n)| n));
+        if remaining == 0 { return Err("Two newcomer offers already arrived this year"); }
+        if !colony.housing_waiters(buildings).is_empty() || self.available_homes(colony, buildings).is_empty() { return Err("No free lodge for another newcomer"); }
+        Ok(remaining)
     }
 
-    pub fn days_to_answer(r: &JoinRequest, sim_time: f64) -> f64 {
-        (JOIN_EXPIRES_DAYS - (sim_time - r.arrived_day)).max(0.0)
-    }
-
-    pub fn step_expired(&mut self, sim_time: f64, colony: &mut Colony, buildings: &crate::buildings::Buildings) {
-        if !self.requests.is_empty() {
-            let (due, waiting): (Vec<JoinRequest>, Vec<JoinRequest>) = std::mem::take(&mut self.requests).into_iter().partition(|r| sim_time - r.arrived_day >= JOIN_EXPIRES_DAYS);
-            self.requests = waiting;
-            for r in due {
-                let _ = colony.admit_candidate(r.candidate, &buildings.buildings, None);
-            }
-        }
-        if colony.migration_remaining() == 0 {
-            self.requests.clear();
-        }
-    }
-
-    pub fn should_ask(&mut self, dt_days: f32, sim_time: f64, colony: &Colony) -> bool {
-        if colony.migration_remaining() == 0 || colony.beavers.is_empty() || colony.is_collapsed() || self.requests.len() >= JOIN_MAX_PENDING {
-            return false;
-        }
-        let year = (sim_time / crate::calendar::YEAR_DAYS).floor() as i64;
-        if self.asked.is_some_and(|(y, n)| y == year && n >= crate::colony::MAX_IMMIGRANTS_PER_YEAR) {
-            return false;
-        }
-        self.unit() < JOIN_REQUESTS_PER_YEAR / crate::calendar::YEAR_DAYS as f32 * dt_days
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_raise(&mut self, seed: u64, flora: &str, sim_time: f64, colony: &mut Colony, buildings: &crate::buildings::Buildings, food_per_head: f32) {
-        if food_per_head < JOIN_MIN_FOOD_PER_HEAD {
-            return;
-        }
-        let year = (sim_time / crate::calendar::YEAR_DAYS).floor() as i64;
+    pub fn step(&mut self, seed: u64, flora: &str, dt_days: f32, sim_time: f64, colony: &mut Colony, buildings: &[crate::buildings::Building]) {
+        if self.newcomers(sim_time, colony, buildings).is_err() { return; }
+        if self.unit() >= JOIN_REQUESTS_PER_YEAR as f32 / crate::calendar::YEAR_DAYS as f32 * dt_days { return; }
         let adult = self.unit() < JOIN_ADULT_SHARE;
-        if self.raise(seed, flora, colony, &buildings.buildings, adult, sim_time).is_ok() {
-            let before = self.asked.filter(|a| a.0 == year).map_or(0, |a| a.1);
-            self.asked = Some((year, before + 1));
-        }
+        let _ = self.raise(seed, flora, colony, buildings, adult, sim_time);
     }
 
     fn unit(&mut self) -> f32 {

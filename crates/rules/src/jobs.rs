@@ -371,54 +371,10 @@ pub fn adjust_role(sim: &mut SimState, pond: PondId, role: Job, delta: i32) -> R
     Ok(())
 }
 
-pub fn food_reserve_days(sim: &SimState, pond: PondId) -> f32 {
-    let need = crate::hud::pond_food_need_per_day(sim, pond);
-    crate::stock::totals(sim, Some(pond), Good::food()).usable / need.max(crate::work::EPS)
-}
-
-pub fn food_target_days(sim: &SimState, _pond: PondId) -> f32 {
-    use crate::calendar::Season;
-    let baseline = crate::colony::BIRTH_MIN_FOOD_DAYS;
-    let season_days = crate::calendar::SEASON_DAYS as f32;
-    let date = crate::calendar::Date::at(sim.time_days);
-    let remaining = season_days - date.day as f32 + 1.0;
-    let buffer = baseline * 2.0;
-    match date.season {
-        Season::Autumn => (buffer + season_days) * (crate::colony::FOOD_SPOILAGE * remaining).exp(),
-        Season::Winter => buffer + remaining,
-        _ => buffer,
-    }
-}
-
 fn pond_project(sim: &SimState, pond: PondId, id: BuildingId) -> bool {
     let owner = crate::ponds::pond_of_building(sim, id);
     owner == pond || (crate::ponds::can_work_site(sim, pond, owner) && sim.colony.beavers.iter().any(|b| b.can_work()
         && crate::ponds::pond_of_beaver(sim, b.id) == pond && crate::agents::place_in_lodge_range(sim, b.id, id)))
-}
-
-pub fn project_need(sim: &SimState, pond: PondId, good: Good) -> f32 {
-    sim.work.places.iter().filter(|p| crate::agents::place_open(sim, p)
-        && crate::ponds::pond_of_building(sim, p.building) == pond)
-        .map(|p| {
-            let building = crate::supply::Spot::building(p.building);
-            let Some(b) = sim.buildings.building(p.building) else { return 0.0 };
-            let mut amount = crate::supply::missing(sim, building, good) + b.gates().iter().map(|g|
-                crate::supply::missing(sim, crate::supply::Spot::cell(p.building, g.cell), good)).sum::<f32>();
-            if b.dam.is_some() && good == crate::dams::material() {
-                amount += crate::dams::loads_left(sim, b.id) as f32 * crate::dams::sticks_per_step();
-            }
-            if crate::canals::spoil_good() == Some(good) && !crate::agents::frozen(sim) {
-                amount += crate::canals::fill_left(sim, b.id);
-            }
-            amount
-        }).sum()
-}
-
-pub fn reserve_target(sim: &SimState, pond: PondId, good: Good) -> f32 {
-    let reserve = if good == Good::food() {
-        food_target_days(sim, pond) * crate::hud::pond_food_need_per_day(sim, pond)
-    } else { 0.0 };
-    reserve + project_need(sim, pond, good)
 }
 
 pub struct Staffing {

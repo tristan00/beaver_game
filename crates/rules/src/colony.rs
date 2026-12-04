@@ -327,7 +327,7 @@ impl Colony {
         self.remove_dead(dt);
         self.pair_and_disperse(&buildings.buildings);
         self.leave_home(&buildings.buildings);
-        self.births(dt, buildings, depth, ponds);
+        self.births(dt, buildings, depth);
         self.depart_unhappy();
         self.families.retain(|f| self.beavers.iter().any(|b| b.family == f.id));
         self.check_collapse();
@@ -524,22 +524,12 @@ impl Colony {
             .sum()
     }
 
-    fn pond_stored_food(buildings: &Buildings, ponds: &crate::ponds::Ponds, pond: crate::ponds::PondId) -> f32 {
-        buildings.stores.inventory.owners_of(Good::food()).into_iter()
-            .filter(|&(owner, _)| ponds.building_pond_of(owner) == pond)
-            .map(|(_, amt)| amt)
-            .sum()
-    }
-
-    fn can_breed(&self, m: &Beaver, buildings: &Buildings, depth: &Grid<f32>, ponds: &crate::ponds::Ponds) -> Option<Result<(), &'static str>> {
+    fn can_breed(&self, m: &Beaver, buildings: &Buildings, depth: &Grid<f32>) -> Option<Result<(), &'static str>> {
         if m.sex != Sex::Female || m.stage != Stage::Adult || m.age_years() >= MAX_BIRTH_AGE_YEARS || m.pregnancy.is_some() { return None; }
         let birth_year = ((self.time_days + GESTATION_DAYS) / DAYS_PER_YEAR).floor() as i64;
         let lodge = m.lodge.and_then(|id| buildings.building(id)).filter(|l| l.is_home_ready());
         let mate = m.mate.and_then(|id| self.beaver(id)).filter(|f| f.family == m.family && f.lodge == m.lodge && f.stage == Stage::Adult);
         let room = LODGE_CAPACITY.saturating_sub(self.beavers.iter().filter(|b| b.lodge == m.lodge).count());
-        let pid = ponds.beaver_pond_of(m.id);
-        let daily_food = self.daily_food_need_pond(ponds, pid) + HUNGER_PER_DAY * MIN_LITTER as f32 * KIT_FOOD_WEIGHT;
-        let food = Self::pond_stored_food(buildings, ponds, pid);
         Some(if m.last_birth_year == birth_year { Err("Had a litter this year") }
             else if m.health < BREED_MIN_HEALTH { Err("Too weak") }
             else if m.needs.food < BREED_MIN_FOOD { Err("Hungry") }
@@ -547,18 +537,17 @@ impl Colony {
             else if lodge.is_some_and(|l| l.home_condition(depth) < BREED_MIN_HOME_CONDITION) { Err("Lodge needs repair") }
             else if mate.is_none() { Err("No mate at home") }
             else if room < MIN_LITTER as usize { Err("Lodge full") }
-            else if food < daily_food * BIRTH_MIN_FOOD_DAYS { Err("Pond food caches too low") }
             else { Ok(()) })
     }
 
-    pub fn conception(&self, id: BeaverId, buildings: &Buildings, depth: &Grid<f32>, ponds: &crate::ponds::Ponds) -> Option<Result<f32, &'static str>> {
+    pub fn conception(&self, id: BeaverId, buildings: &Buildings, depth: &Grid<f32>) -> Option<Result<f32, &'static str>> {
         let b = self.beaver(id)?;
-        let ready = self.can_breed(b, buildings, depth, ponds)?;
+        let ready = self.can_breed(b, buildings, depth)?;
         let crowd = (1.0 - crate::ponds::CROWD_BIRTH_PENALTY * b.pond_crowd.min(1.0)).max(0.2);
         Some(ready.and_then(|()| if (MATING_FROM_DAY..MATING_TO_DAY).contains(&day_of_year(self.time_days)) { Ok(CONCEPTION_CHANCE_PER_DAY * crowd) } else { Err("Out of season") }))
     }
 
-    fn births(&mut self, dt: f32, buildings: &Buildings, depth: &Grid<f32>, ponds: &crate::ponds::Ponds) {
+    fn births(&mut self, dt: f32, buildings: &Buildings, depth: &Grid<f32>) {
         let due: Vec<_> = self.beavers.iter().filter_map(|m| m.pregnancy.as_ref().filter(|p| self.time_days >= p.due_day).map(|p| (m.id, m.family, m.lodge, m.pos, p.father, p.litter))).collect();
         for (mid, fam, lodge, pos, father, litter) in due {
             let mother = self.beavers.iter_mut().find(|b| b.id == mid).unwrap();
@@ -572,7 +561,7 @@ impl Colony {
         }
         self.stats.peak_population = self.stats.peak_population.max(self.beavers.len());
         if !(MATING_FROM_DAY..MATING_TO_DAY).contains(&day_of_year(self.time_days)) { return; }
-        let cands: Vec<_> = self.beavers.iter().filter(|m| self.can_breed(m, buildings, depth, ponds) == Some(Ok(()))).map(|m| (m.id, m.mate.unwrap(), m.lodge, m.pond_crowd)).collect();
+        let cands: Vec<_> = self.beavers.iter().filter(|m| self.can_breed(m, buildings, depth) == Some(Ok(()))).map(|m| (m.id, m.mate.unwrap(), m.lodge, m.pond_crowd)).collect();
         for (id, father, home, pond_crowd) in cands {
             let room = LODGE_CAPACITY.saturating_sub(self.beavers.iter().filter(|b| b.lodge == home).count());
             let crowd = (1.0 - crate::ponds::CROWD_BIRTH_PENALTY * pond_crowd.min(1.0)).max(0.2);
@@ -702,12 +691,6 @@ impl Colony {
         }
     }
 
-    pub fn migration_remaining(&self) -> u32 {
-        if self.is_collapsed() { return 0; }
-        let year = (self.time_days / DAYS_PER_YEAR).floor() as i64;
-        MAX_IMMIGRANTS_PER_YEAR.saturating_sub(self.immigration_by_year.get(&year).copied().unwrap_or(0))
-    }
-
     fn check_collapse(&mut self) {
         if self.collapse.is_some() { return; }
         let cause = if self.beavers.is_empty() { CollapseCause::Extinct } else if !self.beavers.iter().any(|b| b.stage == Stage::Adult) { CollapseCause::NoAdults } else { return };
@@ -830,21 +813,29 @@ impl Colony {
         }
     }
 
+    pub fn housing_waiters(&self, buildings: &[Building]) -> Vec<&Beaver> {
+        if buildings.iter().any(|b| b.kind.is_home() && (!b.is_complete() || !self.beavers.iter().any(|x| x.lodge == Some(b.id)))) { return Vec::new(); }
+        self.beavers.iter().filter(|b| b.lodge.is_none()
+            || b.mate.is_none() && b.age_years() >= LEAVE_HOME_AGE_YEARS - 0.25 && self.lives_with_parent(b)).collect()
+    }
+
+    pub fn newcomer_homes(&self, buildings: &[Building], adult: bool) -> Vec<BuildingId> {
+        let mut homes: Vec<_> = buildings.iter().filter(|l| l.is_home_ready()).filter_map(|l| {
+            let residents: Vec<_> = self.beavers.iter().filter(|b| b.lodge == Some(l.id)).collect();
+            let adults: Vec<_> = residents.iter().filter(|b| b.stage == Stage::Adult).collect();
+            (residents.is_empty() || adult && adults.len() == 1 && adults[0].mate.is_none()).then_some((residents.is_empty(), l.id))
+        }).collect();
+        homes.sort_unstable();
+        homes.into_iter().map(|(_, id)| id).collect()
+    }
+
     pub fn admit_candidate(&mut self, mut cand: Beaver, buildings: &[Building], preferred: Option<&[BuildingId]>) -> Result<BeaverId, ColonyError> {
-        if self.migration_remaining() == 0 { return Err(ColonyError::Invalid(format!("annual migration limit reached ({MAX_IMMIGRANTS_PER_YEAR} a year)"))); }
         let adult = cand.stage == Stage::Adult;
         let allowed = |id: BuildingId| preferred.is_none_or(|ps| ps.contains(&id));
-        let waiting = adult.then(|| self.beavers.iter().find(|b| b.stage == Stage::Adult && b.mate.is_none()
-            && b.lodge.is_some_and(allowed)
-            && self.beavers.iter().filter(|x| x.lodge == b.lodge && x.stage == Stage::Adult).count() == 1).cloned()).flatten();
-        let empty = buildings.iter().find(|l| l.is_home_ready() && allowed(l.id) && !self.beavers.iter().any(|b| b.lodge == Some(l.id))).map(|l| (l.id, l.centre()));
-        let (home, fam, pos) = if let Some(b) = waiting {
-            (b.lodge.unwrap(), b.family, b.pos)
-        } else if let Some((lid, lpos)) = empty {
-            (lid, self.new_family(), lpos)
-        } else {
-            return Err(ColonyError::Invalid("a newcomer needs an empty family lodge or an unpaired adult's home".into()));
-        };
+        let home = self.newcomer_homes(buildings, adult).into_iter().find(|&id| allowed(id))
+            .ok_or_else(|| ColonyError::Invalid("a newcomer needs an empty family lodge or an unpaired adult's home".into()))?;
+        let fam = self.lodge_family(home).unwrap_or_else(|| self.new_family());
+        let pos = buildings.iter().find(|b| b.id == home).unwrap().centre();
         let id = BeaverId(self.fresh());
         cand.id = id;
         cand.family = fam;

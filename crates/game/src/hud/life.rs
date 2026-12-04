@@ -630,21 +630,21 @@ pub fn candidate_body(c: &Ctx, u: &mut Ui, req_id: sim::society::RequestId) {
     let s = c.s;
     let Some(req) = s.society.get(req_id) else {
         u.bold("Newcomer moved on", 18.0, MUTED);
-        u.text("This request has already been answered or expired.", 13.0, MUTED);
+        u.text("This request has already been answered.", 13.0, MUTED);
         return;
     };
     let b = &req.candidate;
     let sex = if b.sex == sim::colony::Sex::Male { "Male" } else { "Female" };
-    let left = sim::society::Society::days_to_answer(req, s.time_days);
+    let homes = s.colony.newcomer_homes(&s.buildings.buildings, req.adult);
     let ponds_with_room: Vec<(sim::ponds::PondId, String)> = sim::ponds::list(s).into_iter()
-        .filter(|p| p.lodges.iter().any(|&l| !s.colony.beavers.iter().any(|x| x.lodge == Some(l))))
+        .filter(|p| p.lodges.iter().any(|l| homes.contains(l)))
         .map(|p| (p.id, p.name)).collect();
     u.row(12.0, |r| {
         r.col(3.0, |x| {
             x.bold(format!("{} · Asks to join", sim::deeds::beaver_full_name(b)), 20.0, INK);
             x.row(8.0, |y| {
                 y.icon(stage_icon(b.stage), 15.0, INK);
-                y.text(format!("{sex} · {} · {} old · {:.0}d to answer", stage_word(b.stage), span(b.age_days as f64), left), 13.0, MUTED);
+                y.text(format!("{sex} · {} · {} old", stage_word(b.stage), span(b.age_days as f64)), 13.0, MUTED);
             });
         });
         r.spacer();
@@ -654,7 +654,7 @@ pub fn candidate_body(c: &Ctx, u: &mut Ui, req_id: sim::society::RequestId) {
                 r.small_button(Some(Icon::Check), Some(&lbl), Some(HudAction::Cmd(sim::Command::AnswerJoin { id: req_id, answer: sim::society::Answer::Accept, pond: Some(*pid) })), Tip::name("Welcome into this pond"), Small::On);
             }
         } else {
-            r.small_button(Some(Icon::Check), Some("Welcome"), Some(HudAction::Cmd(sim::Command::AnswerJoin { id: req_id, answer: sim::society::Answer::Accept, pond: None })), Tip::name("Welcome into the colony"), Small::On);
+            r.small_button(Some(Icon::Check), Some("Welcome"), (!homes.is_empty()).then_some(HudAction::Cmd(sim::Command::AnswerJoin { id: req_id, answer: sim::society::Answer::Accept, pond: None })), Tip::name(if homes.is_empty() { "No free lodge" } else { "Welcome into the colony" }), Small::On);
         }
         r.small_button(Some(Icon::Cross), Some("Turn away"), Some(HudAction::Cmd(sim::Command::AnswerJoin { id: req_id, answer: sim::society::Answer::TurnAway, pond: None })), Tip::name("Turn this beaver away"), Small::Idle);
     });

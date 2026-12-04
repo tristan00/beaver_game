@@ -366,7 +366,7 @@ fn building(c: &Ctx, id: BuildingId) -> VNode {
         if b.kind.docks_rafts() { raft_section(c, u, id, b); }
         if b.kind.balances_rafts() {
             let on = s.work.balanced.contains(&id);
-            let tip = Tip::name("Manual raft dispatch").line("Send surplus to ponds with shortages", "")
+            let tip = Tip::name("Manual raft dispatch").line("Balance this landing with connected landings", "")
                 .line("Managing leaders can also dispatch rafters", "");
             toggle_row(u, Icon::Raft, on, tip, HudAction::Cmd(sim::Command::SetBalance { building: id, on: !on }), "Disable manual dispatch", "Enable manual dispatch");
         } else if b.kind.balances() {

@@ -424,7 +424,7 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
     if let Some(r) = sim.society.pending().first() {
         let mut rows = vec![
             row(if r.adult { "Adult" } else { "Young" }, 1.0, Source::Cell(r.at)),
-            row("Joins in (days)", crate::society::Society::days_to_answer(r, sim.time_days) as f32, Source::None),
+            row("Awaiting your answer", 1.0, Source::None),
         ];
         for t in &r.candidate.genetic_traits {
             rows.push(row(t.name(), 1.0, Source::None));
@@ -449,11 +449,7 @@ pub fn problems(sim: &SimState) -> Vec<Problem> {
 
 fn no_free_lodge(sim: &SimState) -> Option<Problem> {
     let c = &sim.colony;
-    if sim.buildings.buildings.iter().any(|b| b.kind.is_home() && (!b.is_complete() || !c.beavers.iter().any(|x| x.lodge == Some(b.id))))
-    { return None; }
-    let warn_from = crate::colony::LEAVE_HOME_AGE_YEARS - 0.25;
-    let leaving: Vec<_> = c.beavers.iter().filter(|b| b.mate.is_none() && b.age_years() >= warn_from && c.lives_with_parent(b)).collect();
-    let homeless: Vec<_> = c.beavers.iter().filter(|b| b.lodge.is_none() && !leaving.iter().any(|l| l.id == b.id)).collect();
+    let (homeless, leaving): (Vec<_>, Vec<_>) = c.housing_waiters(&sim.buildings.buildings).into_iter().partition(|b| b.lodge.is_none());
     let n = homeless.len() + leaving.len();
     if n == 0 { return None; }
     let rows = leaving.iter().map(|b| {

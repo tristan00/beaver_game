@@ -360,7 +360,7 @@ pub fn in_seedbed_range(sim: &SimState, seedbed: BuildingId, c: Cell) -> bool {
     let Some(b) = sim.buildings.building(seedbed) else { return false };
     let (w, h) = b.kind.spec().footprint;
     let ctr = (b.pos.0 + w / 2, b.pos.1 + h / 2);
-    c.0.abs_diff(ctr.0).max(c.1.abs_diff(ctr.1)) <= FIELD_RANGE
+    crate::agents::dist2(c, ctr) <= FIELD_RANGE * FIELD_RANGE
 }
 
 pub fn completed_seedbeds(sim: &SimState) -> impl Iterator<Item = &crate::buildings::Building> {

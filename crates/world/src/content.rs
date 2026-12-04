@@ -525,7 +525,6 @@ pub struct JobRow {
     pub priority: u32,
     #[serde(default)] pub requires: Option<BuildingKind>,
     #[serde(default)] pub freezes: bool,
-    #[serde(default)] pub shore_limit: bool,
     pub icon: String,
     pub path_colour: [f32; 3],
     #[serde(default)] pub strata: Option<StrataGather>,
