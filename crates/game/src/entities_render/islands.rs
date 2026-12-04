@@ -86,8 +86,8 @@ pub fn cache_island(mb: &mut Mb, f: f32, sticks: u8, mud: u8, far: bool) {
         for z in [-1.05f32, -0.1] {
             stick_c(mb, v(-1.95, h + 0.14, z), v(-0.3, h + 0.14, z), 0.085, col(palette::PEELED));
         }
-        stored_heap(mb, Good::of("Sticks"), sticks, v(-1.12, h + 0.1, -0.58), 1.4);
-        stored_heap(mb, Good::of("Mud"), mud, v(1.12, h + 0.02, -0.58), 1.4);
+        stored_heap(mb, Good::of("Sticks"), sticks, v(-1.12, h + 0.1, -0.58), 1.4, far);
+        stored_heap(mb, Good::of("Mud"), mud, v(1.12, h + 0.02, -0.58), 1.4, far);
     }
     if f < 1.0 && !far {
         site_markers(mb, 3.3, 2.6, 0.0);
@@ -97,7 +97,7 @@ pub fn cache_island(mb: &mut Mb, f: f32, sticks: u8, mud: u8, far: bool) {
 pub fn feed_pile(mb: &mut Mb, f: f32, fill: u8, far: bool) {
     let mut r = Rng(22);
     mb.ellipsoid_g(v(0.0, -0.1, 0.0), v(1.6, 0.25 + 0.1 * f, 1.3), col(palette::MUD_WET), col(palette::DAM_MUD), if far { 8 } else { 12 }, 5);
-    stored_heap(mb, Good::food(), fill, v(0.0, 0.18, 0.0), 2.0);
+    stored_heap(mb, Good::food(), fill, v(0.0, 0.18, 0.0), 2.0, far);
     if !far {
         for i in 0..(8.0 * f) as usize {
             let a = i as f32 * TAU / 8.0;
@@ -126,7 +126,7 @@ pub fn stone_cache(mb: &mut Mb, f: f32, fill: u8, far: bool) {
             mb.ellipsoid_g(v(a.cos() * 1.02, h + s * 0.45 + ring as f32 * 0.22, a.sin() * 0.88), v(s * 1.3, s * 0.7, s), mix(c, hex(0x302C28), 0.32), c, 7, 4);
         }
     }
-    stored_heap(mb, Good::of("Pebbles"), fill, v(0.0, h, 0.0), 1.8);
+    stored_heap(mb, Good::of("Pebbles"), fill, v(0.0, h, 0.0), 1.8, far);
     if f >= 1.0 {
         for i in 0..10 {
             let a = i as f32 * TAU / 10.0 + 0.3;

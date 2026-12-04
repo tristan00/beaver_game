@@ -391,13 +391,17 @@ impl Mb {
         }
     }
 
-    pub fn build(self) -> Mesh {
-        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+    pub fn build_with(self, usage: RenderAssetUsages) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, usage)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.pos)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.nor)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.col)
             .with_inserted_indices(Indices::U32(self.idx))
     }
+
+    pub fn build(self) -> Mesh { self.build_with(RenderAssetUsages::default()) }
+
+    pub fn build_render(self) -> Mesh { self.build_with(RenderAssetUsages::RENDER_WORLD) }
 }
 
 pub fn v(x: f32, y: f32, z: f32) -> Vec3 { Vec3::new(x, y, z) }

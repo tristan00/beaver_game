@@ -59,22 +59,25 @@ fn spawn_camera(mut commands: Commands, orbit: Res<OrbitCamera>) {
         bevy::light::cluster::ClusterConfig::None,
         Tonemapping::SomewhatBoringDisplayTransform,
         DebandDither::Enabled,
-        DistanceFog { color: Color::srgb(0.65, 0.85, 0.93), falloff: FogFalloff::Linear { start: 135.0, end: 420.0 }, ..default() },
+        DistanceFog { color: Color::srgb(0.65, 0.85, 0.93), falloff: FogFalloff::Linear { start: 180.0, end: 460.0 }, ..default() },
         orbit.transform(),
         MainCamera,
     ));
     commands.spawn((
         DirectionalLight { illuminance: 5_200.0, shadow_maps_enabled: SUN_SHADOWS, ..default() },
-        CascadeShadowConfigBuilder { num_cascades: 3, minimum_distance: 1.0, maximum_distance: 260.0, first_cascade_far_bound: 45.0, overlap_proportion: 0.3 }.build(),
+        CascadeShadowConfigBuilder { num_cascades: 4, minimum_distance: 1.0, maximum_distance: 380.0, first_cascade_far_bound: 28.0, overlap_proportion: 0.25 }.build(),
         Transform::from_xyz(-70.0, 90.0, -45.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.insert_resource(GlobalAmbientLight { brightness: crate::terrain_render::AMBIENT_LUX, ..default() });
 }
 
-fn apply_orbit(orbit: Res<OrbitCamera>, mut q: Query<&mut Transform, With<MainCamera>>) {
+fn apply_orbit(orbit: Res<OrbitCamera>, mut q: Query<(&mut Transform, &mut DistanceFog), With<MainCamera>>) {
     if orbit.is_changed() {
-        for mut t in &mut q {
+        let start = (orbit.distance * 1.15).max(160.0);
+        let end = (orbit.distance * 2.65).max(460.0);
+        for (mut t, mut fog) in &mut q {
             *t = orbit.transform();
+            fog.falloff = FogFalloff::Linear { start, end };
         }
     }
 }

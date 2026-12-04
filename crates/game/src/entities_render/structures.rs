@@ -395,7 +395,7 @@ pub fn raft_landing(mb: &mut Mb, f: f32, stock: u32, far: bool) {
     }
     if done {
         for (i, good) in sim::buildings::Good::all().enumerate() {
-            super::goods::stored_heap(mb, good, super::goods::stored_count(stock, good), v(if i % 2 == 0 { -1.15 } else { 1.15 }, deck + 0.04, if i < 2 { -0.7 } else { 0.75 }), 1.2);
+            super::goods::stored_heap(mb, good, super::goods::stored_count(stock, good), v(if i % 2 == 0 { -1.15 } else { 1.15 }, deck + 0.04, if i < 2 { -0.7 } else { 0.75 }), 1.2, far);
         }
     }
     if !done && !far {

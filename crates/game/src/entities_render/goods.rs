@@ -20,12 +20,7 @@ fn leaf(mb: &mut Mb, base: Vec3, tip: Vec3, width: f32, colour: [f32; 3]) {
         let rim = edge + side * sign;
         mb.tri2([base, rim, ridge], mix(colour, hex(0x233B18), 0.16));
         mb.tri2([ridge, rim, tip], colour);
-        for t in [0.3, 0.55, 0.75] {
-            let a = base.lerp(tip, t) + Vec3::Y * 0.008;
-            mb.cyl(a, a + side * sign * (1.0 - t) * 0.8 + (tip - base) * 0.1, 0.002, 0.001, hex(0xA0AD59), colour, 4);
-        }
     }
-    mb.cyl(base, tip, 0.004, 0.001, hex(0x9AA350), colour, 5);
 }
 
 pub(super) fn timber(mb: &mut Mb, a: Vec3, b: Vec3, radius: f32, seed: u32) {
@@ -35,26 +30,12 @@ pub(super) fn timber(mb: &mut Mb, a: Vec3, b: Vec3, radius: f32, seed: u32) {
     let side = axis.cross(Vec3::Y).normalize();
     let up = side.cross(axis);
     let bark = mix(hex(0x4D3826), hex(0xA28558), rng.next());
-    mb.log(a, b, radius, bark, hex(0xE0BE82), 12);
-    for end in [a - axis * 0.002, b + axis * 0.002] {
-        for r in [0.35, 0.67] {
-            for k in 0..16 {
-                let p = |k: usize| { let angle = k as f32 * TAU / 16.0; end + (side * angle.cos() + up * angle.sin()) * radius * r };
-                mb.cyl(p(k), p(k + 1), radius * 0.022, radius * 0.022, hex(0xAC8354), hex(0xAC8354), 4);
-            }
-        }
-    }
-    for k in 0..8 {
-        let angle = k as f32 * TAU / 8.0;
-        let offset = (side * angle.cos() + up * angle.sin()) * radius * 0.98;
-        let from = a.lerp(b, rng.range(0.04, 0.2)) + offset;
-        let to = a.lerp(b, rng.range(0.65, 0.96)) + offset;
-        mb.cyl(from, to, radius * 0.045, radius * 0.018, mix(bark, hex(0x291E18), 0.45), bark, 4);
-    }
+    mb.log(a, b, radius, bark, hex(0xE0BE82), 8);
     let knot = a.lerp(b, 0.65);
-    mb.log(knot, knot + up * radius * 2.8 + axis * radius * 1.5, radius * 0.35, bark, hex(0xD5B480), 8);
+    mb.log(knot, knot + up * radius * 2.6 + axis * radius * 1.4, radius * 0.34, bark, hex(0xD5B480), 6);
+    let len = (b - a).length();
     mb.displace(start, |p| {
-        let t = (p - a).dot(axis) / (b - a).length();
+        let t = (p - a).dot(axis) / len;
         let centre = a.lerp(b, t);
         centre + (p - centre) * (1.12 - 0.32 * t + 0.06 * (t * 19.0 + seed as f32).sin())
             + side * (t * std::f32::consts::PI).sin() * radius * 0.7
@@ -63,9 +44,36 @@ pub(super) fn timber(mb: &mut Mb, a: Vec3, b: Vec3, radius: f32, seed: u32) {
     mb.renormal(start);
     mb.paint(start, |p, n, c| {
         let t = (p - a).dot(axis);
-        let fleck = (t * 37.0 + (p.dot(side) * 83.0).sin()).sin() * (p.dot(up) * 63.0).sin();
-        if n.dot(axis).abs() > 0.8 { c } else { mix(c, hex(0x30271D), (0.16 + 0.18 * fleck).max(0.0)) }
+        if n.dot(axis).abs() > 0.8 {
+            let radial = (p - a.lerp(b, (t / len).clamp(0.0, 1.0))).length() / radius.max(1e-4);
+            let ring = (radial * 11.0).sin().abs();
+            mix(c, hex(0xAC8354), (1.0 - ring) * 0.32)
+        } else {
+            let fleck = (t * 37.0 + (p.dot(side) * 83.0).sin()).sin() * (p.dot(up) * 63.0).sin();
+            mix(c, hex(0x30271D), (0.16 + 0.22 * fleck).max(0.0))
+        }
     });
+}
+
+fn bundle_far(mb: &mut Mb, model: &str, seed: u32) {
+    let mut rng = Rng(seed);
+    match model {
+        "sticks" => {
+            let bark = mix(hex(0x4D3826), hex(0xA28558), rng.next());
+            mb.log(v(-0.50, -0.045, -0.06), v(0.49, -0.03, -0.035), 0.046, bark, hex(0xE0BE82), 5);
+        }
+        "food" => {
+            let col = mix(hex(0x3B642E), hex(0x8EA54C), rng.next());
+            mb.ellipsoid_g(v(0.0, 0.02, 0.0), v(0.24, 0.10, 0.16), mix(col, hex(0x782838), 0.25), col, 5, 3);
+        }
+        "mud" | "pebbles" => {
+            let mud = model == "mud";
+            let radius = rng.range(0.11, 0.15);
+            let shade = if mud { mix(hex(0x493B2C), hex(0x81694B), rng.next()) } else { super::rocks::pebble_colour(&mut rng, false) };
+            mb.ellipsoid_g(v(-0.10, -0.05, rng.range(-0.07, 0.07)), v(radius * 1.2, radius * 0.76, radius), mix(shade, hex(0x302B25), 0.3), shade, 5, 3);
+        }
+        _ => panic!("unknown good model {model}"),
+    }
 }
 
 pub(super) fn bundle(mb: &mut Mb, model: &str, seed: u32, count: usize) {
@@ -80,20 +88,20 @@ pub(super) fn bundle(mb: &mut Mb, model: &str, seed: u32, count: usize) {
             for k in 0..count {
                 let a = v(-0.25 + k as f32 * 0.06, -0.06, rng.range(-0.06, 0.06));
                 let b = v(0.22 + k as f32 * 0.035, 0.08, rng.range(-0.08, 0.08));
-                mb.cyl(a, b, 0.018, 0.009, hex(0xB6A266), hex(0x5B7334), 8);
+                mb.cyl(a, b, 0.018, 0.009, hex(0xB6A266), hex(0x5B7334), 6);
                 for j in 0..4 {
                     let base = a.lerp(b, 0.18 + j as f32 * 0.23);
                     let side = if (j + k) % 2 == 0 { 1.0 } else { -1.0 };
                     leaf(mb, base, base + v(0.1, rng.range(0.04, 0.12), side * rng.range(0.13, 0.23)), 0.06, mix(hex(0x3B642E), hex(0x8EA54C), rng.next()));
                 }
                 let root = a - Vec3::X * 0.04;
-                mb.ellipsoid_g(root, v(0.08, 0.035, 0.04), hex(0x896244), hex(0xDEC591), 12, 8);
-                mb.cyl(root - Vec3::X * 0.05, root - v(0.14, 0.025, 0.025), 0.009, 0.001, hex(0xAD8A58), hex(0xDAC297), 6);
+                mb.ellipsoid_g(root, v(0.08, 0.035, 0.04), hex(0x896244), hex(0xDEC591), 8, 5);
+                mb.cyl(root - Vec3::X * 0.05, root - v(0.14, 0.025, 0.025), 0.009, 0.001, hex(0xAD8A58), hex(0xDAC297), 5);
                 let c = v(-0.13 + k as f32 * 0.13, 0.10, 0.02);
-                for j in 0..7 {
-                    let angle = j as f32 * TAU / 7.0;
+                for j in 0..5 {
+                    let angle = j as f32 * TAU / 5.0;
                     let p = c + v(angle.cos() * 0.027, 0.01 * (j % 2) as f32, angle.sin() * 0.027);
-                    mb.ellipsoid_g(p, Vec3::splat(0.021), hex(0x782838), hex(0xBF5361), 8, 5);
+                    mb.ellipsoid_g(p, Vec3::splat(0.023), hex(0x782838), hex(0xBF5361), 6, 4);
                 }
             }
         }
@@ -103,7 +111,7 @@ pub(super) fn bundle(mb: &mut Mb, model: &str, seed: u32, count: usize) {
             let radius = rng.range(0.11, 0.15);
             let shade = if mud { mix(hex(0x493B2C), hex(0x81694B), rng.next()) } else { super::rocks::pebble_colour(&mut rng, false) };
             let start = mb.len();
-            mb.ellipsoid_g(c, v(radius * 1.2, radius * 0.76, radius), mix(shade, hex(0x302B25), 0.3), shade, 14, 9);
+            mb.ellipsoid_g(c, v(radius * 1.2, radius * 0.76, radius), mix(shade, hex(0x302B25), 0.3), shade, 8, 5);
             mb.displace(start, |p| c + (p - c) * (1.0 + 0.08 * (p.x * 41.0 + p.z * 29.0).sin() * (p.y * 37.0).cos()));
             mb.renormal(start);
             mb.paint(start, |p, _, colour| {
@@ -125,10 +133,15 @@ pub fn load_mesh(good: Good, count: u8) -> Mesh {
     mb.build()
 }
 
-pub(super) fn heap(mb: &mut Mb, good: Good, count: usize) {
+pub(super) fn heap(mb: &mut Mb, good: Good, count: usize, far: bool) {
     for k in 0..count {
         let start = mb.len();
-        bundle(mb, &good.row().model, 421 + k as u32 * 31 + good.index() as u32, 1);
+        let seed = 421 + k as u32 * 31 + good.index() as u32;
+        if far {
+            bundle_far(mb, &good.row().model, seed);
+        } else {
+            bundle(mb, &good.row().model, seed, 1);
+        }
         let layer = k / 4;
         let yaw = layer as f32 * std::f32::consts::FRAC_PI_2;
         let offset = if good.row().model == "sticks" { v(0.0, 0.11 + layer as f32 * 0.12, (k % 4) as f32 * 0.15 - 0.225) }
@@ -139,17 +152,17 @@ pub(super) fn heap(mb: &mut Mb, good: Good, count: usize) {
 
 pub fn heap_mesh(good: Good, count: u8) -> Mesh {
     let mut mb = Mb::new();
-    heap(&mut mb, good, count as usize);
+    heap(&mut mb, good, count as usize, false);
     mb.build()
 }
 
-pub(super) fn stored_heap(mb: &mut Mb, good: Good, count: u8, at: Vec3, size: f32) {
+pub(super) fn stored_heap(mb: &mut Mb, good: Good, count: u8, at: Vec3, size: f32, far: bool) {
     let start = mb.len();
-    heap(mb, good, count as usize);
+    heap(mb, good, count as usize, far);
     mb.place(start, Mat4::from_scale_rotation_translation(Vec3::splat(size), Quat::IDENTITY, at));
 }
 
-pub(super) fn stockpile(mb: &mut Mb, bits: u32) {
+pub(super) fn stockpile(mb: &mut Mb, bits: u32, far: bool) {
     let edge = 3.55;
     for side in [-1.0, 1.0] {
         let (outer, inner) = (side * edge, side * (edge - 0.05));
@@ -161,7 +174,7 @@ pub(super) fn stockpile(mb: &mut Mb, bits: u32) {
         }
     }
     for (i, good) in Good::all().enumerate() {
-        stored_heap(mb, good, stored_count(bits, good), v(if i % 2 == 0 { -1.5 } else { 1.5 }, 0.025, if i < 2 { -1.5 } else { 1.5 }), 1.6);
+        stored_heap(mb, good, stored_count(bits, good), v(if i % 2 == 0 { -1.5 } else { 1.5 }, 0.025, if i < 2 { -1.5 } else { 1.5 }), 1.6, far);
     }
 }
 
@@ -188,7 +201,7 @@ mod tests {
     #[test]
     fn empty_stockpile_is_only_a_flat_perimeter() {
         let mut mb = Mb::new();
-        stockpile(&mut mb, 0);
+        stockpile(&mut mb, 0, false);
         let mesh = mb.build();
         let vertices = positions(&mesh);
         assert!(!vertices.is_empty());

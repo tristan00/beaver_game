@@ -66,8 +66,13 @@ pub struct Fall {
     pub secs: f32,
 }
 
-pub fn falls(clock: Res<super::RenderClock>, mut commands: Commands, mut q: Query<(Entity, &Fall, &mut Transform)>) {
-    for (e, f, mut tr) in &mut q {
+pub fn falls(clock: Res<super::RenderClock>, mut commands: Commands, mut q: Query<(Entity, &Fall, &mut Transform, &mut Visibility)>) {
+    for (e, f, mut tr, mut vis) in &mut q {
+        if clock.0 < f.since {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        vis.set_if_neq(Visibility::Inherited);
         let k = ((clock.0 - f.since) / f.secs).clamp(0.0, 1.0);
         if clock.0 - f.since >= f.secs {
             commands.entity(e).despawn();

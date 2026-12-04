@@ -72,10 +72,6 @@ pub fn wake(mb: &mut Mb) {
     }
 }
 
-pub fn blob_shadow(mb: &mut Mb) {
-    mb.disc(Vec3::ZERO, 0.42, 0.58, [0.0, 0.0, 0.0], 14);
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Season(u8);
 
@@ -195,7 +191,7 @@ pub fn struct_mesh(kind: BuildingKind, stage: u8, look_bits: u32, far: bool) -> 
     let stock = if stage == STAGES || dry { look_bits } else { 0 };
     let count = |key| super::goods::stored_count(stock, sim::buildings::Good::of(key));
     match kind.row().model.as_str() {
-        "stockpile" => super::goods::stockpile(&mut mb, look_bits),
+        "stockpile" => super::goods::stockpile(&mut mb, look_bits, far),
         "lodge" => lodge(&mut mb, f, season, far),
         "cache_island" => islands::cache_island(&mut mb, f, count("Sticks"), count("Mud"), far),
         "feed_pile" => islands::feed_pile(&mut mb, f, count("Food"), far),

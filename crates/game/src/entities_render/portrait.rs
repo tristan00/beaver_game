@@ -53,7 +53,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, mut meshes: 
         Transform::from_translation(AT + Vec3::new(1.0, 1.0, 2.0)).looking_at(AT, Vec3::Y),
     ));
     let layer = RenderLayers::layer(LAYER);
-    let mud = |c: Color| StandardMaterial { base_color: c, perceptual_roughness: 1.0, cull_mode: None::<Face>, ..default() };
+    let mud = |c: Color| StandardMaterial { base_color: c, perceptual_roughness: 1.0, double_sided: true, cull_mode: None::<Face>, ..default() };
     commands.spawn((Mesh3d(meshes.add(Cylinder::new(3.0, 0.1))), MeshMaterial3d(mats.add(mud(Color::srgb(0.36, 0.26, 0.18)))), Transform::from_translation(AT - Vec3::Y * 0.05), layer.clone()));
     commands.spawn((Mesh3d(meshes.add(Sphere::new(2.6))), MeshMaterial3d(mats.add(mud(Color::srgb(0.27, 0.19, 0.13)))), Transform::from_translation(AT).with_scale(Vec3::new(1.0, 0.7, 1.0)), layer.clone()));
     let den_sticks = super::meshgen::build_mesh(&mut meshes, |mb| {
@@ -67,7 +67,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, mut meshes: 
     });
     commands.spawn((Mesh3d(den_sticks), MeshMaterial3d(mats.add(mud(Color::srgb(0.75, 0.72, 0.68)))), Transform::from_translation(AT), layer.clone()));
     commands.spawn((
-        PointLight { color: Color::srgb(1.0, 0.82, 0.6), intensity: 60_000.0, range: 8.0, ..default() },
+        PointLight { color: Color::srgb(1.0, 0.82, 0.6), intensity: 60_000.0, range: 8.0, shadow_maps_enabled: true, ..default() },
         Transform::from_translation(AT + Vec3::new(0.6, 1.3, 1.1)),
         layer.clone(),
     ));
@@ -184,6 +184,9 @@ struct Follow {
     shot: Option<Shot>,
     sign: f32,
     lift: f32,
+    things_cell: Option<(usize, usize)>,
+    things_at: f32,
+    things: std::collections::HashMap<(usize, usize), f32>,
 }
 
 fn cell_of(s: &sim::SimState, p: Vec3) -> (usize, usize) {
@@ -270,7 +273,7 @@ fn aim(
     let Some((e, tr, pose, out)) = target else { return };
     let Ok(mut cam_tr) = cam.single_mut() else { return };
     let s = &sim.0;
-    let dt = time.delta_secs();
+    let dt = time.delta_secs().min(0.1);
     let fresh = st.on != Some(e);
     st.on = Some(e);
     let (yaw, _, _) = tr.rotation.to_euler(EulerRot::YXZ);
@@ -289,7 +292,13 @@ fn aim(
     if out {
         let look = tr.translation + Vec3::Y * want.aim * size + fwd * want.ahead * size;
         let base = want.side;
-        let things = things_near(s, cell_of(s, tr.translation));
+        let cell = cell_of(s, tr.translation);
+        let now = time.elapsed_secs();
+        if fresh || st.things_cell != Some(cell) || now - st.things_at >= 0.25 {
+            st.things = things_near(s, cell);
+            st.things_cell = Some(cell);
+            st.things_at = now;
+        }
         let others: Vec<Vec3> = live
             .iter()
             .filter(|(_, t, sp, v)| sp.id != id && **v != Visibility::Hidden && t.translation.distance_squared(tr.translation) < 25.0)
@@ -298,7 +307,7 @@ fn aim(
         let mut best = (-1.0, want);
         for side in [st.sign * base, -st.sign * base, st.sign * (base + 0.7), -st.sign * (base + 0.7), st.sign * (base + 1.3), -st.sign * (base + 1.3)] {
             let sh = Shot { side, ..want };
-            let c = clear(s, &things, &others, look, offset(&sh));
+            let c = clear(s, &st.things, &others, look, offset(&sh));
             if c > best.0 + 0.01 {
                 best = (c, sh);
             }

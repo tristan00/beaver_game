@@ -9,10 +9,13 @@ struct Flex {wind:vec4<f32>,weather:vec4<f32>}
 
 fn bend(p:vec3<f32>,anchor:vec3<f32>,mask:vec2<f32>,time:f32)->vec3<f32> {
     let direction=flex.wind.xy;
-    let phase=dot(anchor.xz,direction)*0.12-time*1.7;
+    let batched=dot(anchor.xz,anchor.xz)<1e-4;
+    let base_xz=select(anchor.xz,p.xz,batched);
+    let rise=select(p.y-anchor.y,mask.y*0.5,batched);
+    let phase=dot(base_xz,direction)*0.12-time*1.7;
     let gust=0.55+0.45*sin(time*0.47-dot(p.xz,direction)*0.08);
     let strength=flex.wind.z*(1.0-flex.weather.y*0.52);
-    let wave=sin(phase+(p.y-anchor.y)*0.55)*0.45+gust*0.65;
+    let wave=sin(phase+rise*0.55)*0.45+gust*0.65;
     let flutter=sin(time*8.3+p.x*3.8+p.z*4.2)*sin(time*5.7+p.y*3.0)*mask.y*strength*0.028;
     let lean=mask.x*strength*wave;
     let down=abs(lean)*0.10+mask.x*flex.weather.x*0.08;

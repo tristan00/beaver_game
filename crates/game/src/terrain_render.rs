@@ -136,7 +136,7 @@ fn update_sky_and_light(
     let falling = ((now.rain + now.snow) * 1000.0 / 20.0).clamp(0.0, 1.0);
     let target = (now.cloud * 0.75 + falling * 0.25).clamp(0.0, 1.0);
     let was = overcast.unwrap_or(target);
-    let k = was + (target - was) * (time.delta_secs() * 0.6).min(1.0);
+    let k = was + (target - was) * (1.0 - (-time.delta_secs() * 0.6).exp());
     if !season.is_changed() && overcast.is_some_and(|o| (o - k).abs() < 1e-3) {
         return;
     }
@@ -168,7 +168,7 @@ pub fn at(g: &sim::Grid<f32>, x: i32, y: i32) -> f32 {
 }
 
 pub fn region_hash(s: &SimState, cx: usize, cy: usize, pad: i32, extra: u64, with_veg: bool) -> u64 {
-    let extra = extra ^ locks_hash(s);
+    let extra = extra ^ locks_hash_for(s, cx, cy);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ extra.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let (x0, y0) = ((cx * CHUNK) as i32 - pad, (cy * CHUNK) as i32 - pad);
     let n = CHUNK as i32 + 2 * pad;
@@ -246,16 +246,28 @@ pub(crate) fn locks_hash(s: &SimState) -> u64 {
     h
 }
 
-fn ground_stamp(s: &SimState, cx: usize, cy: usize, locks: u64) -> u64 {
-    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.shore, s.forestry.vegetation, s.water.riverbed, s.water.canal), locks)
+pub(crate) fn locks_hash_for(s: &SimState, cx: usize, cy: usize) -> u64 {
+    let (x0, y0) = ((cx * CHUNK).saturating_sub(8), (cy * CHUNK).saturating_sub(8));
+    let (x1, y1) = ((cx + 1) * CHUNK + 8, (cy + 1) * CHUNK + 8);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for l in sim::locks::built(s) {
+        if (x0..=x1).contains(&l.cell.0) && (y0..=y1).contains(&l.cell.1) {
+            h = fold(h, (l.cell.0 as u64) | ((l.cell.1 as u64) << 20) | ((l.building.0 as u64) << 40));
+        }
+    }
+    h
+}
+
+fn ground_stamp(s: &SimState, cx: usize, cy: usize) -> u64 {
+    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.shore, s.forestry.vegetation, s.water.riverbed, s.water.canal), locks_hash_for(s, cx, cy))
 }
 
 fn ground_stamps(s: &SimState, locks: u64) -> [(u64, u64); 7] {
     [s.height.stamp(), s.water.dam_height.stamp(), s.water.shore.marked_stamp(), s.forestry.vegetation.marked_stamp(), s.water.riverbed.marked_stamp(), s.water.canal.stamp(), (locks, 0)]
 }
 
-pub(crate) fn water_stamp(s: &SimState, cx: usize, cy: usize, locks: u64) -> u64 {
-    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.depth, s.water.velocity, s.water.ice, s.water.shore, s.water.riverbed, s.water.canal), locks)
+pub(crate) fn water_stamp(s: &SimState, cx: usize, cy: usize) -> u64 {
+    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.depth, s.water.velocity, s.water.ice, s.water.shore, s.water.riverbed, s.water.canal), locks_hash_for(s, cx, cy))
 }
 
 pub(crate) fn water_stamps(s: &SimState, locks: u64) -> [(u64, u64); 9] {
@@ -657,7 +669,7 @@ pub fn spawn_terrain(
         extension: ext,
     });
     let (w, d) = (mw as f32 * CELL_SIZE / 2.0, md as f32 * CELL_SIZE / 2.0);
-    let slab = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+    let slab = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-w, -2.5, -d], [w, -2.5, -d], [w, -2.5, d], [-w, -2.5, d]])
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, -1.0, 0.0]; 4])
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 4])
@@ -671,14 +683,13 @@ pub fn spawn_terrain(
     let show_detail = active.is_none_or(|l| l.0.code() == 0);
     let maxh = max_height(&sim.0);
     let bucket = season.bucket();
-    let locks = locks_hash(&sim.0);
     for idx in 0..cols * rows {
         let (cx, cy) = (idx % cols, idx / cols);
         let slot = &mut chunks.slots[idx];
         slot.wet = wet_ground(&sim.0, cx, cy);
         slot.step = if slot.wet { 1 } else { lod_step(campos, chunk_centre(&sim.0, cx, cy)) };
         slot.hash = region_hash(&sim.0, cx, cy, 2, bucket as u64, true);
-        slot.seen = Some((ground_stamp(&sim.0, cx, cy, locks), bucket));
+        slot.seen = Some((ground_stamp(&sim.0, cx, cy), bucket));
         build_chunk(&mut commands, &mut chunks, &mut meshes, &sim.0, &season, cx, cy, cols, maxh, show_detail);
     }
 }
@@ -700,23 +711,24 @@ fn build_chunk(
     let (mesh, detail) = build_chunk_mesh(s, &Palette::at(season.phase), cx, cy, chunks.slots[idx].step, maxh);
     let material = chunks.material.clone();
     let slot = &mut chunks.slots[idx];
+    slot.mesh = meshes.add(mesh);
     match slot.entity {
-        Some(_) => {
-            let _ = meshes.insert(&slot.mesh, mesh);
+        Some(e) => {
+            commands.entity(e).insert(Mesh3d(slot.mesh.clone())).remove::<bevy::camera::primitives::Aabb>();
         }
         None => {
-            slot.mesh = meshes.add(mesh);
             slot.entity = Some(commands.spawn((Mesh3d(slot.mesh.clone()), MeshMaterial3d(material.clone()), Transform::default())).id());
         }
     }
     let dvis = if show_detail { Visibility::Inherited } else { Visibility::Hidden };
     match (detail, slot.detail_entity) {
-        (Some(dm), Some(_)) => {
-            let _ = meshes.insert(&slot.detail_mesh, dm);
+        (Some(dm), Some(e)) => {
+            slot.detail_mesh = meshes.add(dm);
+            commands.entity(e).insert(Mesh3d(slot.detail_mesh.clone())).remove::<bevy::camera::primitives::Aabb>();
         }
         (Some(dm), None) => {
             slot.detail_mesh = meshes.add(dm);
-            slot.detail_entity = Some(commands.spawn((TerrainDetail, Mesh3d(slot.detail_mesh.clone()), MeshMaterial3d(material), Transform::default(), dvis)).id());
+            slot.detail_entity = Some(commands.spawn((TerrainDetail, Mesh3d(slot.detail_mesh.clone()), MeshMaterial3d(material), Transform::default(), dvis, bevy::light::NotShadowCaster)).id());
         }
         (None, Some(e)) => {
             commands.entity(e).despawn();
@@ -773,7 +785,7 @@ fn update_terrain_chunks(
         let slot = &mut chunks.slots[idx];
         let stamp = match slot.seen {
             Some((stamp, _)) if still => stamp,
-            _ => ground_stamp(s, cx, cy, locks),
+            _ => ground_stamp(s, cx, cy),
         };
         if slot.seen.map(|seen| seen.0) != Some(stamp) {
             slot.wet = wet_ground(s, cx, cy);
@@ -1619,7 +1631,7 @@ pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: u
         let mut d = Detail { pos: &mut dp, nor: &mut dn, col: &mut dc, uv: &mut du0, uv1: &mut du1, idx: &mut di };
         scatter_detail(s, p, maxh, x0, y0, &field, &mut d);
         (!dp.is_empty()).then(|| {
-            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, dp)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, dn)
                 .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, du0)
@@ -1630,7 +1642,7 @@ pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: u
     } else {
         None
     };
-    let terrain = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+    let terrain = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
@@ -1664,7 +1676,8 @@ fn blob(d: &mut Detail, centre: Vec3, r: Vec3, yaw: f32, lean: f32, dark: Rgb, l
             let n = (rot * (unit / r).normalize_or_zero()).to_array();
             d.pos.push(p.to_array());
             d.nor.push(n);
-            d.col.push(lin(mix(light, dark, v), 1.0));
+            let dc = crate::palette::display_linear(mix(light, dark, v));
+            d.col.push([dc[0], dc[1], dc[2], 1.0]);
             d.uv.push([0.0, 0.0]);
             d.uv1.push([0.0, 0.0]);
         }
@@ -1685,7 +1698,8 @@ fn grass_tuft(d: &mut Detail, centre: Vec3, yaw: f32, height: f32, dark: Rgb, li
     for (p,n) in grass.positions.iter().zip(&grass.normals) {
         let local=Vec3::from_array(*p)*height;
         d.pos.push((centre+rot*local).to_array());d.nor.push((rot*Vec3::from_array(*n)).to_array());
-        d.col.push(lin(mix(dark,light,(local.y/0.38).clamp(0.0,1.0)),1.0));
+        let dc = crate::palette::display_linear(mix(dark, light, (local.y / 0.38).clamp(0.0, 1.0)));
+        d.col.push([dc[0], dc[1], dc[2], 1.0]);
         d.uv.push([0.0,0.0]);d.uv1.push([local.y.max(0.0).powi(2)*0.60,local.y.clamp(0.0,1.0)]);
     }
     d.idx.extend(grass.indices.iter().map(|i|i+base));

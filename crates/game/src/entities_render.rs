@@ -35,8 +35,14 @@ use std::collections::HashMap;
 
 pub use wolf::{AlarmSlaps, WolfDrawn};
 
-const TREE_LOD0: f32 = 110.0;
-const TREE_LOD1: f32 = 260.0;
+const TREE_LOD0_IN: f32 = 52.0;
+const TREE_LOD0_OUT: f32 = 64.0;
+const TREE_LOD1_IN: f32 = 142.0;
+const TREE_LOD1_OUT: f32 = 170.0;
+const STRUCT_FAR_IN: f32 = 185.0;
+const STRUCT_FAR_OUT: f32 = 210.0;
+const PLANT_FAR_IN: f32 = 38.0;
+const PLANT_FAR_OUT: f32 = 46.0;
 const LOAD_LOOK: f32 = 1.5;
 const TOPPLE_S: f32 = 1.1;
 pub const ENTITY_GAIN: f32 = 0.55;
@@ -97,7 +103,6 @@ struct Models {
     fur: [[[[Handle<StandardMaterial>; 5]; 5]; 3]; 2],
     tree_tints: [Handle<StandardMaterial>; 4],
     old_tree: Handle<StandardMaterial>,
-    blob_mat: Handle<StandardMaterial>,
     wake_mat: Handle<StandardMaterial>,
     wear: [Handle<StandardMaterial>; 3],
     rot: [Handle<StandardMaterial>; 2],
@@ -111,9 +116,9 @@ struct Models {
     heaps: Vec<Vec<Handle<Mesh>>>,
     felled: HashMap<(sim::trees::Tree, Season, u8, bool, bool), Handle<Mesh>>,
     plants: Vec<Handle<Mesh>>,
+    plants_far: Vec<Option<Handle<Mesh>>>,
     boulders: Vec<Handle<Mesh>>,
     wake: Handle<Mesh>,
-    blob: Handle<Mesh>,
     structs: HashMap<(sim::buildings::BuildingKind, u8, u32, bool), Handle<Mesh>>,
     reinforcements: HashMap<(sim::buildings::BuildingKind, bool), Handle<Mesh>>,
     dams: HashMap<(u8, u32, u32, structures::DamStage, bool, u8, bool), Handle<Mesh>>,
@@ -122,20 +127,50 @@ struct Models {
     basin_rim: Handle<Mesh>,
 }
 
+fn season_dist(a: Season, b: Season) -> usize {
+    let d = a.index().abs_diff(b.index());
+    d.min(Season::COUNT - d)
+}
+
 impl Models {
     fn fur(&self, species: usize, l: &sim::looks::Looks, wetness: f32) -> Handle<StandardMaterial> {
         let q = |x: f32| (((x.clamp(-1.0, 1.0) + 1.0) * 2.0).round() as usize).min(4);
         let w = if wetness > 0.65 { 2 } else if wetness > 0.20 { 1 } else { 0 };
         self.fur[species.min(1)][w][q(l.shade)][q(l.warmth)].clone()
     }
-    fn plant(&self, p: sim::plants::Plant, season: Season) -> Handle<Mesh> { self.plants[p.index() * Season::COUNT + season.index()].clone() }
+    fn plant(&self, p: sim::plants::Plant, season: Season, far: bool) -> Handle<Mesh> {
+        let idx = p.index() * Season::COUNT + season.index();
+        if far {
+            if let Some(h) = &self.plants_far[idx] { return h.clone(); }
+        }
+        self.plants[idx].clone()
+    }
     fn tree(&mut self, meshes: &mut Assets<Mesh>, sp: sim::trees::Tree, season: Season, lod: u8, stage: sim::forestry::TreeStage) -> Handle<Mesh> {
-        self.trees.entry((sp,season,lod,stage as u8)).or_insert_with(||meshes.add(trees::tree_mesh(sp,season,lod,stage))).clone()
+        if self.trees.len() > 256 {
+            self.trees.retain(|(_, s, _, _), _| season_dist(*s, season) <= 2);
+        }
+        self.trees.entry((sp, season, lod, stage as u8)).or_insert_with(|| meshes.add(trees::tree_mesh(sp, season, lod, stage))).clone()
     }
 
     fn felled(&mut self, meshes: &mut Assets<Mesh>, sp: sim::trees::Tree, season: Season, logs: u8, branches: bool, snag: bool) -> Handle<Mesh> {
         let key = (sp, if logs == 0 && !branches { Season::at(0.0) } else { season }, logs, branches, snag);
+        if self.felled.len() > 128 {
+            self.felled.retain(|(_, s, _, _, _), _| *s == Season::at(0.0) || season_dist(*s, season) <= 2);
+        }
         self.felled.entry(key).or_insert_with(|| meshes.add(trees::felled_tree_mesh(sp, key.1, logs, branches, snag))).clone()
+    }
+
+    fn struct_handle(&mut self, meshes: &mut Assets<Mesh>, kind: sim::buildings::BuildingKind, stage: u8, look_bits: u32, far: bool) -> Handle<Mesh> {
+        if self.structs.len() > 256 { self.structs.clear(); }
+        self.structs.entry((kind, stage, look_bits, far)).or_insert_with(|| meshes.add(models::struct_mesh(kind, stage, look_bits, far))).clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dam_handle(&mut self, meshes: &mut Assets<Mesh>, steps: u8, len: u32, variant: u32, stage: structures::DamStage, faced: bool, season: u8, far: bool) -> Handle<Mesh> {
+        if self.dams.len() > 256 { self.dams.clear(); }
+        self.dams.entry((steps, len, variant, stage, faced, season, far))
+            .or_insert_with(|| meshes.add(structures::dam_cell_mesh(steps, len as f32 / 4.0, variant, stage, faced, season, far)))
+            .clone()
     }
 }
 
@@ -149,7 +184,7 @@ pub(super) struct BuildingLod { pub kind: sim::buildings::BuildingKind, pub stag
 pub(super) struct DamLod { pub steps: u8, pub len: u32, pub variant: u32, pub stage: structures::DamStage, pub faced: bool, pub season: u8, pub far: bool }
 
 #[derive(Component)]
-struct PlantLook { plant: sim::plants::Plant, season: Season, base_rot: Quat, base_y: f32 }
+struct PlantLook { plant: sim::plants::Plant, season: Season, base_rot: Quat, base_y: f32, far: bool }
 
 #[derive(Component)]
 pub(super) struct SnagLook { pub variant: usize, pub winter: bool }
@@ -247,24 +282,27 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
         material.double_sided = true;
     }
     let old_tree = tint(&mut materials, 0.86, 0.90, 0.82, 0.90, 0.08);
-    let blob_mat = blend(&mut materials, Color::srgba(0.28, 0.24, 0.36, 0.10));
+    if let Some(mut m) = materials.get_mut(&old_tree) {
+        m.cull_mode = None;
+        m.double_sided = true;
+    }
     let wake_mat = blend(&mut materials, Color::srgba(0.88, 0.96, 0.98, 0.34));
     let wear = [[0.86, 0.84, 0.8], [0.72, 0.7, 0.66], [0.58, 0.56, 0.54]].map(|[r, g, b]| tint(&mut materials, r, g, b, 0.90, 0.08));
     let rot = [[0.84, 0.86, 0.66], [0.56, 0.6, 0.42]].map(|[r, g, b]| tint(&mut materials, r, g, b, 0.92, 0.06));
     let trees = HashMap::new();
     commands.insert_resource(Models {
-        white, fur, tree_tints, old_tree, blob_mat, wake_mat, wear, rot, trees,
+        white, fur, tree_tints, old_tree, wake_mat, wear, rot, trees,
         cutaway_trees: sim::trees::Tree::all().map(|sp| meshes.add(trees::tree_cutaway_mesh(sp))).collect(),
         snags: [[meshes.add(trees::snag_mesh(0, false)), meshes.add(trees::snag_mesh(1, false))], [meshes.add(trees::snag_mesh(0, true)), meshes.add(trees::snag_mesh(1, true))]],
         chips: build_mesh(&mut meshes, models::gnaw_chips),
         dig_clods: build_mesh(&mut meshes, models::dig_clods),
         forage_bits: build_mesh(&mut meshes, models::forage_bits),
         wake: build_mesh(&mut meshes, models::wake),
-        blob: build_mesh(&mut meshes, models::blob_shadow),
         loads: sim::buildings::Good::all().map(|g| (1..=goods::LOAD_ITEMS).map(|n| meshes.add(models::load_mesh(g, n))).collect()).collect(),
         heaps: sim::buildings::Good::all().map(|g| (1..=goods::PILE_ITEMS).map(|n| meshes.add(models::heap_mesh(g, n))).collect()).collect(),
         felled: HashMap::new(),
         plants: sim::plants::Plant::all().flat_map(|p| Season::all().map(move |s| (p, s))).map(|(p, s)| meshes.add(plants::plant_mesh(p, s))).collect(),
+        plants_far: sim::plants::Plant::all().flat_map(|p| Season::all().map(move |s| (p, s))).map(|(p, s)| plants::plant_mesh_far(p, s).map(|m| meshes.add(m))).collect(),
         boulders: (0..rocks::BOULDER_VARIANTS).map(|v| meshes.add(rocks::boulder_mesh(v))).collect(),
         structs: HashMap::new(),
         reinforcements: HashMap::new(),
@@ -338,14 +376,16 @@ fn season_at_pos(pos: Vec3, phase: f32) -> Season {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_tree_lod(
-    season: Res<crate::terrain_render::Season>, canopy: Res<CanopyView>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
+    mut commands: Commands, season: Res<crate::terrain_render::Season>, canopy: Res<CanopyView>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
     cam: Query<&GlobalTransform, With<MainCamera>>, sim: Res<crate::state::Sim>, hud: Option<Res<crate::hud::HudState>>,
     hover: Option<Res<crate::hud::Hover>>, selection: Option<Res<crate::flow::Selection>>,
     mut last: Local<Option<(IVec3, u32, bool, Option<IVec3>, Option<IVec3>)>>,
-    mut trees: ParamSet<(Query<(), Added<TreeLod>>, Query<(&Transform, &mut TreeLod, &mut Mesh3d)>)>,
+    mut trees: ParamSet<(Query<(), Added<TreeLod>>, Query<(Entity, &Transform, &mut TreeLod, &mut Mesh3d)>)>,
 ) {
     let (Some(mut models), Some(cam)) = (models, cam.iter().next()) else { return; };
-    let (c, l0, l1) = (cam.translation(), TREE_LOD0 * TREE_LOD0, TREE_LOD1 * TREE_LOD1);
+    let c = cam.translation();
+    let (l0_in, l0_out) = (TREE_LOD0_IN * TREE_LOD0_IN, TREE_LOD0_OUT * TREE_LOD0_OUT);
+    let (l1_in, l1_out) = (TREE_LOD1_IN * TREE_LOD1_IN, TREE_LOD1_OUT * TREE_LOD1_OUT);
     let mut clear = Vec::new();
     let mut clear0 = None;
     let mut clear1 = None;
@@ -368,9 +408,13 @@ fn update_tree_lod(
         return;
     }
     *last = Some(sig);
-    for (t, mut lod, mut mesh) in &mut trees.p1() {
+    for (e, t, mut lod, mut mesh) in &mut trees.p1() {
         let d2 = t.translation.distance_squared(c);
-        let want = if d2 < l0 { 0 } else if d2 < l1 { 1 } else { 2 };
+        let want = match lod.lod {
+            0 => if d2 < l0_out { 0 } else if d2 < l1_out { 1 } else { 2 },
+            1 => if d2 < l0_in { 0 } else if d2 < l1_out { 1 } else { 2 },
+            _ => if d2 < l0_in { 0 } else if d2 < l1_in { 1 } else { 2 },
+        };
         let tree_season = season_at_pos(t.translation, season.phase);
         let cutaway = canopy.0 || (!clear.is_empty() && {
             let (crown, r2) = (t.translation + Vec3::Y * 3.0 * t.scale.y, (1.4 * t.scale.x.max(t.scale.z)).powi(2));
@@ -380,6 +424,10 @@ fn update_tree_lod(
             })
         });
         if (want, tree_season, cutaway) != (lod.lod, lod.season, lod.cutaway) {
+            if (want == 2) != (lod.lod == 2) {
+                if want == 2 { commands.entity(e).insert(bevy::light::NotShadowCaster); }
+                else { commands.entity(e).remove::<bevy::light::NotShadowCaster>(); }
+            }
             (lod.lod, lod.season, lod.cutaway) = (want, tree_season, cutaway);
             mesh.0 = if cutaway { models.cutaway_trees[lod.species.index()].clone() } else { models.tree(&mut meshes, lod.species, tree_season, want, lod.stage) };
         }
@@ -398,7 +446,7 @@ fn update_structure_lod(
     )>,
 ) {
     let (Some(mut models), Some(cam)) = (models, cam.iter().next()) else { return };
-    let (c, d2_lim) = (cam.translation(), 260.0 * 260.0);
+    let (c, far_in, far_out) = (cam.translation(), STRUCT_FAR_IN * STRUCT_FAR_IN, STRUCT_FAR_OUT * STRUCT_FAR_OUT);
     let cam_q = (c * 0.5).floor().as_ivec3();
     if *last_cam == Some(cam_q) && set.p0().is_empty() {
         return;
@@ -406,44 +454,60 @@ fn update_structure_lod(
     *last_cam = Some(cam_q);
     for (t, mut lod, mut mesh) in &mut set.p1() {
         if lod.kind.row().exposed { continue; }
-        let want = t.translation.distance_squared(c) >= d2_lim;
+        let d2 = t.translation.distance_squared(c);
+        let want = if lod.far { d2 >= far_in } else { d2 >= far_out };
         if want != lod.far {
             lod.far = want;
-            mesh.0 = models.structs.entry((lod.kind, lod.stage, lod.look_bits, want))
-                .or_insert_with(|| meshes.add(models::struct_mesh(lod.kind, lod.stage, lod.look_bits, want)))
-                .clone();
+            mesh.0 = models.struct_handle(&mut meshes, lod.kind, lod.stage, lod.look_bits, want);
         }
     }
     for (t, mut lod, mut mesh) in &mut set.p2() {
-        let want = t.translation.distance_squared(c) >= d2_lim;
+        let d2 = t.translation.distance_squared(c);
+        let want = if lod.far { d2 >= far_in } else { d2 >= far_out };
         if want != lod.far {
             lod.far = want;
-            mesh.0 = models.dams.entry((lod.steps, lod.len, lod.variant, lod.stage, lod.faced, lod.season, want))
-                .or_insert_with(|| meshes.add(structures::dam_cell_mesh(lod.steps, lod.len as f32 / 4.0, lod.variant, lod.stage, lod.faced, lod.season, want)))
-                .clone();
+            mesh.0 = models.dam_handle(&mut meshes, lod.steps, lod.len, lod.variant, lod.stage, lod.faced, lod.season, want);
         }
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn update_plant_season(
     season: Res<crate::terrain_render::Season>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
-    mut last_phase: Local<Option<u32>>,
+    cam: Query<&GlobalTransform, With<MainCamera>>,
+    mut last: Local<Option<(u32, IVec3)>>,
     mut plants: Query<(&Transform, &mut PlantLook, &mut Mesh3d), (Without<FelledLook>, Without<SnagLook>)>,
     mut felled: Query<(&Transform, &mut FelledLook, &mut Mesh3d, Option<&mut FelledHidden>), Without<SnagLook>>,
     mut snags: Query<(&mut SnagLook, &mut Mesh3d), (Without<PlantLook>, Without<FelledLook>)>,
 ) {
     let bucket = (season.phase * 120.0) as u32;
-    if *last_phase == Some(bucket) {
+    let c = cam.iter().next().map_or(Vec3::ZERO, |t| t.translation());
+    let cam_q = (c * 0.25).floor().as_ivec3();
+    let season_changed = last.is_none_or(|(b, _)| b != bucket);
+    if *last == Some((bucket, cam_q)) {
         return;
     }
     let Some(mut models) = models else { return };
-    *last_phase = Some(bucket);
-    let winter = models::season_band(season.phase) == 2;
+    *last = Some((bucket, cam_q));
+    let (p_in, p_out) = (PLANT_FAR_IN * PLANT_FAR_IN, PLANT_FAR_OUT * PLANT_FAR_OUT);
     for (t, mut look, mut mesh) in &mut plants {
-        let s = season_at_pos(t.translation, season.phase);
-        if s != look.season { look.season = s; mesh.0 = models.plant(look.plant, s); }
+        let s = if season_changed { season_at_pos(t.translation, season.phase) } else { look.season };
+        let far = if grass_asset::supports(look.plant) {
+            let d2 = t.translation.distance_squared(c);
+            if look.far { d2 >= p_in } else { d2 >= p_out }
+        } else {
+            false
+        };
+        if s != look.season || far != look.far {
+            look.season = s;
+            look.far = far;
+            mesh.0 = models.plant(look.plant, s, far);
+        }
     }
+    if !season_changed {
+        return;
+    }
+    let winter = models::season_band(season.phase) == 2;
     for (t, mut look, mut mesh, hidden) in &mut felled {
         let s = season_at_pos(t.translation, season.phase);
         if s != look.season {
@@ -510,17 +574,18 @@ fn topple_trees(
 }
 
 fn sway_plants(
-    clock: Res<RenderClock>, sim: Res<crate::state::Sim>, cam: Query<&GlobalTransform, With<MainCamera>>,
+    clock: Res<RenderClock>, wind_res: Res<foliage::Wind>, cam: Query<&GlobalTransform, With<MainCamera>>,
     mut plants: Query<(&mut Transform, &PlantLook), Without<TreeLod>>,
 ) {
     if clock.1 == 0.0 {
         return;
     }
-    let t = clock.0;
-    let wind = (0.45 + 1.15 * sim.0.weather_now().wind.clamp(0.0, 2.2)).min(2.6);
+    let t = wind_res.time;
+    let wind = (0.45 + 1.15 * wind_res.strength.clamp(0.0, 2.2)).min(2.6);
     let Some(c) = cam.iter().next().map(|c| c.translation()) else { return };
     let lim2 = 70.0 * 70.0;
     for (mut tr, pl) in &mut plants {
+        if !pl.plant.aquatic() && grass_asset::supports(pl.plant) { continue; }
         let d2 = tr.translation.distance_squared(c);
         if d2 > lim2 { continue; }
         let fade = 1.0 - smooth(50.0 * 50.0, lim2, d2);
@@ -529,7 +594,7 @@ fn sway_plants(
         if pl.plant.aquatic() {
             tr.translation.y = pl.base_y + 0.014 * fade * (t * 1.6 + ph).sin();
             tr.rotation = Quat::from_rotation_z(0.03 * fade * (t * 1.3 + ph).cos()) * pl.base_rot;
-        } else if !grass_asset::supports(pl.plant) {
+        } else {
             let g = wind * fade;
             tr.rotation = Quat::from_rotation_z(0.05 * g * (t * 1.8 + ph).sin()) * Quat::from_rotation_x(0.025 * g * (t * 1.4 + ph * 1.3).cos()) * pl.base_rot;
         }

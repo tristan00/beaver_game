@@ -591,7 +591,7 @@ fn res_visual(models: &mut Models, meshes: &mut Assets<Mesh>, r: &sim::resources
         ResSig::Plant(_, q, seedling) | ResSig::Floating(_, q, _, seedling) => {
             let plant = r.plant.unwrap_or_else(|| sim::plants::Plant::all().find(|p| p.aquatic() == r.kind.aquatic()).expect("a plant of each habitat"));
             let size = if seedling { 0.3 } else { 0.55 + 0.45 * q as f32 / 4.0 };
-            (models.plant(plant, season), Vec3::splat(size * (0.9 + 0.2 * hash01(c.0, c.1, 23))), Extra::Plant(plant, season))
+            (models.plant(plant, season, false), Vec3::splat(size * (0.9 + 0.2 * hash01(c.0, c.1, 23))), Extra::Plant(plant, season))
         }
     }
 }
@@ -658,14 +658,14 @@ fn show_resource(
             let mut ec = commands.entity(e);
             ec.insert(base).remove::<bevy::camera::primitives::Aabb>();
             match extra {
-                Extra::Tree(l) => ec.insert(l).remove::<(PlantLook, FelledLook, FelledHidden, super::SnagLook)>(),
+                Extra::Tree(l) => ec.insert(l).remove::<(PlantLook, FelledLook, FelledHidden, super::SnagLook, bevy::light::NotShadowCaster)>(),
                 Extra::Felled(f) => {
-                    ec.insert(f).remove::<(TreeLod, PlantLook, super::SnagLook)>();
+                    ec.insert(f).remove::<(TreeLod, PlantLook, super::SnagLook, bevy::light::NotShadowCaster)>();
                     if let Some(until) = hide_until { ec.insert(FelledHidden { until, mesh: full_mesh }); } else { ec.remove::<FelledHidden>(); }
                     &mut ec
                 }
-                Extra::Plant(plant, season) => ec.insert(PlantLook { plant, season, base_rot: tr.rotation, base_y: tr.translation.y }).remove::<(TreeLod, FelledLook, FelledHidden, super::SnagLook)>(),
-                Extra::Snag(variant, winter) => ec.insert(super::SnagLook { variant, winter }).remove::<(TreeLod, PlantLook, FelledLook, FelledHidden)>(),
+                Extra::Plant(plant, season) => ec.insert((PlantLook { plant, season, base_rot: tr.rotation, base_y: tr.translation.y, far: false }, bevy::light::NotShadowCaster)).remove::<(TreeLod, FelledLook, FelledHidden, super::SnagLook)>(),
+                Extra::Snag(variant, winter) => ec.insert(super::SnagLook { variant, winter }).remove::<(TreeLod, PlantLook, FelledLook, FelledHidden, bevy::light::NotShadowCaster)>(),
             };
             e
         }
@@ -674,7 +674,7 @@ fn show_resource(
             match extra {
                 Extra::Tree(l) => { ec.insert(l); }
                 Extra::Felled(f) => { ec.insert(f); }
-                Extra::Plant(plant, season) => { ec.insert(PlantLook { plant, season, base_rot: tr.rotation, base_y: tr.translation.y }); }
+                Extra::Plant(plant, season) => { ec.insert((PlantLook { plant, season, base_rot: tr.rotation, base_y: tr.translation.y, far: false }, bevy::light::NotShadowCaster)); }
                 Extra::Snag(variant, winter) => { ec.insert(super::SnagLook { variant, winter }); }
             }
             if r.kind.is_tree() || r.kind.is_felled() { ec.insert(Target::Resource(r.id)); }
@@ -905,7 +905,7 @@ pub(super) fn sync_sim_buildings(
         let mesh = if b.kind.row().exposed {
             meshes.add(stockpile_mesh(sim, b.kind, look_bits, &tr))
         } else {
-            models.structs.entry((b.kind, stage, look_bits, false)).or_insert_with(|| meshes.add(models::struct_mesh(b.kind, stage, look_bits, false))).clone()
+            models.struct_handle(&mut meshes, b.kind, stage, look_bits, false)
         };
         let mat = wear_mat(&models, band);
         let e = commands.spawn((
@@ -1165,9 +1165,7 @@ pub(super) fn sync_sim_dams(
     for (&c, &vis) in &want {
         if st.cells.map.contains_key(&c) { continue; }
         let variant = (hash01(c.0, c.1, 21) * 3.0) as u32 % 3;
-        let mesh = models.dams.entry((vis.steps, vis.piece.len, variant, vis.stage, vis.faced, vis.season, false)).or_insert_with(|| {
-            meshes.add(super::structures::dam_cell_mesh(vis.steps, vis.piece.len as f32 / 4.0, variant, vis.stage, vis.faced, vis.season, false))
-        }).clone();
+        let mesh = models.dam_handle(&mut meshes, vis.steps, vis.piece.len, variant, vis.stage, vis.faced, vis.season, false);
         let mat = if vis.wear == 0 { white.clone() } else { models.wear[(vis.wear - 1) as usize].clone() };
         let mut tr = piece_transform(sim, &vis.piece, vis.flip, |g| g);
         tr.scale.y = scale_y(c);
@@ -1260,7 +1258,7 @@ pub(super) fn sync_sim_dams(
                     let p = cell_mid(sim, c) + Vec2::new(dx as f32, dy as f32) * 0.48;
                     let y = height_at_world(&sim.height, p.x, p.y);
                     let tr = Transform::from_xyz(p.x, y, p.y).with_rotation(Quat::from_rotation_y(yaw));
-                    let e = commands.spawn((Mesh3d(models.basin_rim.clone()), MeshMaterial3d(white.clone()), tr)).id();
+                    let e = commands.spawn((Mesh3d(models.basin_rim.clone()), MeshMaterial3d(white.clone()), tr, bevy::light::NotShadowCaster)).id();
                     st.basin_rims.map.insert(rk, e);
                 }
             }
@@ -1308,13 +1306,12 @@ pub(super) fn sync_dam_ghosts(
     if want.is_empty() && want_bld.is_none() { return; }
     let (ok, no) = st.mats.get_or_insert_with(|| {
         let mut m = |c| materials.add(StandardMaterial { base_color: c, alpha_mode: AlphaMode::AlphaToCoverage, perceptual_roughness: 1.0, ..default() });
-        (m(Color::srgba(1.0, 1.0, 1.0, 0.72)), m(Color::srgba(1.0, 0.42, 0.36, 0.72)))
+        let g = super::ENTITY_GAIN;
+        (m(Color::linear_rgba(g, g, g, 0.72)), m(Color::linear_rgba(g, g * 0.16, g * 0.12, 0.72)))
     }).clone();
     for (&c, &(steps, piece, flip, bad)) in &want {
         if st.cells.contains_key(&c) { continue; }
-        let mesh = models.dams.entry((steps, piece.len, 1, DamStage::Done, false, 0, false)).or_insert_with(|| {
-            meshes.add(super::structures::dam_cell_mesh(steps, piece.len as f32 / 4.0, 1, DamStage::Done, false, 0, false))
-        }).clone();
+        let mesh = models.dam_handle(&mut meshes, steps, piece.len, 1, DamStage::Done, false, 0, false);
         let surface = sim.height.get(c.0, c.1).copied().unwrap_or(0.0) + sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
         let tr = piece_transform(sim, &piece, flip, |g| g.max(surface + 0.15 - steps as f32 * DAM_STEP));
         let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(if bad { no.clone() } else { ok.clone() }), tr, bevy::light::NotShadowCaster)).id();
@@ -1325,7 +1322,7 @@ pub(super) fn sync_dam_ghosts(
             let tmp = sim::buildings::Building::new(BuildingId(0), kind, pos, Status::Complete);
             let tr = building_transform(sim, &tmp, None);
             let mesh = if kind.row().exposed { meshes.add(stockpile_mesh(sim, kind, 0, &tr)) }
-                else { models.structs.entry((kind, models::STAGES, 0, false)).or_insert_with(|| meshes.add(models::struct_mesh(kind, models::STAGES, 0, false))).clone() };
+                else { models.struct_handle(&mut meshes, kind, models::STAGES, 0, false) };
             let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(if bad { no } else { ok }), tr, bevy::light::NotShadowCaster)).id();
             st.building = Some((e, (kind, pos, bad)));
         }
@@ -1371,6 +1368,7 @@ pub(super) fn sync_ground_goods(
                 let from = btr.translation + Vec3::Y * 0.8 * btr.scale.y + btr.rotation * Vec3::Z * 0.6 * btr.scale.z;
                 commands.spawn((Mesh3d(models.loads[good.index()][(count.min(super::goods::LOAD_ITEMS) - 1) as usize].clone()), MeshMaterial3d(models.white.clone()),
                     Transform::from_translation(from).with_scale(btr.scale * super::LOAD_LOOK),
+                    Visibility::Hidden, bevy::light::NotShadowCaster,
                     super::effects::Fall { from, to: ground + Vec3::Y * 0.05, since: clock.0 + 0.3, secs: 0.35 }));
             }
             super::effects::puff(&mut commands, &mut meshes, &mut materials, &mut puff_mesh, ground, 0.7);
@@ -1383,7 +1381,7 @@ pub(super) fn sync_ground_goods(
                 st.drawn.map.insert(key, (e, sig));
             }
             None => {
-                let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(mat), tr)).id();
+                let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(mat), tr, bevy::light::NotShadowCaster)).id();
                 st.drawn.map.insert(key, (e, sig));
             }
         }

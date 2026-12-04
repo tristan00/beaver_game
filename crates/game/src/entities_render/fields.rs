@@ -56,7 +56,7 @@ fn build_field_mesh(sim: &sim::SimState, f: &Field) -> Mesh {
             stick_c(&mut mb, v(p.x, wy - 0.5, p.y), v(p.x, wy + 0.62, p.y), 0.045, stake_col);
             mb.cuboid(v(p.x, wy + 0.54, p.y), v(0.14, 0.10, 0.05), Quat::IDENTITY, marker_col, mix(marker_col, hex(0x202020), 0.25));
         }
-        return mb.build();
+        return mb.build_render();
     }
 
     let ground = |x: f32, y: f32| height_at(&sim.height, x, y);
@@ -86,7 +86,7 @@ fn build_field_mesh(sim: &sim::SimState, f: &Field) -> Mesh {
         stick_c(&mut mb, v(p.x, gy - 0.1, p.y), v(p.x, gy + 0.72, p.y), 0.042, stake_col);
         mb.cuboid(v(p.x, gy + 0.64, p.y), v(0.15, 0.10, 0.05), Quat::IDENTITY, marker_col, mix(marker_col, hex(0x202020), 0.25));
     }
-    mb.build()
+    mb.build_render()
 }
 
 pub(super) fn sync_sim_fields(

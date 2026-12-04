@@ -40,7 +40,7 @@ pub(super) fn mesh(t: sim::trees::Tree, season: Season, lod: u8, dark: [f32;3], 
                 super::meshgen::mix(dark,light,shade)
             } else {[c[0],c[1],c[2]]};
             let cap=snow*crate::seasonal::smooth(0.15,0.85,n[1])*crate::seasonal::smooth(0.1,0.5,p[1]);
-            color=super::meshgen::mix(color,[0.80,0.86,0.89],cap*0.88);
+            color=super::meshgen::mix(color,super::meshgen::hex(0xDCE8EE),cap*0.88);
             colors.push([color[0],color[1],color[2],1.0]);
         }
         for (i,tri) in part.indices.chunks_exact(3).enumerate() {

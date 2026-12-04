@@ -65,7 +65,7 @@ fn update_fog(
     let toggled = state.disabled;
     state.disabled = false;
     let winter = crate::seasonal::snow(season.phase);
-    let tint = Color::srgb(1.0 + 0.28 * winter, 1.0 + 0.22 * winter, 1.0 + 0.55 * winter);
+    let tint = Color::linear_rgb(1.0 + 0.35 * winter, 1.0 + 0.30 * winter, 1.0 + 0.65 * winter);
     for (_, _, mat, mut vis) in &mut sheets {
         vis.set_if_neq(Visibility::Inherited);
         if season.is_changed() || toggled {
@@ -87,7 +87,7 @@ fn update_fog(
             commands.entity(e).despawn();
         }
         let material = materials.add(StandardMaterial { base_color: tint, unlit: true, alpha_mode: AlphaMode::Blend, double_sided: true, cull_mode: None, ..default() });
-        commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material), Transform::IDENTITY, Visibility::Inherited, FogSheet, bevy::light::NotShadowCaster));
+        commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material), Transform::from_xyz(0.0, 24.0, 0.0), Visibility::Inherited, FogSheet, bevy::light::NotShadowCaster));
         state.instance = Some(sim.0.instance);
     } else if let Some((_, m, _, _)) = sheets.iter().next() {
         if let Some(mut old) = meshes.get_mut(&m.0) {
@@ -169,7 +169,7 @@ fn fog_mesh(s: &sim::SimState) -> Mesh {
             let wx = (x * STRIDE) as f32;
             let wy = (y * STRIDE) as f32;
             let m = if outer { 1.0 } else { 0.96 + 0.04 * ((wx * 0.17).sin() * (wy * 0.19).cos()) };
-            pos.push([coord(gx, ox), top + LIFT + 1.1 * s + if outer { 2.5 } else { 0.0 }, coord(gy, oz)]);
+            pos.push([coord(gx, ox), top + LIFT + 1.1 * s + if outer { 2.5 } else { 0.0 } - 24.0, coord(gy, oz)]);
             nor.push([0.0, 1.0, 0.0]);
             col.push([lr * m, lg * m, lb * m, a]);
         }

@@ -222,6 +222,10 @@ fn pondweed(mb: &mut Mb, y: Year, r: &mut Rng) {
     }
 }
 
+pub fn plant_mesh_far(p: Plant, season: Season) -> Option<Mesh> {
+    super::grass_asset::supports(p).then(|| super::grass_asset::mesh(p.key(), season, 1))
+}
+
 pub fn plant_mesh(p: Plant, season: Season) -> Mesh {
     if super::grass_asset::supports(p) {return super::grass_asset::mesh(p.key(),season,0);}
     let mut mb = Mb::new();

@@ -41,8 +41,8 @@ pub(super) fn mesh(name:&str,season:super::models::Season,lod:u8)->Mesh {
     let mut colors=Vec::with_capacity(g.colors.len());let mut positions=g.positions.clone();let mut flex=Vec::with_capacity(positions.len());
     for (i,p) in positions.iter_mut().enumerate() {
         let c=g.colors[i];let mut col=[c[0],c[1],c[2]];
-        if g.green[i] {col=super::meshgen::mix(col,[0.36,0.29,0.12],straw*0.78);}
-        col=super::meshgen::mix(col,[0.78,0.84,0.88],snow*(0.30+0.50*g.normals[i][1].max(0.0)));
+        if g.green[i] {col=super::meshgen::mix(col,super::meshgen::hex(0x9E8E5A),straw*0.78);}
+        col=super::meshgen::mix(col,super::meshgen::hex(0xDCE8EE),snow*(0.30+0.50*g.normals[i][1].max(0.0)));
         p[1]*=1.0-snow*0.22;
         colors.push([col[0],col[1],col[2],1.0]);
         flex.push([p[1].max(0.0).powi(2)*0.60,p[1].clamp(0.0,1.0)]);

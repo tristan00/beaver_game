@@ -1,6 +1,6 @@
 import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
-    pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
+    pbr_functions::{alpha_discard, main_pass_post_lighting_processing},
     forward_io::{VertexOutput, FragmentOutput},
     mesh_view_bindings as view_bindings,
     mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
@@ -242,16 +242,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 
     let vis = smoothstep(plum_shadow.edge.x, plum_shadow.edge.y, sun_visibility(&pbr_input));
-    pbr_input.flags = pbr_input.flags & ~MESH_FLAGS_SHADOW_RECEIVER_BIT;
-    let raw = apply_pbr_lighting(pbr_input);
-    var flat = pbr_input;
-    flat.material.base_color = vec4(1.0);
-    flat.N = vec3(0.0, 1.0, 0.0);
-    flat.world_normal = vec3(0.0, 1.0, 0.0);
-    flat.diffuse_occlusion = vec3(1.0);
-    flat.specular_occlusion = 1.0;
-    let relief = raw.rgb / max(apply_pbr_lighting(flat).rgb * pbr_input.material.base_color.rgb, vec3(1e-4));
-    let lit = vec4(pbr_input.material.base_color.rgb * mix(vec3(1.0), relief, plum_shadow.edge.w), raw.a);
+    let base = pbr_input.material.base_color.rgb;
+    let amb = view_bindings::lights.ambient_color.rgb;
+    var sun_col = vec3(0.0);
+    var sun_dir = vec3(0.0, 1.0, 0.0);
+    if view_bindings::lights.n_directional_lights > 0u {
+        sun_col = view_bindings::lights.directional_lights[0].color.rgb;
+        sun_dir = view_bindings::lights.directional_lights[0].direction_to_light;
+    }
+    let ndl = max(dot(normalize(in.world_normal), sun_dir), 0.0);
+    let flat_ndl = max(sun_dir.y, 0.0);
+    let relief = (amb + sun_col * ndl) / max(amb + sun_col * flat_ndl, vec3(1e-4));
+    let lit = vec4(base * mix(vec3(1.0), relief, plum_shadow.edge.w), pbr_input.material.base_color.a);
     let cool = mix(vec3(0.55, 0.57, 0.73), vec3(0.65, 0.72, 0.86), plum_shadow.env.x);
     let shade = lit.rgb * mix(vec3(1.0), cool, 0.90 * (1.0 - 0.35 * plum_shadow.env.y));
 
