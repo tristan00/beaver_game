@@ -1099,7 +1099,7 @@ fn groundwater_lens_color(s: &SimState, x: i32, y: i32) -> Rgb {
     } else if s.water.depth.as_slice()[i] > WET_EPS {
         GW_WATER_COL
     } else {
-        let m = gw.moisture[i].clamp(0.0, 1.0);
+        let m = sim::forestry::moisture_at(s, (cx, cy)).clamp(0.0, 1.0);
         let d_wt = (s.water.env.strata.z[i] - gw.head[i]).max(0.0);
         let c = if m < 0.30 {
             mix(GW_DRY_COL, GW_DAMP_COL, m / 0.30)

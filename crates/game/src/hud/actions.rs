@@ -90,9 +90,16 @@ pub(super) fn button_actions(
                 let clear_pair = matches!(c, sim::Command::PairBeavers { .. });
                 let clear_migrate = matches!(c, sim::Command::MigrateFamily { .. });
                 let close_cand = matches!(c, sim::Command::AnswerJoin { .. });
+                let close_pond = matches!(c, sim::Command::SetPondDirective { .. } | sim::Command::SetPondLeader { .. });
                 if cmd(s, &mut hud, c) {
+                    if close_pond { hud.pond_options = None; }
                     if clear_pair { hud.pair_pick = None; }
-                    if clear_migrate { hud.migrate_pick = None; }
+                    if clear_migrate {
+                        hud.migrate_pick = None;
+                        if let Some(lodge) = hud.migrate_lodge.take() {
+                            hud.set_overlay(Some(Overlay::Ledger(LedgerView::lodge(lodge))));
+                        }
+                    }
                     if close_cand && matches!(hud.detail(), Some(Detail::Candidate(_))) { hud.page_back(); }
                 }
             }
@@ -202,7 +209,10 @@ pub(super) fn button_actions(
                     hud.select(&mut sel, Selection::Site(id));
                 }
             }
-            HudAction::ToggleLenses => hud.lenses_open = !hud.lenses_open,
+            HudAction::ToggleLenses => {
+                hud.set_overlay(None);
+                hud.lenses_open = !hud.lenses_open;
+            }
             HudAction::SetLens(l) => {
                 if hud.overlay.is_some() { hud.set_overlay(None); }
                 hud.lenses_open = false;
@@ -252,7 +262,13 @@ pub(super) fn button_actions(
                     }
                 }
             }
-            HudAction::SelectPond(pid) => hud.selected_pond = pid,
+            HudAction::SelectPond(pid) => {
+                hud.selected_pond = pid;
+                hud.pond_options = None;
+            }
+            HudAction::TogglePondOptions(pid, options) => {
+                hud.pond_options = if hud.pond_options == Some((pid, options)) { None } else { Some((pid, options)) };
+            }
             HudAction::PickPair(id) => {
                 hud.pair_pick = if hud.pair_pick == id { None } else { id };
                 if hud.pair_pick.is_some() && hud.colony() != Some(ColonyTab::Pairing) {
@@ -261,6 +277,11 @@ pub(super) fn button_actions(
             }
             HudAction::PickMigrate(fid) => {
                 hud.migrate_pick = if hud.migrate_pick == fid { None } else { fid };
+            }
+            HudAction::MigrateInto(lodge) => {
+                hud.set_overlay(Some(Overlay::Colony(ColonyTab::Families)));
+                hud.migrate_pick = None;
+                hud.migrate_lodge = Some(lodge);
             }
             HudAction::ExileBeaver(beaver) => {
                 if hud.exile_armed.is_some_and(|(b, t)| b == beaver && now - t <= super::REMOVE_ARM_SECS) {

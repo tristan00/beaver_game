@@ -25,24 +25,30 @@ def render(rig,model,key,clips):
     rig.animation_data.action=bpy.data.actions['Idle'];scene.frame_set(0);ground.location.z=-.008
     target=(lo+hi)*.5;cam.location=target+Vector((3,-5,2));cam.rotation_euler=(target-cam.location).to_track_quat('-Z','Y').to_euler()
     bpy.ops.wm.save_as_mainfile(filepath=str(SOURCE/f'{key}.blend'))
+    (SOURCE/f'{key}.blend1').unlink(missing_ok=True)
 
 if __name__=='__main__':
     keys=sys.argv[sys.argv.index('--')+1:] if '--' in sys.argv else list(SPECIES)
     for key in keys:
         common,scientific,family=SPECIES[key];print('BUILD',key,flush=True)
-        rig,model=bird(key) if family=='bird' else mammal(key,family)
+        built=bird(key) if family=='bird' else mammal(key,family)
+        if len(built)==3:rig,model,lod=built
+        else:rig,model=built;lod=None
         rig.name=common+' skeleton';model.name=key+'_Mesh'
         active(model)
         bpy.ops.object.vertex_group_limit_total(limit=4);bpy.ops.object.vertex_group_normalize_all(lock_active=False)
         if not model.data.uv_layers:
             bpy.ops.object.mode_set(mode='EDIT');bpy.ops.mesh.select_all(action='SELECT');bpy.ops.uv.smart_project(angle_limit=1.1,island_margin=.003);bpy.ops.object.mode_set(mode='OBJECT')
         clips=animate(rig,model,key,family)
-        lod=model.copy();lod.data=model.data.copy();bpy.context.scene.collection.objects.link(lod);lod.name=key+'_LOD';active(lod)
-        dec=lod.modifiers.new('Distant silhouette','DECIMATE');dec.ratio=.18
-        while list(lod.modifiers).index(dec)>0:bpy.ops.object.modifier_move_up(modifier=dec.name)
-        bpy.ops.object.modifier_apply(modifier=dec.name);bpy.ops.object.vertex_group_limit_total(limit=4);bpy.ops.object.vertex_group_normalize_all(lock_active=False);lod.data.validate(clean_customdata=False)
+        if lod is None:
+            lod=model.copy();lod.data=model.data.copy();bpy.context.scene.collection.objects.link(lod);lod.name=key+'_LOD';active(lod)
+            dec=lod.modifiers.new('Distant silhouette','DECIMATE');dec.ratio=.18
+            while list(lod.modifiers).index(dec)>0:bpy.ops.object.modifier_move_up(modifier=dec.name)
+            bpy.ops.object.modifier_apply(modifier=dec.name);bpy.ops.object.vertex_group_limit_total(limit=4);bpy.ops.object.vertex_group_normalize_all(lock_active=False);lod.data.validate(clean_customdata=False)
+        else:
+            lod.name=key+'_LOD'
         export_asset(key,rig,model,lod,clips)
-        report={'id':key,'name':common,'scientific_name':scientific,'family':family,'bones':len(rig.data.bones),'vertices':len(model.data.vertices),'triangles':sum(len(p.vertices)-2 for p in model.data.polygons),'lod_triangles':sum(len(p.vertices)-2 for p in lod.data.polygons),'clips':clips,'input_sha256':hashlib.sha256((ROOT/'art/species/inputs'/f'{family}.blend').read_bytes()).hexdigest() if family!='bird' else None,'review_status':'pending_visual_review'}
+        report={'id':key,'name':common,'scientific_name':scientific,'family':family,'bones':len(rig.data.bones),'vertices':len(model.data.vertices),'triangles':sum(len(p.vertices)-2 for p in model.data.polygons),'lod_triangles':sum(len(p.vertices)-2 for p in lod.data.polygons),'clips':clips,'input_sha256':hashlib.sha256((ROOT/'art/species/inputs'/f'{family}.blend').read_bytes()).hexdigest() if family not in ('bird','beaver') else None,'review_status':'pending_visual_review'}
         (SOURCE/f'{key}.json').write_text(json.dumps(report,indent=2))
         render(rig,model,key,clips)
         print('FINISHED',key,flush=True)

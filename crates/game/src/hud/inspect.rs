@@ -237,23 +237,28 @@ fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Buildin
     let docks = sim::raft_landing::docks(s, b);
     let rafts: Vec<_> = s.fleet.rafts.iter().filter(|r| r.raft_landing == id).collect();
     let active = rafts.iter().filter(|r| r.hauler.is_some()).count();
-    let mut linked_ponds: Vec<sim::ponds::PondId> = s.buildings.buildings.iter()
-        .filter(|o| o.id != id && o.is_complete() && o.kind.docks_rafts() && sim::raft_landing::joined(s, id, o.id))
-        .map(|o| sim::ponds::pond_of_building(s, o.id))
-        .filter(|&p| p != pid)
-        .collect();
-    linked_ponds.sort();
-    linked_ponds.dedup();
     u.rule();
     u.row(8.0, |r| {
         r.icon(Icon::Raft, 15.0, if docks.is_empty() { WARN } else { WATER });
         r.bold(format!("{active}/{} sailing", rafts.len()), 12.0, if docks.is_empty() { WARN } else { INK });
-        r.spacer();
-        r.text(if docks.is_empty() { "No deep water".into() } else { format!("{} linked", linked_ponds.len()) }, 11.0, if docks.is_empty() { WARN } else if !linked_ponds.is_empty() { GOOD } else { MUTED });
+        if docks.is_empty() { r.text("No deep water", 11.0, WARN); }
     });
-    if !linked_ponds.is_empty() {
-        let names: Vec<_> = linked_ponds.iter().map(|&p| sim::ponds::pond_label(s, p)).collect();
-        u.text(format!("Routes: {}", names.join(", ")), 11.0, MUTED);
+    for other in s.buildings.buildings.iter().filter(|o| o.is_complete() && o.kind.docks_rafts()
+        && sim::ponds::pond_of_building(s, o.id) != pid) {
+        let on = sim::raft_landing::route_authorized(s, id, other.id);
+        let status = if !on { "Establish" } else if !sim::raft_landing::route_operational(s, id, other.id) {
+            "Blocked"
+        } else if sim::raft_landing::route_staffed(s, id) || sim::raft_landing::route_staffed(s, other.id) {
+            "Operating"
+        } else { "Needs rafter and balancing" };
+        u.row(7.0, |r| {
+            r.text(format!("{} · landing {}", sim::ponds::pond_label(s, sim::ponds::pond_of_building(s, other.id)), other.id.0), 11.0, INK);
+            r.spacer();
+            r.small_button(Some(Icon::Raft), Some(status),
+                Some(HudAction::Cmd(sim::Command::SetRaftRoute { a: id, b: other.id, on: !on })),
+                Tip::name(if on { "Remove raft route" } else { "Establish raft route" }),
+                if on { Small::On } else { Small::Idle });
+        });
     }
     for rf in &rafts {
         if let Some(who) = rf.hauler {
@@ -348,10 +353,8 @@ fn building(c: &Ctx, id: BuildingId) -> VNode {
                     r.text(sim::ponds::pond_name(s, pid), 12.0, MUTED).action(HudAction::ManagePond(pid)).tip(Tip::name("Open pond"));
                 }
                 if b.kind.is_home() {
-                    let can_migrate = residents.is_empty() || !super::colony::empty_lodges(s).is_empty();
-                    let mtip = if can_migrate { Tip::name("Migrate") } else { Tip::name("Migrate").line("No empty lodge", "") };
                     r.spacer();
-                    r.small_button(Some(Icon::Walk), Some("Migrate"), can_migrate.then_some(HudAction::Overlay(Some(super::Overlay::Colony(super::ColonyTab::Families)))), mtip, Small::Idle);
+                    super::colony::lodge_migrate_button(r, s, id);
                 }
             });
         }
@@ -364,14 +367,15 @@ fn building(c: &Ctx, id: BuildingId) -> VNode {
         }
         super::costs::upkeep_row(c, u, id);
         if b.kind.docks_rafts() { raft_section(c, u, id, b); }
-        if b.kind.balances() || b.kind.balances_rafts() {
+        if b.kind.balances_rafts() {
             let on = s.work.balanced.contains(&id);
-            let (icon, tip) = if b.kind.balances_rafts() {
-                (Icon::Raft, Tip::name("Balance ponds").line("Rafters balance goods across connected docks", ""))
-            } else {
-                (Icon::Haul, Tip::name("Balance stores").line("Haulers balance stores in this pond", ""))
-            };
-            toggle_row(u, icon, on, tip, HudAction::Cmd(sim::Command::SetBalance { building: id, on: !on }), "Stop balancing", "Balance");
+            let tip = Tip::name("Manual raft dispatch").line("Send surplus to ponds with shortages", "")
+                .line("Managing leaders can also dispatch rafters", "");
+            toggle_row(u, Icon::Raft, on, tip, HudAction::Cmd(sim::Command::SetBalance { building: id, on: !on }), "Disable manual dispatch", "Enable manual dispatch");
+        } else if b.kind.balances() {
+            let on = s.work.balanced.contains(&id);
+            let tip = Tip::name("Balance stores").line("Haulers balance stores in this pond", "");
+            toggle_row(u, Icon::Haul, on, tip, HudAction::Cmd(sim::Command::SetBalance { building: id, on: !on }), "Stop balancing", "Balance");
         }
         if sim::agents::is_store(b.kind) { store_section(s, u, id, b.kind); }
         if b.kind.is_seedbed() { seedbed_rows(c, u, id); }
@@ -449,38 +453,13 @@ fn stage_name(st: sim::forestry::TreeStage) -> &'static str {
     match st { Seedling => "Seedling", Young => "Young", Mature => "Mature", Old => "Old", Snag => "Dead" }
 }
 
-fn water_status(aquatic: bool, gb: sim::fields::GrowthBreakdown) -> (Icon, Color, &'static str) {
-    if aquatic {
-        (Icon::WaterPlant, if gb.irrigated { WATER } else { WARN }, if gb.irrigated { "Calm water" } else { "Low water" })
-    } else if gb.irrigated {
-        (Icon::Irrigated, WATER, "Irrigated")
-    } else if gb.moist {
-        (Icon::Drop, GOOD, "Moist ground")
-    } else {
-        (Icon::DrySummer, WARN, "Dry ground")
-    }
-}
-
 fn field_bonus_rows(u: &mut Ui, aquatic: bool, gb: sim::fields::GrowthBreakdown) {
-    let (wi, wc, wt) = water_status(aquatic, gb);
-    let loam_x = 1.0 + gb.loam_avg * sim::fields::LOAM_BONUS;
-    let tend_x = 1.0 + gb.tended * sim::fields::TENDED_BONUS;
-    let mut tip = Tip::name("Field growth").with_value(format!("×{:.2}", gb.total)).line(wt, format!("×{:.2}", gb.water_x));
-    if !aquatic { tip = tip.line("Mixed soil", format!("×{loam_x:.2}")); }
-    tip = tip.line("Tended", format!("×{tend_x:.2}"));
-    u.row(8.0, |r| {
-        r.icon(Icon::Field, 16.0, ACCENT);
-        r.text("Field", 13.0, INK);
-        r.spacer();
-        r.icon(wi, 14.0, wc).tip(Tip::name(wt).with_value(format!("×{:.2}", gb.water_x)));
-        if !aquatic {
-            r.icon(Icon::Loam, 14.0, if gb.loam_avg > 0.01 { MUD } else { MUTED })
-                .tip(Tip::name("Mixed soil").with_value(format!("+{:.0}%", gb.loam_avg * sim::fields::LOAM_BONUS * 100.0)));
-        }
-        r.icon(Icon::RolePlanter, 14.0, if gb.tended > 0.01 { GOOD } else { MUTED })
-            .tip(Tip::name("Tended").with_value(format!("+{:.0}%", gb.tended * sim::fields::TENDED_BONUS * 100.0)));
-        r.bold(format!("×{:.2}", gb.total), 13.0, GOOD);
-    }).tip(tip);
+    let mut tip = Tip::name("Local growth factor").with_value(format!("×{:.2}", gb.total));
+    if !aquatic {
+        tip = tip.line("Mixed soil", format!("+{:.0}%", gb.loam_avg * sim::fields::LOAM_BONUS * 100.0));
+    }
+    tip = tip.line("Tended", format!("+{:.0}%", gb.tended * sim::fields::TENDED_BONUS * 100.0));
+    line(u, Icon::Field, ACCENT, "Local growth", format!("×{:.2}", gb.total)).tip(tip);
 }
 
 fn yield_row(u: &mut Ui, sticks: f32, food: f32, tip: Tip) {
@@ -504,21 +483,18 @@ fn resource(c: &Ctx, id: sim::resources::ResourceId) -> Option<VNode> {
         return Some(frame(c, sel, ti, if stage == TreeStage::Snag { MUTED } else { GOOD }, name, drown.map(|d| 1.0 - d), tip, |u| {
             if let Some((next, left)) = forestry::days_to_next_stage(s, r) {
                 let (from, to) = match stage { TreeStage::Seedling => (0.0, forestry::YOUNG_AGE), TreeStage::Young => (forestry::YOUNG_AGE, forestry::MATURE_AGE), _ => (forestry::MATURE_AGE, forestry::OLD_AGE) };
-                let mut grow = Tip::name(format!("{} in", stage_name(next))).with_value(days(left));
-                if (sp.spec().growth - 1.0).abs() > 0.005 { grow = grow.line("Species", format!("×{}", num(sp.spec().growth))); }
-                if let Some((_, gb)) = field_gb {
-                    let (_, _, wt) = water_status(false, gb);
-                    grow = grow.line(wt, format!("×{:.2}", gb.water_x));
-                    if gb.loam_avg > 0.01 { grow = grow.line("Mixed soil", format!("×{:.2}", 1.0 + gb.loam_avg * sim::fields::LOAM_BONUS)); }
-                    if gb.tended > 0.01 { grow = grow.line("Tended", format!("×{:.2}", 1.0 + gb.tended * sim::fields::TENDED_BONUS)); }
-                } else {
-                    let g = forestry::ground_growth(s, r.cell);
-                    if (g - 1.0).abs() > 0.005 { grow = grow.line("Ground", format!("×{}", num(g))); }
-                }
-                if sim::calendar::Season::at(s.time_days) == sim::calendar::Season::Winter { grow = grow.line("Winter", "×0"); }
+                let habitat = sim::ecology::HabitatMap::of(s);
+                let grow = Tip::name(format!("{} at current pace", stage_name(next))).with_value(days(left))
+                    .line("Species", format!("×{}", num(sp.spec().growth)))
+                    .line("Moisture and fertility", format!("×{:.2}", habitat.soil_growth(r.cell, false)))
+                    .line("Climate", format!("×{:.2}", forestry::climate_growth(s)));
                 u.row(8.0, |x| { x.icon(Icon::Hourglass, 16.0, MUTED); x.ticks((r.age_days - from) / (to - from), 10, 170.0, 12.0, GOOD); x.spacer(); x.bold(days(left), 13.0, INK); }).tip(grow);
+            } else if matches!(stage, TreeStage::Seedling | TreeStage::Young | TreeStage::Mature) {
+                let habitat = sim::ecology::HabitatMap::of(s);
+                let why = if habitat.suits(sim::fields::Species::Tree(sp), r.cell) { "Cold weather" } else { "Unsuitable habitat" };
+                line(u, Icon::Hourglass, MUTED, "Growth paused", why.into());
             }
-            if let Some((_, gb)) = field_gb {
+            if let Some(gb) = field_gb {
                 field_bonus_rows(u, false, gb);
             }
             if let Some((logs, branches, bark)) = stage.fell_yield(sp) {
@@ -546,17 +522,16 @@ fn resource(c: &Ctx, id: sim::resources::ResourceId) -> Option<VNode> {
     let good = r.kind.yields().first().copied().unwrap_or(Good::food());
     let mut amount = Tip::name(good.name()).with_value(format!("{} / {}", num(r.amount), num(r.max_amount)));
     if r.kind.is_food_plant() {
-        let growth = s.water.sky.vegetation_growth(s.time_days);
-        let soil_x = if r.kind.aquatic() { 1.0 } else { sim::forestry::fertility_x(s, r.cell) };
-        let field_boost = r.plant.and_then(|p| s.fields.plant_boost(r.cell, p));
-        let boost = field_boost.unwrap_or(soil_x);
-        amount = amount.line("A day", format!("{:+.2}", sim::resources::plant_regrow(r, growth) * boost - sim::resources::plant_decay(growth) * r.amount));
-        if let Some(fb) = field_boost.filter(|&b| (b - 1.0).abs() > 0.005) { amount = amount.line("Field", format!("×{fb:.2}")); }
-        else if (soil_x - 1.0).abs() > 0.005 { amount = amount.line("Soil", format!("×{soil_x:.2}")); }
-        if !r.wet { amount = amount.line("Dry ground", "×0"); } else if (growth - 1.0).abs() > 0.005 { amount = amount.line("Season", format!("×{growth:.2}")); }
+        let (change, soil, climate) = sim::resources::plant_forecast(s, r);
+        amount = amount.line("One day at current conditions", format!("{change:+.2}"));
+        amount = if let Some(soil) = soil {
+            amount.line("Local growth", format!("×{soil:.2}")).line("Climate", format!("×{climate:.2}"))
+        } else {
+            amount.line("Unsuitable habitat", "Withering")
+        };
     }
     let name = r.plant.map_or(resource_name(r.kind), |p| p.name());
-    let plant_gb = r.plant.and_then(|p| sim::fields::cell_breakdown(s, r.cell, sim::fields::Species::Plant(p)).map(|(_, gb)| (p.aquatic(), gb)));
+    let plant_gb = r.plant.and_then(|p| sim::fields::cell_breakdown(s, r.cell, sim::fields::Species::Plant(p)).map(|gb| (p.aquatic(), gb)));
     Some(frame(c, sel, resource_icon(r.kind), good_color(good), name.into(), None, Tip::name(name), |u| {
         u.row(8.0, |x| { x.icon(good_icon(good), 16.0, good_color(good)); x.ticks(r.amount / r.max_amount.max(0.01), 10, 170.0, 12.0, ACCENT); x.spacer(); x.bold(num(r.amount), 13.0, INK); }).tip(amount);
         if let Some((aq, gb)) = plant_gb { field_bonus_rows(u, aq, gb); }
@@ -633,8 +608,9 @@ fn field(c: &Ctx, id: sim::fields::FieldId) -> Option<VNode> {
     let planted = sim::fields::planted_count(s, f);
     let total = f.cells.len().max(1);
     let gb = sim::fields::growth_breakdown(s, f);
-    let (wi, wc, wt) = water_status(f.species.aquatic(), gb);
-    let mut gtip = Tip::name("Growth speed").with_value(format!("×{:.2}", gb.total)).line(wt, format!("×{:.2}", gb.water_x));
+    let mut gtip = Tip::name("Average local growth factor").with_value(format!("×{:.2}", gb.total))
+        .line("Suitable cells", format!("{} / {total}", gb.suitable))
+        .line("Species and climate also affect growth", "");
     if !f.species.aquatic() {
         gtip = gtip.line("Mixed soil", format!("×{:.2}", 1.0 + gb.loam_avg * sim::fields::LOAM_BONUS));
     }
@@ -667,11 +643,9 @@ fn field(c: &Ctx, id: sim::fields::FieldId) -> Option<VNode> {
                 r.spacer();
                 r.bold(format!("{planted}/{}", f.cells.len()), 12.0, INK);
             }).tip(Tip::name("Planted").with_value(format!("{planted} / {}", f.cells.len())));
-            let mut wtip = Tip::name(wt).line("Growth", format!("×{:.2}", gb.water_x));
-            if !f.species.aquatic() && !gb.irrigated {
-                wtip = wtip.line("Dig a canal beside this field to irrigate", "");
-            }
-            line(u, wi, wc, wt, format!("×{:.2}", gb.water_x)).tip(wtip);
+            let (icon, color) = if f.species.aquatic() { (Icon::WaterPlant, WATER) } else { (Icon::Plant, GOOD) };
+            line(u, icon, color, "Suitable cells", format!("{} / {total}", gb.suitable))
+                .tip(Tip::name("Habitat").line("Planters use cells with suitable local conditions", ""));
             if !f.species.aquatic() {
                 u.row(8.0, |r| {
                     r.icon(Icon::Loam, 15.0, MUD);

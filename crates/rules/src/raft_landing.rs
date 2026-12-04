@@ -158,7 +158,7 @@ pub fn docks(sim: &SimState, b: &Building) -> Vec<Cell> {
 }
 
 pub fn route(sim: &SimState, from: Cell, to: &[Cell]) -> Option<Path> {
-    if to.is_empty() {
+    if to.is_empty() || !raft_water(sim, from) {
         return None;
     }
     if to.contains(&from) {
@@ -200,16 +200,7 @@ pub fn route(sim: &SimState, from: Cell, to: &[Cell]) -> Option<Path> {
                 continue;
             }
             let n = (x as usize, y as usize);
-            if !raft_water(sim, n) {
-                continue;
-            }
-            if dx == 0 || dy == 0 {
-                if sim.water.face_blocked(c, n) {
-                    continue;
-                }
-            } else if !corner_ok(sim, c, n) {
-                continue;
-            }
+            if !can_sail_step(sim, c, n) { continue; }
             let Some(step) = sim.nav.move_cost(c, n, RAFT_PACE) else { continue };
             let next = cost + step;
             if best.get(&idx(n)).is_none_or(|b| next + 1e-4 < b.0) {
@@ -242,6 +233,57 @@ pub fn joined(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
     sim.buildings.building(a).is_some_and(|x| docks(sim, x).into_iter().any(|c| joined_cell(sim, c, b)))
 }
 
+fn endpoint_pair(a: BuildingId, b: BuildingId) -> (BuildingId, BuildingId) {
+    (a.min(b), a.max(b))
+}
+
+pub fn route_authorized(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
+    sim.ponds.routes.contains(&endpoint_pair(a, b))
+}
+
+pub fn route_operational(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
+    route_authorized(sim, a, b)
+        && crate::ponds::pond_of_building(sim, a) != crate::ponds::pond_of_building(sim, b)
+        && [a, b].into_iter().all(|id| sim.buildings.building(id).is_some_and(|x| {
+            x.kind.docks_rafts() && crate::stock::open_store(sim, x)
+        }))
+        && !crate::agents::frozen(sim) && joined(sim, a, b)
+}
+
+pub fn route_staffed(sim: &SimState, id: BuildingId) -> bool {
+    crate::stock::raft_dispatch_enabled(sim, id)
+        && sim.work.place(id).is_some_and(|p| !p.paused && p.slots.iter().any(|slot| {
+            slot.role.duty() == crate::content::Duty::Raft && slot.beaver.is_some_and(|who| {
+                crate::ponds::pond_of_beaver(sim, who) == crate::ponds::pond_of_building(sim, id)
+                    && sim.colony.beaver(who).is_some_and(|b| b.can_work())
+            })
+        }))
+        && sim.fleet.rafts.iter().any(|r| r.raft_landing == id && joined_cell(sim, r.cell, id))
+}
+
+pub fn set_route(sim: &mut SimState, a: BuildingId, b: BuildingId, on: bool) -> Result<(), crate::SimError> {
+    if on {
+        if crate::ponds::pond_of_building(sim, a) == crate::ponds::pond_of_building(sim, b)
+            || ![a, b].into_iter().all(|id| sim.buildings.building(id).is_some_and(|x| x.is_complete() && x.kind.docks_rafts()))
+        {
+            return Err(crate::SimError::InvalidCommand("Choose two completed landings in different ponds".into()));
+        }
+        sim.ponds.routes.insert(endpoint_pair(a, b));
+    } else {
+        sim.ponds.routes.remove(&endpoint_pair(a, b));
+    }
+    crate::agents::wake_idle(sim);
+    Ok(())
+}
+
+pub fn can_sail_step(sim: &SimState, from: Cell, to: Cell) -> bool {
+    raft_water(sim, from) && raft_water(sim, to) && if from.0 == to.0 || from.1 == to.1 {
+        !sim.water.face_blocked(from, to)
+    } else {
+        corner_ok(sim, from, to)
+    }
+}
+
 fn corner_ok(sim: &SimState, a: Cell, b: Cell) -> bool {
     let lock = |c: Cell| sim.nav.surface_at(c) == Some(Surface::Lock);
     let c1 = (b.0, a.1);
@@ -252,11 +294,11 @@ fn corner_ok(sim: &SimState, a: Cell, b: Cell) -> bool {
     lock(a) || lock(b) || (raft_water(sim, c1) && raft_water(sim, c2))
 }
 
-fn label_regions(sim: &mut SimState) {
+fn label_regions(sim: &mut SimState, topology_changed: bool) {
     let (w, h) = (sim.nav.surface.width(), sim.nav.surface.height());
     let wet: Vec<bool> = (0..w * h).map(|i| raft_water(sim, (i % w, i / w))).collect();
     let has_sw = !sim.water.switches.is_empty();
-    if !sim.fleet.regions.is_empty() && sim.fleet.wet == wet && !has_sw && !sim.fleet.had_switches {
+    if !topology_changed && !sim.fleet.regions.is_empty() && sim.fleet.wet == wet && !has_sw && !sim.fleet.had_switches {
         return;
     }
     let mut regions = vec![0u32; w * h];
@@ -279,9 +321,7 @@ fn label_regions(sim: &mut SimState) {
                 }
                 let j = ny as usize * w + nx as usize;
                 let to = (nx as usize, ny as usize);
-                let corner = dx != 0 && dy != 0;
-                let step_ok = if corner { corner_ok(sim, from, to) } else { !sim.water.face_blocked(from, to) };
-                if wet[j] && regions[j] == 0 && step_ok {
+                if wet[j] && regions[j] == 0 && can_sail_step(sim, from, to) {
                     regions[j] = next;
                     queue.push_back(j);
                 }
@@ -294,10 +334,11 @@ fn label_regions(sim: &mut SimState) {
 }
 
 pub fn step(sim: &mut SimState) {
-    let key = sim.nav.refresh_key().map(|k| (sim.time_days.floor() as u64, k.1, k.2));
+    let key = Some((sim.water.nav_revision, sim.water.topology_revision, sim.nav.refresh_key().map_or(0, |k| k.2)));
     let any = sim.buildings.buildings.iter().any(|b| b.kind.docks_rafts());
     if any && (sim.fleet.regions.is_empty() || sim.fleet.regions_key != key) {
-        label_regions(sim);
+        let topology_changed = sim.fleet.regions_key.map(|k| (k.1, k.2)) != key.map(|k| (k.1, k.2));
+        label_regions(sim, topology_changed);
         sim.fleet.regions_key = key;
     }
     let raft_landings: Vec<(BuildingId, Vec<Cell>)> = sim
@@ -338,8 +379,8 @@ pub fn free_raft_at(sim: &SimState, dock: BuildingId, at: Cell) -> Option<u32> {
     sim.fleet
         .rafts
         .iter()
-        .filter(|r| r.hauler.is_none() && joined_cell(sim, r.cell, dock))
-        .min_by_key(|r| (r.raft_landing != dock, r.cell.0.abs_diff(at.0) + r.cell.1.abs_diff(at.1), r.id))
+        .filter(|r| r.raft_landing == dock && r.hauler.is_none() && joined_cell(sim, r.cell, dock))
+        .min_by_key(|r| (r.cell.0.abs_diff(at.0) + r.cell.1.abs_diff(at.1), r.id))
         .map(|r| r.id)
 }
 
@@ -463,7 +504,7 @@ pub fn connected_routes(sim: &SimState) -> Vec<ConnectedRoute> {
         let (a_id, a_p, ref a_d) = landings[i];
         for j in (i + 1)..landings.len() {
             let (b_id, b_p, ref b_d) = landings[j];
-            if a_p == b_p || !joined(sim, a_id, b_id) { continue; }
+            if !route_operational(sim, a_id, b_id) || !(route_staffed(sim, a_id) || route_staffed(sim, b_id)) { continue; }
             let path = sim.fleet.route_paths.get(&(a_id, b_id)).cloned()
                 .or_else(|| sim.fleet.route_paths.get(&(b_id, a_id)).map(|p| p.iter().rev().copied().collect()))
                 .or_else(|| route(sim, a_d[0], b_d).map(|p| {
@@ -495,7 +536,7 @@ pub fn flow_edges(sim: &SimState) -> Vec<FlowEdge> {
         e.trips += 1;
     }
     for ag in sim.agents.by_id.values() {
-        if let crate::agents::Task::Raft { from, to, good, leg, .. } = ag.task && leg <= 4 {
+        if let crate::agents::Task::Raft { from, to, good, leg, .. } = ag.task && leg <= 4 && route_operational(sim, from, to) {
             let (fp, tp) = (crate::ponds::pond_of_building(sim, from), crate::ponds::pond_of_building(sim, to));
             if fp == tp { continue; }
             let e = map.entry((fp, tp, good)).or_insert(FlowEdge {

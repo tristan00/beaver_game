@@ -14,6 +14,22 @@ Beaver-themed survival city builder focused on water management.
 
 You are a beaver family that found its spot to start a colony. Water is your safety and your road. Plan out your dams and canals to build up an interconnected network of ponds and you will thrive.
 
+### Pond supplies and raft routes
+
+Each pond has its own stores and workers. Buildings keep their pond when water levels change. The first pond brings nearby founding supplies and the founding beavers into the same economy. Builders can help establish an unoccupied site using supplies from their home pond.
+
+To move goods between ponds, finish two raft landings and select **Establish** beside the other landing in either landing's inspector. Assign a rafter and enable dispatch at one endpoint, or let a managing leader do both. Rafts carry surplus goods to ponds whose reserves or construction sites need them. Haulers can use **Fill** to bring goods from local stores to a landing. Managed ponds stage exports automatically when a hauler can reach the stores and landing. Deep, connected water and passable gates or locks keep the route operating. A blockage pauses loaded trips until passage returns.
+
+The stock ledger and supply tooltips show usable stock. The tooltips also show inaccessible stock and goods carried in transit. A raft shipment belongs to the source pond until it reaches the destination landing.
+
+### Specialist jobs and pond directives
+
+With **No directive**, you choose specialist jobs. Optional **Auto assign** fills idle jobs starting with the least-staffed eligible role. It leaves workers who already have jobs in place.
+
+After settling two inhabited ponds, select a directive to distribute workers using `crates/world/content/directives.toml`. Balanced weights every job at 1. Harvest doubles Forager and Planter; Timber doubles Feller and Planter; Mudworks doubles MudDigger; Stonework doubles Pebbler; Projects doubles Builder, Mender, Hauler, and MudDigger. Jobs keep their assignments when storage is full or work is temporarily unavailable. Required workplaces and their actual slots still apply. Select **No directive** to stop leader reassignment.
+
+Each directive lists building weights, `maximum` (0 means unlimited), and `disable_overcrowded`. Full storage triggers expansion, occupied housing triggers another lodge, and other configured buildings are built when absent. Pending buildings count toward maxima and prevent duplicate orders. Higher weight wins; TOML order breaks ties. All directives share the same initial building settings; Lookout has a maximum of one. Old Grow selections load as Balanced.
+
 ![](docs/pictures/01-founding-family.png)
 
 ![](docs/pictures/02-first-dam-preview.png)
@@ -89,7 +105,7 @@ You are a beaver family that found its spot to start a colony. Water is your saf
 | **Mender** | Unlimited | None | Repairs worn buildings and dams, clears canal and pond silt, and applies refits, prioritizing critical repairs and nearby work. |
 | **Planter** | Unlimited once a Seedbed is built | None | Gathers wild slips and seeds into Seedbeds, mixes mud into soil, plants chosen species in Fields, and weeds and tends them. |
 | **Hauler** | 1 per Haul mound | Haul mound | Moves goods between stores and balances store levels within a pond. |
-| **Rafter** | 2 per Raft landing | Raft landing | Sails log rafts to move and balance goods across connected docks, canals, and locks. |
+| **Rafter** | 2 per Raft landing | Raft landing | Sails log rafts to supply shortages across established routes, canals, and locks. |
 | **Sentry** | 1 per Lookout | Lookout | Watches for wolves at extended range and slaps tail to warn nearby beavers. |
 | **Pebbler** | 1 per Pebble heap | Pebble heap | Collects river pebbles for pebble-facing dams, dug ponds, and buildings; pauses when ground freezes. |
 
@@ -108,7 +124,7 @@ You are a beaver family that found its spot to start a colony. Water is your saf
 | **Food cache** | 3×3 on water | 14 Sticks, 4 Mud | Lodge | 300 Food | — | Stores food plants and bark for the colony; spoilage pauses during freezes; can be pebble-faced or reinforced. |
 | **Pebble heap** | 2×2 on water | 12 Sticks, 3 Mud | Stick pile | 120 Pebbles | 1 Pebbler | Stores river pebbles and provides a Pebbler seat. |
 | **Seedbed** | 3×3 on water | 14 Sticks, 6 Mud | Lodge | 60 Seeds | — | Stores seeds and slips for Fields and enables Planters in the pond. |
-| **Field** | Freeform box, 4–80 cells | Planting labour | Seedbed | — | Open to Planters | Designates a plot for growing and tending a chosen tree or food-plant species with irrigation, mud-mixed soil, and tending bonuses. |
+| **Field** | Freeform box, 4–80 cells | Planting labour | Seedbed | — | Open to Planters | Designates a plot for growing and tending a chosen tree or food-plant species where local water, soil, and climate support growth. Mud mixed into the soil and regular tending improve growth on suitable cells. |
 | **Haul mound** | 2×2 on water | 10 Sticks, 3 Mud | Stick pile | — | 1 Hauler | Coordinates haulers to move and balance goods between stores within a pond. |
 | **Lookout** | 2×2 on water | 12 Sticks, 2 Mud | Lodge | — | 1 Sentry | Watch post where a Sentry spots wolves from far away and warns nearby beavers. |
 | **Raft landing** | 3×3 on water | 22 Sticks, 6 Mud | Haul mound | 120 of each good, 1 Raft | 1 Rafter | Launches a log raft so a Rafter can carry bulk loads across deep connected water and locks. |

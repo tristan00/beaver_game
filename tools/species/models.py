@@ -41,6 +41,9 @@ def morph(key,p):
     return Vector((x,y,z))
 
 def mammal(key,family):
+    if family=='beaver':
+        from build_beaver import build_species
+        return build_species(key,SOURCE)
     bpy.ops.wm.open_mainfile(filepath=str(ROOT/'art/species/inputs'/f'{family}.blend'))
     rig=next(o for o in bpy.context.scene.objects if o.type=='ARMATURE')
     meshes=[o for o in bpy.context.scene.objects if o.type=='MESH' and not o.name.endswith('_LOD') and any(m.type=='ARMATURE' for m in o.modifiers)]

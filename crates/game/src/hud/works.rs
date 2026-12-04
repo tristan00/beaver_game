@@ -402,7 +402,7 @@ pub fn works_footer(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Bui
         r.spacer();
         if dam || b.kind.is_pond_excavation() {
             let ptip = if has_pond { Tip::name("Pond jobs & leader") } else { Tip::name("Pond jobs & leader").line("No pond yet", "") };
-            r.pebble_opt(Icon::Drop, 12.0, has_pond.then_some(HudAction::ManagePond(sim::ponds::PondId::of_dam(id))), if has_pond { Peb::Idle } else { Peb::Faded }).tip(ptip);
+            r.pebble_opt(Icon::Drop, 12.0, has_pond.then_some(HudAction::ManagePond(sim::ponds::pond_of_building(s, id))), if has_pond { Peb::Idle } else { Peb::Faded }).tip(ptip);
         }
         super::costs::page_button(c, r, id);
         remove_button(c, r, id);

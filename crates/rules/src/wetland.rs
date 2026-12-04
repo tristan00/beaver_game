@@ -1,49 +1,18 @@
 pub use crate::tuning::wetland::*;
 use std::collections::HashSet;
 
-use crate::buildings::WET_DEPTH;
+use crate::ecology::HabitatMap;
 use crate::plants::{Habitat, Plant};
 use crate::resources::{ResourceKind, PLANT_MAX, WATER_PLANT_MAX, WET_MOISTURE};
 use crate::water::Cell;
 use crate::SimState;
 
 pub fn is_shore(sim: &SimState, c: Cell) -> bool {
-    let d = &sim.water.depth;
-    let Some(&here) = d.get(c.0, c.1) else { return false };
-    if here > SHALLOW || sim.water.has_dam(c.0, c.1) {
-        return false;
-    }
-    here >= WET_DEPTH
-        || [(c.0.wrapping_sub(1), c.1), (c.0 + 1, c.1), (c.0, c.1.wrapping_sub(1)), (c.0, c.1 + 1)]
-            .iter()
-            .any(|n| d.get(n.0, n.1).is_some_and(|&x| x >= WET_DEPTH))
-}
-
-fn slow(sim: &SimState, c: Cell, k: f32) -> bool {
-    let (vx, vy) = sim.water.velocity.get(c.0, c.1).copied().unwrap_or((0.0, 0.0));
-    vx.hypot(vy) < STILL_VELOCITY * k
-}
-
-fn in_still_water(sim: &SimState, c: Cell) -> bool {
-    let depth = sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
-    depth >= WET_DEPTH && depth <= WATER_PLANT_DEEP && !sim.water.has_dam(c.0, c.1) && slow(sim, c, 1.0)
+    HabitatMap::of(sim).is_shore(c)
 }
 
 pub fn suits(sim: &SimState, p: Plant, c: Cell) -> bool {
-    let spec = p.spec();
-    let depth = sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
-    let moisture = crate::forestry::moisture_at(sim, c);
-    let soil_f = crate::forestry::soil_fertility_at(sim, c);
-    let shade = sim.forestry.vegetation.get(c.0, c.1).copied().unwrap_or(0.0);
-    if sim.water.has_dam(c.0, c.1) {
-        return false;
-    }
-    match spec.habitat {
-        Habitat::Water => depth >= spec.min_depth.max(WET_DEPTH) && depth <= spec.max_depth && slow(sim, c, p.row().flow),
-        Habitat::Shore => is_shore(sim, c) && depth <= spec.max_depth && shade <= 0.25,
-        Habitat::Meadow => depth < WET_DEPTH && (moisture >= WET_MOISTURE || is_shore(sim, c) || (soil_f >= 0.62 && moisture >= UPLAND_MOISTURE)) && shade <= 0.15,
-        Habitat::Upland => depth < WET_DEPTH && (UPLAND_MOISTURE..WET_MOISTURE).contains(&moisture) && !is_shore(sim, c) && shade <= 0.15,
-    }
+    HabitatMap::of(sim).plant_suits(p, c)
 }
 
 fn ground_class(sim: &SimState, c: Cell, kind: ResourceKind) -> Habitat {
@@ -103,14 +72,9 @@ fn add_plant(sim: &mut SimState, c: Cell, p: Plant, share: f32, seedling: bool) 
     if let Ok(r) = sim.resources.get_mut(id) {
         r.plant = Some(p);
         r.amount = p.spec().food * share;
-        r.wet = true;
         r.seedling = seedling;
     }
     id
-}
-
-pub fn spreads(r: &crate::resources::Resource) -> bool {
-    r.plant.is_some() && !r.is_seedling() && r.wet && r.amount >= 0.5 * r.max_amount
 }
 
 pub struct Crowding {
@@ -161,7 +125,7 @@ pub fn seed_water_plants(sim: &mut SimState) {
     for y in 1..n.saturating_sub(1) {
         for x in 1..n.saturating_sub(1) {
             let c = (x, y);
-            if taken.contains(&c) || draw(sim.seed, 0, y * n + x) >= crate::resources::WATER_PLANT_CHANCE || !in_still_water(sim, c) {
+            if taken.contains(&c) || draw(sim.seed, 0, y * n + x) >= crate::resources::WATER_PLANT_CHANCE || !HabitatMap::of(sim).still_water(c) {
                 continue;
             }
             if placed.iter().rev().take(8 * n).any(|(o, _)| o.0.abs_diff(x).max(o.1.abs_diff(y)) < crate::resources::WATER_PLANT_SPACING) {
@@ -216,19 +180,6 @@ pub fn step(sim: &mut SimState, day: u64) {
     for i in drowned.into_iter().rev() {
         sim.resources.remove_at(i);
     }
-    let wet: Vec<bool> = sim.resources.items().iter().map(|r| match (r.kind, r.plant) {
-        (_, Some(p)) => suits(sim, p, r.cell) || (!p.aquatic() && sim.fields.is_irrigated_for(r.cell, p)),
-        (k, None) if k.is_food_plant() && !k.aquatic() => is_shore(sim, r.cell) || crate::forestry::moisture_at(sim, r.cell) >= WET_MOISTURE,
-        (k, None) if k.is_food_plant() => in_still_water(sim, r.cell),
-        _ => false,
-    }).collect();
-    let mut wet = wet.into_iter();
-    sim.resources.each_mut(|r| {
-        let w = wet.next().unwrap_or(false);
-        if r.kind.is_food_plant() {
-            r.wet = w;
-        }
-    });
     let growth = sim.water.sky.vegetation_growth(day as f64 - 0.5);
     if growth == 0.0 {
         let died: Vec<usize> = sim.resources.items().iter().enumerate().filter_map(|(i, r)| {
@@ -241,6 +192,7 @@ pub fn step(sim: &mut SimState, day: u64) {
         }
         return;
     }
+    let habitat = HabitatMap::of(sim);
     let mut taken = vec![false; n * n];
     for c in sim.resources.taken_cells() {
         if c.0 < n && c.1 < n {
@@ -257,12 +209,12 @@ pub fn step(sim: &mut SimState, day: u64) {
     let mut crowding = Crowding::of(sim);
     let mut new: Vec<(Cell, Plant)> = Vec::new();
     let parents: Vec<(Cell, Plant, u64)> = sim.resources.items().iter()
-        .filter(|r| spreads(r))
+        .filter(|r| r.plant.is_some_and(|p| habitat.plant_suits(p, r.cell)) && !r.is_seedling() && r.amount >= 0.5 * r.max_amount)
         .filter_map(|r| r.plant.map(|p| (r.cell, p, r.id.0)))
         .collect();
     for (c, p, id) in parents {
         let spec = p.spec();
-        let fx = if p.aquatic() { 1.0 } else { crate::forestry::fertility_x(sim, c) };
+        let fx = habitat.soil_growth(c, p.aquatic());
         let i = (id as usize).wrapping_mul(5);
         let mut targets: Vec<Cell> = Vec::new();
         if draw(sim.seed, day, i) < spec.creep * growth * fx {
@@ -300,7 +252,7 @@ pub fn step(sim: &mut SimState, day: u64) {
             }
             if draw(sim.seed, day, idx + (1 << 40)) < rooting {
                 let c = (x, y);
-                if in_still_water(sim, c) && alone(&crowding.water, c, water_reach) {
+                if habitat.still_water(c) && alone(&crowding.water, c, water_reach) {
                     if let Some(p) = crate::plants::choose(flora(sim), draw(sim.seed, day, idx + (1 << 41)), |p| p.aquatic() && suits(sim, p, c)) {
                         crowding.water[idx] = 1;
                         taken[idx] = true;

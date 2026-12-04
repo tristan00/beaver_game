@@ -1,3 +1,5 @@
+use crate::ecology::HabitatMap;
+use crate::fields::{Fields, Species};
 pub use crate::tuning::forestry::*;
 use std::collections::{HashSet, VecDeque};
 
@@ -183,26 +185,11 @@ pub fn drowning(sim: &SimState, r: &Resource) -> Option<f32> {
 }
 
 pub fn moisture_at(sim: &SimState, cell: Cell) -> f32 {
-    let w = sim.water.env.width;
-    let h = sim.water.env.height;
-    if cell.0 < w && cell.1 < h {
-        let i = cell.1 * w + cell.0;
-        let gw = sim.water.env.groundwater.moisture[i];
-        let wet = sim.water.depth.as_slice().get(i).is_some_and(|&d| d > crate::tuning::ecology::FLOOD_DEPTH);
-        if wet { 1.0 } else { gw }
-    } else {
-        sim.world.moisture.get(cell.0, cell.1).copied().unwrap_or(0.0)
-    }
+    HabitatMap::of(sim).moisture(cell)
 }
 
 pub fn soil_fertility_at(sim: &SimState, cell: Cell) -> f32 {
-    let w = sim.water.env.width;
-    let h = sim.water.env.height;
-    if cell.0 < w && cell.1 < h {
-        sim.water.env.strata.surface_fertility(cell.1 * w + cell.0)
-    } else {
-        0.5
-    }
+    HabitatMap::of(sim).fertility(cell)
 }
 
 pub fn fertility_mul(soil_f: f32) -> f32 {
@@ -213,13 +200,17 @@ pub fn fertility_x(sim: &SimState, cell: Cell) -> f32 {
     fertility_mul(soil_fertility_at(sim, cell))
 }
 
-fn growth_for_moisture(m: f32) -> f32 {
+pub(crate) fn growth_for_moisture(m: f32) -> f32 {
     let t = ((m - DRY_MOISTURE) / (crate::resources::WET_MOISTURE - DRY_MOISTURE)).clamp(0.0, 1.0);
     DRY_GROWTH + (MOIST_GROWTH - DRY_GROWTH) * t
 }
 
-pub fn ground_growth(sim: &SimState, cell: Cell) -> f32 {
-    growth_for_moisture(moisture_at(sim, cell)) * fertility_x(sim, cell)
+fn age_per_day(habitat: HabitatMap<'_>, fields: &Fields, cell: Cell, tree: Tree, climate: f32) -> f32 {
+    habitat.growth(fields, Species::Tree(tree), cell).unwrap_or_default() * tree.spec().growth * climate
+}
+
+pub fn climate_growth(sim: &SimState) -> f32 {
+    sim.water.sky.vegetation_growth(sim.time_days.floor() + 0.5)
 }
 
 pub fn days_to_next_stage(sim: &SimState, r: &Resource) -> Option<(TreeStage, f32)> {
@@ -230,9 +221,8 @@ pub fn days_to_next_stage(sim: &SimState, r: &Resource) -> Option<(TreeStage, f3
         TreeStage::Mature => (TreeStage::Old, OLD_AGE),
         TreeStage::Old | TreeStage::Snag => return None,
     };
-    let mult = sim.fields.tree_boost(r.cell, sp).unwrap_or_else(|| ground_growth(sim, r.cell));
-    let rate = mult * sp.spec().growth;
-    Some((next, (at - r.age_days).max(0.0) / rate.max(1e-3)))
+    let rate = age_per_day(HabitatMap::of(sim), &sim.fields, r.cell, sp, climate_growth(sim));
+    (rate > 0.0).then(|| (next, (at - r.age_days).max(0.0) / rate))
 }
 
 pub fn clear_drowned(sim: &mut SimState) {
@@ -331,17 +321,17 @@ fn daily(sim: &mut SimState, day: i64) {
     let mut seeds: Vec<(Cell, Tree)> = Vec::new();
     let mut grown_changed = false;
     let depth = &sim.water.depth;
-    let env = &sim.water.env;
+    let habitat = HabitatMap::new(&sim.water, &sim.forestry.vegetation);
     let fields = &sim.fields;
     {
-        let f = &mut sim.forestry;
+        let (flood_days, rng) = (&sim.forestry.flood_days, &mut sim.forestry.rng);
         sim.resources.each_mut(|r| {
             if !r.kind.is_tree() {
                 return;
             }
             let (x, y) = r.cell;
             let sp = r.species.expect("a tree has a species");
-            let fd = f.flood_days.get(x, y).copied().unwrap_or(0.0);
+            let fd = flood_days.get(x, y).copied().unwrap_or(0.0);
             let dp = depth.get(x, y).copied().unwrap_or(0.0);
             if r.snag {
                 r.age_days += 1.0;
@@ -363,20 +353,12 @@ fn daily(sim: &mut SimState, day: i64) {
                 return;
             }
             let nearby = if x < n && y < n { canopy[y * n + x] } else { 0 };
-            let field_boost = fields.tree_boost(r.cell, sp);
             if growth > 0.0 {
-                if field_boost.is_none() && stage == TreeStage::Seedling && nearby >= 3 && chance(&mut f.rng, SEEDLING_SHADE_DEATH * growth * (nearby - 2) as f32) {
+                if stage == TreeStage::Seedling && nearby >= 3 && chance(rng, SEEDLING_SHADE_DEATH * growth * (nearby - 2) as f32) {
                     gone.insert(r.id);
                     return;
                 }
-                let (m, sf) = if x < env.width && y < env.height {
-                    let i = y * env.width + x;
-                    (if dp > crate::tuning::ecology::FLOOD_DEPTH { 1.0 } else { env.groundwater.moisture[i] }, env.strata.surface_fertility(i))
-                } else {
-                    (0.5, 0.5)
-                };
-                let mult = field_boost.unwrap_or_else(|| growth_for_moisture(m) * (0.72 + 0.62 * sf));
-                r.age_days += growth * mult * sp.spec().growth;
+                r.age_days += age_per_day(habitat, fields, r.cell, sp, growth);
             }
             let new_stage = TreeStage::of_age(r.age_days);
             if stage.is_grown() != new_stage.is_grown() {
@@ -387,17 +369,17 @@ fn daily(sim: &mut SimState, day: i64) {
                 TreeStage::Mature => MATURE_DEATH_CHANCE,
                 _ => 0.0,
             };
-            if death > 0.0 && chance(&mut f.rng, death) {
+            if death > 0.0 && chance(rng, death) {
                 r.snag = true;
                 r.age_days = 0.0;
                 grown_changed = true;
                 return;
             }
-            if growth > 0.0 && matches!(new_stage, TreeStage::Mature | TreeStage::Old) && chance(&mut f.rng, SPREAD_CHANCE * growth) {
-                let range = if chance(&mut f.rng, 0.45) { SPREAD_WIND_RANGE as i64 } else { 4 };
+            if growth > 0.0 && matches!(new_stage, TreeStage::Mature | TreeStage::Old) && habitat.suits(Species::Tree(sp), r.cell) && chance(rng, SPREAD_CHANCE * growth) {
+                let range = if chance(rng, 0.45) { SPREAD_WIND_RANGE as i64 } else { 4 };
                 let span = (2 * range + 1) as u32;
-                let dx = (f.rng.next_u32() % span) as i64 - range;
-                let dy = (f.rng.next_u32() % span) as i64 - range;
+                let dx = (rng.next_u32() % span) as i64 - range;
+                let dy = (rng.next_u32() % span) as i64 - range;
                 let (nx, ny) = (x as i64 + dx, y as i64 + dy);
                 if (dx != 0 || dy != 0) && nx >= 0 && ny >= 0 && (nx as usize) < n && (ny as usize) < n {
                     seeds.push(((nx as usize, ny as usize), sp));
@@ -434,7 +416,7 @@ fn daily(sim: &mut SimState, day: i64) {
         let span_h = (high - low).max(1.0);
         for (c, sp) in seeds {
             let idx = c.1 * n + c.0;
-            if !occupied[idx] && is_dry(sim, c) {
+            if !occupied[idx] && habitat.suits(Species::Tree(sp), c) && is_dry(sim, c) {
                 let k = canopy[idx];
                 let light = match k { 0 => 1.0, 1 => 0.30, 2 => 0.06, 3 => 0.015, _ => 0.003 };
                 let m = moisture_at(sim, c);
@@ -442,7 +424,7 @@ fn daily(sim: &mut SimState, day: i64) {
                 let height = ((sim.world.surface.get(c.0, c.1).copied().unwrap_or(low) - low) / span_h).clamp(0.0, 1.0);
                 let h = crate::trees::Habitat { moisture: m, slope, height, cover: if k == 0 { 30 } else { 10 } };
                 let fit = crate::trees::affinity(mix, sp, h);
-                let germ = (light * fit * ground_growth(sim, c)).min(1.0);
+                let germ = (light * fit * habitat.soil_growth(c, false)).min(1.0);
                 if chance(&mut sim.forestry.rng, germ) {
                     sim.resources.add_tree(c, 0.0, sp);
                     occupied[idx] = true;

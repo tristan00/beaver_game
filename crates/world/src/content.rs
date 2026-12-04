@@ -48,8 +48,9 @@ pub enum CanalGrowth { Deepen, Raftable, Widen, Extend, Raise }
 
 static CONTENT: OnceLock<Content> = OnceLock::new();
 
-static EMBEDDED: [(&str, &str); 8] = [
+static EMBEDDED: [(&str, &str); 9] = [
     ("buildings.toml", include_str!("../content/buildings.toml")),
+    ("directives.toml", include_str!("../content/directives.toml")),
     ("flora.toml", include_str!("../content/flora.toml")),
     ("goods.toml", include_str!("../content/goods.toml")),
     ("jobs.toml", include_str!("../content/jobs.toml")),
@@ -553,6 +554,25 @@ impl Job {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectiveBuilding {
+    pub building: BuildingKind,
+    pub weight: u32,
+    pub maximum: usize,
+    pub disable_overcrowded: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectiveRow {
+    pub key: String,
+    pub name: String,
+    #[serde(default)] pub good: Option<Good>,
+    pub jobs: BTreeMap<Job, u32>,
+    pub buildings: Vec<DirectiveBuilding>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Flora {
@@ -570,6 +590,7 @@ struct File {
     resource: Vec<ResourceRow>,
     groups: BTreeMap<String, Vec<Vec<ResourceKind>>>,
     job: Vec<JobRow>,
+    directive: Vec<DirectiveRow>,
     tree: Vec<TreeRow>,
     plant: Vec<PlantRow>,
     flora: BTreeMap<String, Flora>,
@@ -585,6 +606,7 @@ pub struct Content {
     pub buildings: Vec<Spec>,
     pub resources: Vec<ResourceRow>,
     pub jobs: Vec<JobRow>,
+    pub directives: Vec<DirectiveRow>,
     pub trees: Vec<TreeRow>,
     pub plants: Vec<PlantRow>,
     pub tree_flora: BTreeMap<String, Vec<Mix>>,
@@ -639,6 +661,7 @@ impl Content {
             c.resource.extend(f.resource);
             c.groups.extend(f.groups);
             c.job.extend(f.job);
+            c.directive.extend(f.directive);
             c.tree.extend(f.tree);
             c.plant.extend(f.plant);
             c.names.extend(f.names);
@@ -728,8 +751,18 @@ impl Content {
         for m in &maps {
             check(tree_flora.contains_key(*m), || format!("flora {m}: missing"))?;
         }
+        for (i, d) in c.directive.iter().enumerate() {
+            check(!c.directive[..i].iter().any(|other| other.key == d.key), || format!("directive {}: duplicate key", d.key))?;
+            check(d.jobs.len() == c.job.len() && d.jobs.values().any(|&w| w > 0), || format!("directive {}: specify every job weight", d.key))?;
+            check(matches!(d.key.as_str(), "Balanced" | "Projects") || d.good.is_some(), || format!("directive {}: resource focus needs a good", d.key))?;
+            for (j, b) in d.buildings.iter().enumerate() {
+                check(!d.buildings[..j].iter().any(|other| other.building == b.building), || format!("directive {}: duplicate building", d.key))?;
+            }
+        }
+        check(c.directive.iter().any(|d| d.key == "Balanced") && c.directive.iter().any(|d| d.key == "Projects"), || "directives: Balanced and Projects required".into())?;
         Ok(Content {
             goods: c.good, food, repair_fallback: c.repair_fallback, works: c.works.ok_or("content: buildings: no `works`")?, buildings: c.building, resources: c.resource, jobs: c.job, trees: c.tree, plants: c.plant, tree_flora, plant_flora,
+            directives: c.directive,
             names: c.names.into_iter().map(|(k, v)| (k, v.into_iter().map(|w| &*Box::leak(w.into_boxed_str())).collect())).collect(),
         })
     }

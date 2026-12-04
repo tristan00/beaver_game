@@ -79,12 +79,14 @@ fn qty_str(have: f32, cap: f32) -> String {
 }
 
 pub fn pond_good_tip(s: &sim::SimState, pid: sim::ponds::PondId, g: Good) -> Tip {
-    let (stored, cap) = sim::ponds::pond_stored(s, pid, g);
+    let totals = sim::stock::totals(s, Some(pid), g);
+    let (total, cap) = (totals.usable, totals.capacity);
     let ground = sim::ponds::pond_piles(s, pid, g);
-    let total = stored + ground;
     let title = if pid.dam().is_some() { format!("{} · {}", sim::ponds::pond_label(s, pid), g.name()) } else { g.name().into() };
     let mut t = Tip::titled(Some((good_icon(g), good_color(g))), title).with_value(format!("{}/{}", total.round() as i64, cap.round() as i64));
     if ground >= 0.5 { t.push(TipLine::new("On the ground", num(ground))); }
+    t.push(TipLine::new("Inaccessible", num(totals.inaccessible)));
+    t.push(TipLine::new("In transit", num(totals.in_transit)));
     if cap <= 0.0 {
         let hint = "Mark a free ground stockpile (U)";
         t.push(TipLine::new(if pid.dam().is_some() { "No storage in pond" } else { "No storage" }, hint).icon(Icon::Warn, BAD).color(BAD));
@@ -127,13 +129,15 @@ fn pond_good_table(s: &sim::SimState, g: Good) -> Option<TipTable> {
 }
 
 pub fn good_tip(s: &sim::SimState, g: Good) -> Tip {
-    let st = &s.buildings.stores;
-    let stored = st.amount(g);
-    let total = sim::hud::available_good(s, g);
+    let totals = sim::stock::totals(s, None, g);
+    let total = totals.usable;
+    let stored: f32 = sim::stock::open_stores(s, g).map(|b| s.buildings.stores.stock_of(b.id, g)).sum();
     let ground = (total - stored).max(0.0);
-    let mut t = Tip::titled(Some((good_icon(g), good_color(g))), g.name()).with_value(format!("{}/{}", total.round() as i64, st.capacity(g).round() as i64));
+    let mut t = Tip::titled(Some((good_icon(g), good_color(g))), g.name()).with_value(format!("{}/{}", total.round() as i64, totals.capacity.round() as i64));
     if ground >= 0.5 { t.push(TipLine::new("On the ground", num(ground))); }
-    if st.capacity(g) <= 0.0 {
+    t.push(TipLine::new("Inaccessible", num(totals.inaccessible)));
+    t.push(TipLine::new("In transit", num(totals.in_transit)));
+    if totals.capacity <= 0.0 {
         let hint = "Mark a free ground stockpile (U)";
         t.push(TipLine::new("No place to store goods", hint).icon(Icon::Warn, BAD).color(BAD));
     }
@@ -805,11 +809,11 @@ pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
                 let (w, hh, _) = sim::fields::box_cells(a, cell);
                 match sim::fields::check_box(c.s, sp, a, cell) {
                     Ok((_, cells)) => {
-                        let irr = !sp.aquatic() && cells.iter().any(|&x| sim::fields::touches_water(c.s, x));
+                        let habitat = sim::ecology::HabitatMap::of(c.s);
+                        let suitable = cells.iter().filter(|&&cell| habitat.suits(sp, cell)).count();
                         v.skin(Skin::Plate);
-                        ui.icon(if irr { Icon::Irrigated } else { species_icon(sp) }, 14.0, if irr { WATER } else { GOOD });
-                        let tag = if irr { " · Irrigated" } else { "" };
-                        ui.bold(format!("{w}×{hh} · {} cells{tag}", cells.len()), 12.0, INK);
+                        ui.icon(species_icon(sp), 14.0, if suitable == cells.len() { GOOD } else { WARN });
+                        ui.bold(format!("{w}×{hh} · {suitable}/{} suitable", cells.len()), 12.0, INK);
                     }
                     Err(why) => {
                         v.skin(Skin::PlateBad);
@@ -822,13 +826,13 @@ pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
                     CellFit::Ideal => {
                         v.skin(Skin::Plate);
                         ui.icon(species_icon(sp), 14.0, GOOD);
-                        let label = if !sp.aquatic() && sim::fields::touches_water(c.s, cell) { "Irrigated" } else { "Ideal" };
-                        ui.bold(label, 12.0, INK);
+                        ui.bold("Suitable habitat", 12.0, INK);
                     }
                     CellFit::Workable => {
                         v.skin(Skin::Plate);
                         ui.icon(species_icon(sp), 14.0, WARN);
-                        ui.bold("Dry ground", 12.0, INK);
+                        let label = if sp.is_tree() { "Dry ground" } else { "Needs suitable habitat" };
+                        ui.bold(label, 12.0, INK);
                     }
                     CellFit::Invalid => {
                         v.skin(Skin::PlateBad);

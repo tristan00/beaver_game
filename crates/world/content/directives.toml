@@ -1,0 +1,82 @@
+[[directive]]
+key = "Balanced"
+name = "Balanced"
+jobs = { Builder = 1, Forager = 1, Feller = 1, Hauler = 1, MudDigger = 1, Planter = 1, Mender = 1, Sentry = 1, Pebbler = 1, Rafter = 1 }
+buildings = [
+    { building = "FoodCache", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "StickPile", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
+    { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
+    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
+]
+
+[[directive]]
+key = "Harvest"
+name = "Harvest"
+good = "Food"
+jobs = { Builder = 1, Forager = 2, Feller = 1, Hauler = 1, MudDigger = 1, Planter = 2, Mender = 1, Sentry = 1, Pebbler = 1, Rafter = 1 }
+buildings = [
+    { building = "FoodCache", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "StickPile", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
+    { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
+    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
+]
+
+[[directive]]
+key = "Timber"
+name = "Timber"
+good = "Sticks"
+jobs = { Builder = 1, Forager = 1, Feller = 2, Hauler = 1, MudDigger = 1, Planter = 2, Mender = 1, Sentry = 1, Pebbler = 1, Rafter = 1 }
+buildings = [
+    { building = "FoodCache", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "StickPile", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
+    { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
+    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
+]
+
+[[directive]]
+key = "Mudworks"
+name = "Mudworks"
+good = "Mud"
+jobs = { Builder = 1, Forager = 1, Feller = 1, Hauler = 1, MudDigger = 2, Planter = 1, Mender = 1, Sentry = 1, Pebbler = 1, Rafter = 1 }
+buildings = [
+    { building = "FoodCache", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "StickPile", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
+    { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
+    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
+]
+
+[[directive]]
+key = "Stonework"
+name = "Stonework"
+good = "Pebbles"
+jobs = { Builder = 1, Forager = 1, Feller = 1, Hauler = 1, MudDigger = 1, Planter = 1, Mender = 1, Sentry = 1, Pebbler = 2, Rafter = 1 }
+buildings = [
+    { building = "FoodCache", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "StickPile", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
+    { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
+    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
+]
+
+[[directive]]
+key = "Projects"
+name = "Projects"
+jobs = { Builder = 2, Forager = 1, Feller = 1, Hauler = 2, MudDigger = 2, Planter = 1, Mender = 2, Sentry = 1, Pebbler = 1, Rafter = 1 }
+buildings = [
+    { building = "FoodCache", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "StickPile", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "PebbleHeap", weight = 1, maximum = 0, disable_overcrowded = false },
+    { building = "Lodge", weight = 1, maximum = 0, disable_overcrowded = true },
+    { building = "Lookout", weight = 1, maximum = 1, disable_overcrowded = false },
+    { building = "Stockpile", weight = 1, maximum = 0, disable_overcrowded = false },
+]
+

@@ -85,13 +85,14 @@ impl SimState {
             let place = self.work.places.remove(i);
             for &(g, a) in place.site.as_ref().map(|s| s.delivered.as_slice()).unwrap_or(&[]) {
                 if a > 0.0 {
-                    let put = self.refund_or_drop(pos, g, a);
+                    let put = crate::supply::refund(self, crate::supply::Spot::building(id), pos, g, a);
                     refunded.push((g, put));
                 }
             }
         }
         self.buildings.buildings.retain(|b| b.id != id);
         self.fields.remove_seedbed(id);
+        self.ponds.routes.retain(|&(a, b)| a != id && b != id);
         crate::supply::tidy(self);
         Ok(refunded)
     }
@@ -109,10 +110,8 @@ impl SimState {
         Ok(())
     }
 
-    pub fn refund_or_drop(&mut self, cell: crate::water::Cell, good: buildings::Good, amount: f32) -> f32 {
-        let pond = crate::ponds::pond_of_cell(self, cell);
-        let targets: Vec<buildings::BuildingId> = self.buildings.buildings.iter()
-            .filter(|b| b.is_complete() && agents::accepts(b.kind, good) && !self.buildings.unusable(b, &self.water.depth) && crate::ponds::pond_of_building(self, b.id) == pond)
+    pub(crate) fn refund_or_drop(&mut self, pond: crate::ponds::PondId, cell: crate::water::Cell, good: buildings::Good, amount: f32) -> f32 {
+        let targets: Vec<buildings::BuildingId> = crate::stock::open_stores_in_pond(self, pond, good)
             .map(|b| b.id)
             .collect();
         let mut stored = 0.0;
@@ -125,7 +124,7 @@ impl SimState {
             }
         }
         if amount - stored > crate::work::EPS {
-            self.work.piles.drop_load(cell, good, amount - stored, self.time_days, true);
+            agents::drop_owned(self, cell, agents::Load::new(good, amount - stored, true), pond);
         }
         stored
     }
@@ -137,7 +136,7 @@ impl SimState {
             let held = self.buildings.stores.inventory.at(id, g);
             let got = self.buildings.stores.take_from(id, g, held);
             if got > 0.0 {
-                self.work.piles.drop_load(spot, g, got, self.time_days, true);
+                agents::drop_owned(self, spot, agents::Load::new(g, got, true), crate::ponds::pond_of_building(self, id));
             }
         }
         self.release_beavers(id);
@@ -147,6 +146,7 @@ impl SimState {
         self.maintenance.mending.remove(&id);
         self.buildings.buildings.retain(|b| b.id != id);
         self.fields.remove_seedbed(id);
+        self.ponds.routes.retain(|&(a, b)| a != id && b != id);
         crate::supply::tidy(self);
         if kind.is_home() {
             for b in self.colony.beavers.iter_mut().filter(|b| b.lodge == Some(id)) {

@@ -31,7 +31,6 @@ fn build_field_mesh(sim: &sim::SimState, f: &Field) -> Mesh {
     let bark = col(palette::BARK);
     let rail = mix(col(palette::BARK_LIGHT), col(palette::PEELED), 0.35);
     let stake_col = col(palette::PEELED);
-    let water_col = hex(0x3B84A6);
     let marker_col = f.species.colour();
 
     if f.species.aquatic() {
@@ -71,13 +70,6 @@ fn build_field_mesh(sim: &sim::SimState, f: &Field) -> Mesh {
             let gy = ground(cx + ox, cy);
             mb.cuboid(v(p.x, gy + 0.03, p.y), v(0.10, 0.045, 0.44), Quat::IDENTITY, top, soil);
         }
-        if f.irrigated {
-            for ox in [-0.15f32, 0.15] {
-                let p = cell_xz(sim, (cx + ox, cy));
-                let gy = ground(cx + ox, cy);
-                mb.cuboid(v(p.x, gy + 0.022, p.y), v(0.048, 0.014, 0.45), Quat::IDENTITY, water_col, mix(water_col, hex(0x1E4C64), 0.3));
-            }
-        }
         for &(dx, dy) in &dirs {
             let (nx, ny) = (c.0 as i32 + dx, c.1 as i32 + dy);
             if nx >= 0 && ny >= 0 && set.contains(&(nx as usize, ny as usize)) { continue; }
@@ -114,10 +106,9 @@ pub(super) fn sync_sim_fields(
     st.key = Some(key);
     for f in &s.fields.items {
         let mesh = meshes.add(build_field_mesh(s, f));
-        let mat = if f.irrigated { models.damp.clone() } else { models.white.clone() };
         let e = commands.spawn((
             Mesh3d(mesh),
-            MeshMaterial3d(mat),
+            MeshMaterial3d(models.white.clone()),
             Transform::IDENTITY,
             bevy::light::NotShadowCaster,
         )).id();

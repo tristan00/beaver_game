@@ -141,3 +141,95 @@ def painted_atlas(obj,path,size=1024,woodland=False,soft=False):
         links.new(color.outputs['Color'],multiply.inputs[1]);links.new(texture.outputs['Color'],multiply.inputs[2])
         links.new(multiply.outputs[0],nodes.get('Principled BSDF').inputs['Base Color'])
     return image
+
+def beaver_atlas(skin_obj,fur_obj,color_path,normal_path,size=1024,tail_cut=0.96):
+    bpy.ops.object.select_all(action='DESELECT');skin_obj.select_set(True);bpy.context.view_layer.objects.active=skin_obj
+    bpy.ops.object.mode_set(mode='EDIT');bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.uv.smart_project(angle_limit=1.05,island_margin=.008)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    smesh=skin_obj.data;suv=smesh.uv_layers.active.data
+    for loop in suv:loop.uv=(loop.uv[0],loop.uv[1]*0.87)
+    if fur_obj is not None:
+        fmesh=fur_obj.data
+        fuv=fmesh.uv_layers.active or fmesh.uv_layers.new(name='UVMap')
+        for poly in fmesh.polygons:
+            for li in poly.loop_indices:
+                v=fmesh.vertices[fmesh.loops[li].vertex_index].co
+                u=0.04+0.92*((abs(v.x)*1.9+abs(v.y)*0.7)%1.0)
+                w=0.90+0.08*((v.z*2.3)%1.0)
+                fuv.data[li].uv=(u,w)
+    smesh.calc_loop_triangles()
+    pixels=np.ones((size,size,4),dtype=np.float32)
+    height=np.zeros((size,size),dtype=np.float32)
+    tail_mask=np.zeros((size,size),dtype=bool)
+    for tri in smesh.loop_triangles:
+        u=np.array([suv[i].uv[:] for i in tri.loops],dtype=np.float32)*(size-1)
+        lo=np.maximum(0,np.floor(u.min(axis=0)).astype(int));hi=np.minimum(size-1,np.ceil(u.max(axis=0)).astype(int))
+        if np.any(hi<lo):continue
+        yy,xx=np.mgrid[lo[1]:hi[1]+1,lo[0]:hi[0]+1]
+        den=(u[1,1]-u[2,1])*(u[0,0]-u[2,0])+(u[2,0]-u[1,0])*(u[0,1]-u[2,1])
+        if abs(den)<.001:continue
+        a=((u[1,1]-u[2,1])*(xx-u[2,0])+(u[2,0]-u[1,0])*(yy-u[2,1]))/den
+        b=((u[2,1]-u[0,1])*(xx-u[2,0])+(u[0,0]-u[2,0])*(yy-u[2,1]))/den
+        c=1-a-b;mask=(a>=-.03)&(b>=-.03)&(c>=-.03)
+        p=np.array([smesh.vertices[i].co[:] for i in tri.vertices])
+        x=a*p[0,0]+b*p[1,0]+c*p[2,0];y=a*p[0,1]+b*p[1,1]+c*p[2,1];z=a*p[0,2]+b*p[1,2]+c*p[2,2]
+        across=np.arctan2(z-.48,x)*.48
+        wave=np.sin(across*220+np.sin(y*36+across*17)*2.2)
+        broken=np.maximum(0,np.sin(y*95+np.sin(across*58)*2))**2
+        grain=np.sin(x*260+y*215)*np.sin(z*231-y*97)
+        strength=np.where(y<-.55,.035,.095)
+        value=.92-np.maximum(0,wave)**2*broken*strength+grain*.024
+        hval=0.18*(1.0-np.maximum(0,wave)**2*broken)+0.05*grain
+        is_tail=y>tail_cut
+        su=x*54.0+y*36.0+np.sin(y*16.0)*0.22
+        sv=x*54.0-y*36.0
+        diamond=np.abs(np.sin(su)*np.sin(sv))
+        pillow=np.power(np.clip(diamond*1.35,0.0,1.0),0.55)
+        value=np.where(is_tail,0.62+0.34*pillow+grain*0.025,value)
+        hval=np.where(is_tail,pillow*1.0+grain*0.06,hval)
+        patch=pixels[lo[1]:hi[1]+1,lo[0]:hi[0]+1]
+        for ch in range(3):patch[:,:,ch][mask]=value[mask]
+        hpatch=height[lo[1]:hi[1]+1,lo[0]:hi[0]+1]
+        hpatch[mask]=hval[mask]
+        tpatch=tail_mask[lo[1]:hi[1]+1,lo[0]:hi[0]+1]
+        tpatch[mask]=is_tail[mask]
+    y0=int(size*0.88)
+    fy,fx=np.mgrid[y0:size,0:size]
+    fwave=np.sin(fx*0.42+np.sin(fy*0.24)*1.8)
+    fval=0.92-0.08*np.maximum(0,fwave)**2+0.02*np.sin(fx*1.1)*np.sin(fy*0.8)
+    for ch in range(3):pixels[y0:size,:,ch]=fval
+    height[y0:size,:]=0.22*(1.0-np.maximum(0,fwave)**2)
+    gx=np.zeros_like(height);gy=np.zeros_like(height)
+    gx[:,1:-1]=height[:,2:]-height[:,:-2]
+    gy[1:-1,:]=height[2:,:]-height[:-2,:]
+    scale=np.where(tail_mask,2.2,0.55)
+    nx=-gx*scale;ny=-gy*scale;nz=np.ones_like(height)
+    inv=1.0/np.sqrt(nx*nx+ny*ny+nz*nz)
+    norm_px=np.ones((size,size,4),dtype=np.float32)
+    norm_px[:,:,0]=nx*inv*0.5+0.5
+    norm_px[:,:,1]=ny*inv*0.5+0.5
+    norm_px[:,:,2]=nz*inv*0.5+0.5
+    cimg=bpy.data.images.new(skin_obj.name+' brushwork',width=size,height=size,alpha=False)
+    cimg.pixels.foreach_set(pixels.ravel());cimg.filepath_raw=str(color_path);cimg.file_format='PNG';cimg.save();cimg.pack()
+    nimg=bpy.data.images.new(skin_obj.name+' normal',width=size,height=size,alpha=False)
+    nimg.colorspace_settings.name='Non-Color'
+    nimg.pixels.foreach_set(norm_px.ravel());nimg.filepath_raw=str(normal_path);nimg.file_format='PNG';nimg.save();nimg.pack()
+    for p in (color_path,normal_path):
+        try: p.unlink(missing_ok=True)
+        except OSError: pass
+    for idx,mat in enumerate(skin_obj.data.materials):
+        if idx==2:continue
+        nodes=mat.node_tree.nodes;links=mat.node_tree.links
+        bsdf=nodes.get('Principled BSDF')
+        texture=nodes.new('ShaderNodeTexImage');texture.image=cimg
+        color=next(n for n in nodes if n.type=='VERTEX_COLOR')
+        multiply=nodes.new('ShaderNodeMixRGB');multiply.blend_type='MULTIPLY';multiply.inputs[0].default_value=1
+        links.new(color.outputs['Color'],multiply.inputs[1]);links.new(texture.outputs['Color'],multiply.inputs[2])
+        links.new(multiply.outputs[0],bsdf.inputs['Base Color'])
+        if idx in (0,1):
+            ntex=nodes.new('ShaderNodeTexImage');ntex.image=nimg
+            nmap=nodes.new('ShaderNodeNormalMap');nmap.inputs['Strength'].default_value=0.85 if idx==1 else 0.45
+            links.new(ntex.outputs['Color'],nmap.inputs['Color'])
+            links.new(nmap.outputs['Normal'],bsdf.inputs['Normal'])
+    return cimg,nimg

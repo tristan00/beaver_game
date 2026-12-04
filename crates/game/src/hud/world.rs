@@ -167,10 +167,13 @@ pub fn thing_tip(s: &sim::SimState, t: Selection) -> Tip {
                     if v > 0.0 { tip.push(TipLine::new(name, num(v)).icon(good_icon(g), good_color(g))); }
                 }
             }
-            if let Some(boost) = r.species.and_then(|sp| s.fields.tree_boost(r.cell, sp))
-                .or_else(|| r.plant.and_then(|p| s.fields.plant_boost(r.cell, p)))
-            {
-                tip.push(TipLine::new("Field", format!("×{boost:.2}")).icon(Icon::Field, GOOD));
+            if let Some(sp) = sim::fields::Species::of_resource(r) {
+                let habitat = sim::ecology::HabitatMap::of(s);
+                if let Some(growth) = habitat.growth(&s.fields, sp, r.cell) {
+                    tip = tip.line("Local growth", format!("×{growth:.2}"));
+                } else {
+                    tip = tip.line("Unsuitable habitat", "");
+                }
             }
             let works = |p: &sim::work::Workplace| p.slots.iter().any(|sl| {
                 sl.role.duty() == sim::content::Duty::Gather && sim::jobs::gather_kind(sl.role).is_some_and(|k| k.gather_sources().contains(&r.kind))
@@ -187,11 +190,8 @@ pub fn thing_tip(s: &sim::SimState, t: Selection) -> Tip {
             let gb = sim::fields::growth_breakdown(s, f);
             let mut tip = Tip::titled(Some((Icon::Field, ACCENT)), "Field");
             tip.push(TipLine::new(f.species.name(), format!("{planted} / {}", f.cells.len())).icon(species_icon(f.species), species_color(f.species)));
-            tip = tip.line("Growth", format!("×{:.2}", gb.total));
-            if f.irrigated && !f.species.aquatic() {
-                tip.push(TipLine::new("Irrigated", "").icon(Icon::Irrigated, WATER));
-            }
-            tip
+            tip.line("Average local growth", format!("×{:.2}", gb.total))
+                .line("Suitable cells", format!("{} / {}", gb.suitable, f.cells.len()))
         }
         Selection::Animal(id) => {
             let Some(a) = s.wildlife.get(id) else { return Tip::default() };
@@ -278,7 +278,16 @@ pub fn world_hover(
         }
         let mut ranked: Vec<_> = counts.into_iter().collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut tip = Tip::titled(Some((Icon::Plant, GOOD)), "Ecology zone");
+        let s = &sim.0;
+        let habitat = sim::ecology::HabitatMap::of(s);
+        let mut tip = Tip::titled(Some((Icon::Plant, GOOD)), "Ecology zone")
+            .line("Cell moisture", format!("{:.0}%", habitat.moisture(c) * 100.0))
+            .line("Cell soil fertility", format!("{:.0}%", habitat.fertility(c) * 100.0));
+        if let Some((f, _)) = s.fields.at(c) {
+            let value = habitat.growth(&s.fields, f.species, c)
+                .map_or_else(|| "Unsuitable habitat".into(), |rate| format!("×{rate:.2} local growth"));
+            tip = tip.line(f.species.name(), value);
+        }
         if ranked.is_empty() {
             tip.push(TipLine::new("No plant species coverage", "").color(MUTED));
         } else {
@@ -1155,7 +1164,6 @@ pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Re
                     for c in cells {
                         let fit = sb.map_or(CellFit::Invalid, |id| sim::fields::cell_fit(s, id, sp, c));
                         let col = match fit {
-                            CellFit::Ideal if !sp.aquatic() && sim::fields::touches_water(s, c) => WATER,
                             CellFit::Ideal => GOOD,
                             CellFit::Workable => WARN,
                             CellFit::Invalid => BAD,
@@ -1349,9 +1357,9 @@ fn env_lens_tip(s: &sim::SimState, lens: MapLens, (x, y): Cell) -> Tip {
     match lens {
         MapLens::Groundwater => {
             let gw = &env.groundwater;
-            let moist = (gw.moisture[i] * 100.0).clamp(0.0, 100.0);
+            let moist = sim::forestry::moisture_at(s, (x, y)) * 100.0;
             let d_wt = (env.strata.z[i] - gw.head[i]).max(0.0);
-            let fert = (env.fertility_at(x, y) * 100.0).clamp(0.0, 100.0);
+            let fert = (sim::forestry::soil_fertility_at(s, (x, y)) * 100.0).clamp(0.0, 100.0);
             let mut tip = Tip::titled(Some((Icon::Irrigated, WATER)), "Groundwater");
             tip.push(TipLine::new("Moisture", format!("{moist:.0}%")).icon(Icon::Drop, if moist >= 55.0 { WATER } else { MUTED }));
             tip.push(TipLine::new("Water table", if d_wt <= 0.02 { "At surface".into() } else { format!("-{d_wt:.2} m") }).icon(Icon::ViewElevation, MUTED));
@@ -1387,7 +1395,7 @@ fn env_lens_tip(s: &sim::SimState, lens: MapLens, (x, y): Cell) -> Tip {
             let k = st.column_k_sat(i);
             let drain = if k >= 1.0e-3 { "Fast" } else if k >= 1.0e-4 { "Medium" } else if k >= 5.0e-6 { "Slow" } else { "Watertight" };
             tip.push(TipLine::new("Drainage", drain).icon(Icon::Drop, WATER));
-            tip.push(TipLine::new("Fertility", format!("{:.0}%", env.fertility_at(x, y) * 100.0)).icon(Icon::Plant, GOOD));
+            tip.push(TipLine::new("Fertility", format!("{:.0}%", sim::forestry::soil_fertility_at(s, (x, y)) * 100.0)).icon(Icon::Plant, GOOD));
             tip
         }
         MapLens::Erosion => {

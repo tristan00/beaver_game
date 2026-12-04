@@ -29,17 +29,11 @@ impl Piles {
         self.items.iter().find(|p| p.id == id)
     }
 
-    pub fn drop_load(&mut self, cell: Cell, good: Good, amount: f32, now: f64, booked: bool) {
-        if amount <= 0.0 {
-            return;
-        }
-        if let Some(p) = self.items.iter_mut().find(|p| p.cell == cell && p.good == good && p.booked == booked) {
-            p.day += (now - p.day) * (amount / (p.amount + amount)) as f64;
-            p.amount += amount;
-            return;
-        }
+    pub fn drop_load(&mut self, cell: Cell, good: Good, amount: f32, now: f64, booked: bool) -> Option<u64> {
+        if amount <= 0.0 { return None; }
         self.next_id += 1;
         self.items.push(Pile { id: self.next_id, cell, good, amount, day: now, booked });
+        Some(self.next_id)
     }
 
     pub fn drop_at(&mut self, cell: Cell, good: Good, amount: f32, now: f64) {
@@ -56,10 +50,10 @@ impl Piles {
         taken
     }
 
-    pub fn take_good_where(&mut self, good: Good, mut want: f32, allow: impl Fn(Cell) -> bool) -> (f32, f32) {
+    pub fn take_good_where(&mut self, good: Good, mut want: f32, allow: impl Fn(&Pile) -> bool) -> (f32, f32) {
         let (mut booked, mut unbooked) = (0.0, 0.0);
         for p in &mut self.items {
-            if p.good != good || want <= 1e-4 || !allow(p.cell) { continue; }
+            if p.good != good || want <= 1e-4 || !allow(p) { continue; }
             let take = want.min(p.amount).max(0.0);
             p.amount -= take;
             want -= take;

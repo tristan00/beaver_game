@@ -303,7 +303,7 @@ pub fn canal_panel(c: &Ctx, id: BuildingId, b: &Building, k: &Canal) -> VNode {
             works::gate_row(u, s, id, g, k.status.as_ref().map(|st| st.source_level), true, usable);
         }
         if b.kind.is_pond_excavation() && k.status.as_ref().is_some_and(|st| st.wet >= 4) {
-            super::dam_panel::pond_resources_row(s, u, sim::ponds::PondId::of_dam(id));
+            super::dam_panel::pond_resources_row(s, u, sim::ponds::pond_of_building(s, id));
         }
         super::costs::upkeep_row(c, u, id);
         let pond_ready = b.kind.is_pond_excavation() && k.status.as_ref().is_some_and(|st| st.wet >= 4);

@@ -130,6 +130,39 @@ pub fn deposit(sim: &mut SimState, s: Spot, good: Good, amount: f32) -> f32 {
     put
 }
 
+pub fn deposit_owned(sim: &mut SimState, spot: Spot, good: Good, amount: f32, owner: crate::ponds::PondId) -> f32 {
+    let used = deposit(sim, spot, good, amount);
+    if used > 0.0 {
+        *sim.ponds.delivered_owners.entry((spot, good, owner)).or_default() += used;
+    }
+    used
+}
+
+fn drain_owners(sim: &mut SimState, spot: Spot, good: Good, mut amount: f32) -> Vec<(crate::ponds::PondId, f32)> {
+    use crate::ponds::PondId;
+    let mut owners = Vec::new();
+    let keys: Vec<_> = sim.ponds.delivered_owners.range((spot, good, PondId::NONE)..=(spot, good, PondId(u64::MAX)))
+        .map(|(&key, _)| key).collect();
+    for key in keys {
+        if amount <= EPS { break; }
+        let Some(input) = sim.ponds.delivered_owners.get_mut(&key) else { continue; };
+        let taken = input.min(amount);
+        *input -= taken;
+        if *input <= EPS { sim.ponds.delivered_owners.remove(&key); }
+        owners.push((key.2, taken));
+        amount -= taken;
+    }
+    if amount > EPS {
+        owners.push((crate::ponds::pond_of_building(sim, spot.building), amount));
+    }
+    owners
+}
+
+pub fn refund(sim: &mut SimState, spot: Spot, cell: Cell, good: Good, amount: f32) -> f32 {
+    drain_owners(sim, spot, good, amount).into_iter()
+        .map(|(owner, part)| sim.refund_or_drop(owner, cell, good, part)).sum()
+}
+
 pub fn take(sim: &mut SimState, s: Spot, amounts: &[Amount]) -> bool {
     if !has(sim, s, amounts) {
         return false;
@@ -145,6 +178,7 @@ pub fn take(sim: &mut SimState, s: Spot, amounts: &[Amount]) -> bool {
             sim.supplies.at.remove(&s);
         }
     }
+    for &(g, a) in amounts { drain_owners(sim, s, g, a); }
     true
 }
 
@@ -168,7 +202,7 @@ pub fn tidy(sim: &mut SimState) {
             let keep = need.iter().find(|n| n.0 == g).map_or(0.0, |n| n.1).min(a);
             let back = a - keep;
             if back > EPS {
-                sim.refund_or_drop(drop_at, g, back);
+                refund(sim, s, drop_at, g, back);
             }
             if keep > EPS {
                 kept.push((g, keep));
@@ -180,4 +214,8 @@ pub fn tidy(sim: &mut SimState) {
             sim.supplies.at.insert(s, kept);
         }
     }
+    sim.ponds.delivered_owners.retain(|(spot, good, _), _| {
+        spot.cell.is_none() && sim.work.place(spot.building).is_some_and(|p| p.site.as_ref().is_some_and(|s| s.delivered.iter().any(|a| a.0 == *good)))
+            || sim.supplies.at.get(spot).is_some_and(|v| v.iter().any(|a| a.0 == *good))
+    });
 }

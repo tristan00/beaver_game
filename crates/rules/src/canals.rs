@@ -455,6 +455,12 @@ pub fn cell_raises(sim: &SimState, id: BuildingId, cell: Cell) -> bool {
     ground(sim, cell) < c.target - EPS && (c.target > c.ground + EPS || !c.done)
 }
 
+pub fn fill_left(sim: &SimState, id: BuildingId) -> f32 {
+    let Some(b) = sim.buildings.building(id) else { return 0.0 };
+    b.canal.iter().flat_map(|k| k.cells.iter().filter(|c| cell_work(sim, b, k, c)))
+        .map(|c| (c.target - ground(sim, c.cell)).max(0.0) * FILL_MUD_PER_STEP / DIG_STEP).sum()
+}
+
 pub fn has_raise_work(sim: &SimState, id: BuildingId, upkeep: bool) -> bool {
     let Some(b) = sim.buildings.building(id) else { return false };
     let Some(k) = b.canal.as_deref() else { return false };

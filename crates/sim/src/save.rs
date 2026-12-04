@@ -2,7 +2,8 @@ use crate::SimState;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const FORMAT: u32 = 29;
+pub const FORMAT: u32 = 31;
+const LEGACY_FORMAT: u32 = 28;
 const MAGIC: [u8; 8] = *b"BEAVSAVE";
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -44,7 +45,7 @@ fn split(bytes: &[u8]) -> Result<(Header, &[u8]), String> {
     let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let head = bytes.get(12..12 + n).ok_or("the save is cut short")?;
     let header: Header = postcard::from_bytes(head).map_err(|e| format!("unreadable header: {e}"))?;
-    if header.format != FORMAT {
+    if !(LEGACY_FORMAT..=FORMAT).contains(&header.format) {
         return Err(format!("saved in format {} by version {}; this build reads format {FORMAT}", header.format, header.version));
     }
     Ok((header, &bytes[12 + n..]))
@@ -52,8 +53,20 @@ fn split(bytes: &[u8]) -> Result<(Header, &[u8]), String> {
 
 pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
     let (header, body) = split(bytes)?;
-    let mut sim: SimState = postcard::from_bytes(body)
-        .map_err(|e| format!("this save was made by a different build ({}) and cannot be read: {e}", header.version))?;
+    let legacy;
+    let body = if header.format == LEGACY_FORMAT {
+        legacy = [body, &[0; 7]].concat();
+        &legacy
+    } else {
+        body
+    };
+    let unreadable = |e| format!("this save was made by a different build ({}) and cannot be read: {e}", header.version);
+    let (mut sim, rest): (SimState, _) = postcard::take_from_bytes(body).map_err(unreadable)?;
+    let rest = if header.format == 30 {
+        postcard::take_from_bytes::<std::collections::BTreeSet<crate::colony::BeaverId>>(rest)
+            .map_err(unreadable)?.1
+    } else { rest };
+    if !rest.is_empty() { return Err("Unexpected data after the saved world".into()); }
     sim.water.sky = crate::weather::Sky::for_seed(sim.seed);
     sim.water.sync_switches();
     sim.colony.sky = sim.water.sky;
@@ -68,9 +81,17 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
     }
     crate::canals::seal_gates(&mut sim);
     crate::dams::refresh_all(&mut sim);
-    crate::names::name_ponds(&mut sim);
     crate::ponds::invalidate(&mut sim);
     crate::ponds::step(&mut sim);
+    if header.format == LEGACY_FORMAT {
+        for agent in sim.agents.by_id.values().filter(|a| a.load.is_some()) {
+            if let crate::agents::Task::Raft { from, .. } = agent.task {
+                sim.ponds.load_owners.insert(agent.id, crate::ponds::pond_of_building(&sim, from));
+            }
+        }
+    }
+    crate::names::name_ponds(&mut sim);
+    crate::ponds::clear_unavailable_directives(&mut sim);
     crate::raft_landing::step(&mut sim);
     sim.instance = crate::next_instance();
     Ok((header, sim))

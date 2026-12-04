@@ -274,13 +274,8 @@ pub fn wake_idle(sim: &mut SimState) {
 }
 
 pub fn has_good_source(sim: &SimState, pond: crate::ponds::PondId, good: Good) -> bool {
-    let ok = |src: crate::ponds::PondId| {
-        crate::ponds::can_use_pond(sim, pond, src)
-            || (pond != crate::ponds::PondId::NONE && !sim.ponds.has_residents(pond) && src == crate::ponds::PondId::NONE)
-    };
-    crate::stock::holders(sim, good).into_iter()
-        .any(|h| ok(crate::ponds::pond_of_building(sim, h)) && sim.buildings.stores.stock_of(h, good) > WORK_EPS)
-        || sim.work.piles.items.iter().any(|p| p.good == good && p.amount > WORK_EPS && ok(crate::ponds::pond_of_cell(sim, p.cell)) && !crate::predators::in_view(sim, p.cell))
+    open_stores_in_pond(sim, pond, good).any(|b| sim.buildings.stores.stock_of(b.id, good) > WORK_EPS)
+        || sim.work.piles.items.iter().any(|p| p.good == good && p.amount > WORK_EPS && crate::stock::pile_open(sim, pond, p))
 }
 
 pub fn is_site(sim: &SimState, p: &Workplace) -> bool {
@@ -541,12 +536,7 @@ pub fn place_cells(sim: &SimState, id: BuildingId) -> Vec<Cell> {
 pub fn spend_of(sim: &SimState, ag: &Agent, at: BuildingId) -> Spend {
     if ag.is_mender() || sim.maintenance.jobs.contains_key(&at) { Spend::Upkeep } else { Spend::Build }
 }
-pub fn open_stores(sim: &SimState, good: Good) -> impl Iterator<Item = &Building> {
-    sim.buildings.buildings.iter().filter(move |b| b.is_complete() && accepts(b.kind, good) && !sim.buildings.unusable(b, &sim.water.depth))
-}
-pub fn open_stores_in_pond(sim: &SimState, pond: crate::ponds::PondId, good: Good) -> impl Iterator<Item = &Building> {
-    open_stores(sim, good).filter(move |b| crate::ponds::can_use_pond(sim, pond, crate::ponds::pond_of_building(sim, b.id)))
-}
+pub use crate::stock::{open_stores, open_stores_in_pond};
 
 pub fn route_beside(sim: &SimState, who: BeaverId, sight: f32, from: Cell, cells: &[Cell]) -> Option<(f32, Cell, Path)> {
     if cells.iter().any(|c| c.0.abs_diff(from.0) + c.1.abs_diff(from.1) == 1) {
@@ -577,9 +567,10 @@ pub fn nearest_by_route<K: Copy + Ord>(sim: &SimState, ag: &Agent, to: &[Cell], 
 
 pub fn find_source_min(sim: &SimState, ag: &Agent, to: &[Cell], good: Good, want: f32, min: f32) -> Option<Source> {
     let pond = crate::ponds::pond_of_beaver(sim, ag.id);
-    let mut sources: Vec<(Source, f32, Vec<Cell>)> = crate::stock::holders(sim, good).into_iter()
-        .filter(|&id| crate::ponds::can_use_pond(sim, pond, crate::ponds::pond_of_building(sim, id)) && !crate::predators::building_in_view(sim, id) && place_in_lodge_range(sim, ag.id, id))
-        .filter_map(|id| {
+    let mut sources: Vec<(Source, f32, Vec<Cell>)> = open_stores_in_pond(sim, pond, good)
+        .filter(|b| place_in_lodge_range(sim, ag.id, b.id))
+        .filter_map(|b| {
+            let id = b.id;
             let amt = sim.buildings.stores.stock_of(id, good);
             if amt < min || amt <= WORK_EPS { return None; }
             let c = place_cells(sim, id);
@@ -587,7 +578,7 @@ pub fn find_source_min(sim: &SimState, ag: &Agent, to: &[Cell], good: Good, want
         })
         .collect();
     sources.extend(sim.work.piles.items.iter()
-        .filter(|p| p.good == good && p.amount >= min && p.amount > WORK_EPS && crate::ponds::can_use_pond(sim, pond, crate::ponds::pond_of_cell(sim, p.cell)) && in_lodge_range(sim, ag.id, p.cell) && !crate::predators::in_view(sim, p.cell) && sim.nav.may_reach_beside(ag.cell, p.cell))
+        .filter(|p| p.good == good && p.amount >= min && p.amount > WORK_EPS && crate::stock::pile_open(sim, pond, p) && in_lodge_range(sim, ag.id, p.cell) && !crate::predators::in_view(sim, p.cell) && sim.nav.may_reach_beside(ag.cell, p.cell))
         .map(|p| (Source::Pile(p.id), p.amount, vec![p.cell])));
     if sources.is_empty() { return None; }
     let pick = |floor: f32| nearest_by_route(sim, ag, to, sources.iter().filter(|s| s.1 >= floor.max(min)).map(|s| (s.0, s.2.clone()))).map(|(s, _)| s);
@@ -627,9 +618,26 @@ pub fn stow(sim: &mut SimState, owner: BuildingId, load: Load, who: Producer) ->
     else { sim.buildings.stores.produce_at(owner, crate::ponds::pond_of_building(sim, owner), load.good, amt, who) }
 }
 
+pub fn load_pond(sim: &SimState, who: BeaverId) -> crate::ponds::PondId {
+    sim.ponds.load_owners.get(&who).copied().unwrap_or_else(|| crate::ponds::pond_of_beaver(sim, who))
+}
+
+pub fn set_load(sim: &mut SimState, ag: &mut Agent, load: Load, owner: crate::ponds::PondId) {
+    sim.ponds.load_owners.insert(ag.id, owner);
+    ag.load = Some(load);
+}
+
+pub fn drop_owned(sim: &mut SimState, cell: Cell, load: Load, owner: crate::ponds::PondId) {
+    let id = sim.work.piles.drop_load(cell, load.good, load.amount, sim.time_days, load.booked);
+    if let Some(id) = id {
+        sim.ponds.pile_owners.insert(id, owner);
+    }
+}
+
 pub fn drop_load(sim: &mut SimState, ag: &mut Agent) {
     if let Some(load) = ag.load.take() {
-        sim.work.piles.drop_load(ag.cell, load.good, load.amount, sim.time_days, load.booked);
+        drop_owned(sim, ag.cell, load, load_pond(sim, ag.id));
+        sim.ponds.load_owners.remove(&ag.id);
     }
     ag.path = None;
     ag.task = Task::Idle;
@@ -992,7 +1000,10 @@ pub fn duty_at(sim: &SimState, who: BeaverId, b: BuildingId, slot: usize, role: 
     if matches!(role, JobDuty::Gather | JobDuty::Haul | JobDuty::Raft | JobDuty::Watch)
         && sim.work.place(b).is_some_and(|p| p.site.is_some())
     { return Duty::None; }
-    if !place_in_lodge_range(sim, who, b) {
+    let worker = crate::ponds::pond_of_beaver(sim, who);
+    let site = crate::ponds::pond_of_building(sim, b);
+    let construction = matches!(role, JobDuty::Build | JobDuty::Mend);
+    if !place_in_lodge_range(sim, who, b) || !(site == worker || construction && crate::ponds::can_work_site(sim, worker, site)) {
         return Duty::None;
     }
     match role {

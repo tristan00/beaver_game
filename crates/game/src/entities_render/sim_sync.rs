@@ -278,13 +278,27 @@ pub(super) fn sync_sim_beavers(
             }
             None => (false, false),
         };
-        tr.translation = super::raft_landing::glide(&mut glide, &active_locks, tr.translation, time.delta_secs(), speed.smoothing());
         sprite.pose = if alarming_water { Pose::Swim } else if perched { Pose::Watch } else { pose_of(s, ag, heading.is_some() || is_moving(ag)) };
         if sprite.pose == Pose::Buck && matches!(ag.task, sim::agents::Task::Collect { target: sim::agents::CollectTarget::Resource(target), .. } if falling.contains(&target)) {
             sprite.pose = Pose::Watch;
         }
-        sprite.load = load_of(ag);
         sprite.wet = alarming_water || (!perched && is_wet(s, ag));
+        let work_anchor = if heading.is_none() && watch_at.is_none() && matches!(sprite.pose, Pose::Gnaw | Pose::Buck | Pose::Dig | Pose::Work | Pose::Mend | Pose::Forage | Pose::Handle) {
+            work_target(s, ag).and_then(|(target, standoff)| {
+                let base = cell_mid(s, ag.cell);
+                let dist = base.distance(target);
+                (dist <= standoff + 0.85).then(|| {
+                    let away = if dist > 1e-3 { (base - target) / dist } else { Vec2::new(-sprite.yaw.sin(), -sprite.yaw.cos()) };
+                    let off = (target + away * standoff - base).clamp_length_max(0.62);
+                    let xz = base + off;
+                    let y = if sprite.wet { tr.translation.y } else { tr.translation.y + height_at_world(&s.height, xz.x, xz.y) - height_at_world(&s.height, tr.translation.x, tr.translation.z) };
+                    tr.translation = Vec3::new(xz.x, y, xz.y);
+                    target
+                })
+            })
+        } else { None };
+        tr.translation = super::raft_landing::glide(&mut glide, &active_locks, tr.translation, time.delta_secs(), speed.smoothing());
+        sprite.load = load_of(ag);
         sprite.kit = super::kit_factor(age);
         let watch_yaw = watch_at.and_then(|(at, _)| {
             s.predators.wolves.iter().min_by(|a, b| {
@@ -293,7 +307,12 @@ pub(super) fn sync_sim_beavers(
                 da.total_cmp(&db)
             }).map(|w| face(at, w.pos))
         });
-        let want_yaw = watch_yaw.or_else(|| heading.map(|d| d.x.atan2(d.y))).or_else(|| facing_of(s, ag)).unwrap_or(sprite.yaw);
+        let work_yaw = work_anchor.and_then(|target| {
+            let from = tr.translation.xz() + sep.get(&sprite.id).copied().unwrap_or(Vec2::ZERO);
+            let d = target - from;
+            (d.length_squared() > 1e-4).then(|| d.x.atan2(d.y))
+        });
+        let want_yaw = watch_yaw.or(work_yaw).or_else(|| heading.map(|d| d.x.atan2(d.y))).or_else(|| facing_of(s, ag)).unwrap_or(sprite.yaw);
         sprite.yaw = super::raft_landing::turn(&mut glide, want_yaw, time.delta_secs(), speed.smoothing());
         sprite.slope = if sprite.wet {
             Vec2::ZERO

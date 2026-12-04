@@ -646,7 +646,7 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
             let rafts: Vec<_> = s.fleet.rafts.iter().filter(|r| r.raft_landing == b.id).collect();
             let linked_ponds: Vec<sim::ponds::PondId> = {
                 let mut v: Vec<_> = landings.iter()
-                    .filter(|o| o.id != b.id && o.is_complete() && b.is_complete() && sim::raft_landing::joined(s, b.id, o.id))
+                    .filter(|o| sim::raft_landing::route_operational(s, b.id, o.id) && (sim::raft_landing::route_staffed(s, b.id) || sim::raft_landing::route_staffed(s, o.id)))
                     .map(|o| sim::ponds::pond_of_building(s, o.id))
                     .filter(|&p| p != pid)
                     .collect();
@@ -667,10 +667,10 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                     } else if docks.is_empty() {
                         r.bold("No deep water", 11.0, WARN);
                     } else if linked_ponds.is_empty() {
-                        r.text("Not linked", 11.0, MUTED);
+                        r.text("No operating route", 11.0, MUTED);
                     } else {
                         let names: Vec<_> = linked_ponds.iter().map(|&p| sim::ponds::pond_label(s, p)).collect();
-                        r.text(format!("Linked: {}", names.join(", ")), 11.0, GOOD);
+                        r.text(format!("Operating routes · {}", names.join(", ")), 11.0, GOOD);
                     }
                     r.spacer();
                     if b.is_complete() {
@@ -924,21 +924,18 @@ fn buildings_view(c: &Ctx, u: &mut Ui) {
 
 fn stores_tab(c: &Ctx, u: &mut Ui) {
     let s = c.s;
-    let st = &s.buildings.stores;
     let ponds = sim::ponds::list(s);
     pond_filter_bar(c, u);
     let fp = c.hud.ledger_pond.filter(|pid| ponds.iter().any(|p| p.id == *pid));
     u.row(10.0, |r| {
-        for (lbl, w) in [("Good", 114.0), ("Stock", 190.0), ("Stored", 104.0), ("Net / day", 84.0), ("60-day trend", 130.0)] {
+        for (lbl, w) in [("Good", 114.0), ("Stock", 190.0), ("Usable", 104.0), ("Net / day", 84.0), ("60-day trend", 130.0)] {
             r.text(lbl, 11.0, MUTED).style(move |n| n.width = Val::Px(w));
         }
     });
     u.rule();
     for g in Good::all() {
-        let (have, cap) = match fp {
-            Some(pid) => sim::ponds::pond_stock(s, pid, g),
-            None => (sim::hud::available_good(s, g), st.capacity(g)),
-        };
+        let totals = sim::stock::totals(s, fp, g);
+        let (have, cap) = (totals.usable, totals.capacity);
         let net = match fp {
             Some(pid) => s.ledger.pond_net_per_day(pid, g),
             None => s.ledger.in_per_day(g) - s.ledger.out_per_day(g),

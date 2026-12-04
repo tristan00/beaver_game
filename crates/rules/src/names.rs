@@ -13,7 +13,6 @@ pub fn pool(key: &str) -> &'static [&'static str] {
 const THEMES: [&str; 8] = ["water", "stone", "sky", "wood", "shore", "creature", "light", "flora"];
 
 const SITE_REACH: i64 = 6;
-const POND_REACH: i64 = 2;
 const POND_SAMPLE: usize = 48;
 
 struct Draw(u64);
@@ -85,6 +84,9 @@ pub struct Names {
 }
 
 pub fn pond_record(sim: &SimState, dam: BuildingId) -> Option<&Pond> {
+    let dam = if sim.buildings.building(dam).is_some_and(|b| b.dam.is_some() || b.kind.is_pond_excavation()) {
+        crate::ponds::pond_of_building(sim, dam).dam().unwrap_or(dam)
+    } else { dam };
     sim.names.ponds.iter().find(|p| p.dam == Some(dam))
 }
 
@@ -129,10 +131,7 @@ fn pond_names_dirty(sim: &SimState) -> bool {
     }) {
         return true;
     }
-    if sim.steps % 24 == 0 {
-        return ponds.iter().any(|p| p.dam.is_some() && p.founder.is_none() && settling_family(sim, &p.cells).is_some());
-    }
-    false
+    ponds.iter().any(|p| p.founder.is_none() && p.dam.is_some_and(|id| settling_family(sim, id).is_some()))
 }
 
 fn theme_words(theme: &str, map: &str) -> Vec<&'static str> {
@@ -342,17 +341,10 @@ fn sample_cells(cells: &[Cell]) -> Vec<Cell> {
     cells.iter().step_by((cells.len() / POND_SAMPLE).max(1)).copied().take(POND_SAMPLE).collect()
 }
 
-fn settling_family(sim: &SimState, cells: &[Cell]) -> Option<PondFounder> {
-    let wet: HashSet<Cell> = cells.iter().copied().collect();
-    let on = |pos: (f32, f32)| {
-        let (x, y) = (pos.0 as i64, pos.1 as i64);
-        (-POND_REACH..=POND_REACH).any(|dy| (-POND_REACH..=POND_REACH).any(|dx| {
-            let (cx, cy) = (x + dx, y + dy);
-            cx >= 0 && cy >= 0 && wet.contains(&(cx as usize, cy as usize))
-        }))
-    };
+fn settling_family(sim: &SimState, id: BuildingId) -> Option<PondFounder> {
+    let pond = crate::ponds::PondId::of_dam(id);
     let fam = sim.buildings.buildings.iter()
-        .filter(|b| b.is_home_ready() && on(b.centre()))
+        .filter(|b| b.is_home_ready() && crate::ponds::pond_of_building(sim, b.id) == pond)
         .filter_map(|b| Some((b.id, sim.colony.lodge_family(b.id)?)))
         .min_by_key(|&(id, fam)| (id, fam))
         .map(|(_, fam)| fam)?;
@@ -364,7 +356,6 @@ pub fn name_ponds(sim: &mut SimState) {
     let standing: HashSet<BuildingId> = sim.buildings.buildings.iter().map(|b| b.id).collect();
     let held = crate::ponds::standing_water(sim);
     let by_id: BTreeMap<BuildingId, &[Cell]> = held.iter().map(|(id, cs)| (*id, cs.as_slice())).collect();
-    let mut claimed: HashSet<Cell> = HashSet::new();
     for p in &mut sim.names.ponds {
         let Some(d) = p.dam else { continue };
         if !standing.contains(&d) {
@@ -372,12 +363,7 @@ pub fn name_ponds(sim: &mut SimState) {
             continue;
         }
         if let Some(cs) = by_id.get(&d) {
-            if cs.iter().any(|c| claimed.contains(c)) {
-                p.dam = None;
-                continue;
-            }
             p.cells = sample_cells(cs);
-            claimed.extend(cs.iter().copied());
         }
     }
     let mut taken: BTreeSet<String> = BTreeSet::new();
@@ -397,7 +383,7 @@ pub fn name_ponds(sim: &mut SimState) {
     }
     for (dam, cells) in &held {
         let dam = *dam;
-        if cells.len() < 4 || sim.names.ponds.iter().any(|p| p.dam == Some(dam)) || cells.iter().any(|c| claimed.contains(c)) {
+        if cells.len() < 4 || sim.names.ponds.iter().any(|p| p.dam == Some(dam)) {
             continue;
         }
         let wet: HashSet<Cell> = cells.iter().copied().collect();
@@ -406,20 +392,17 @@ pub fn name_ponds(sim: &mut SimState) {
             sim.names.ponds[i].dam = Some(dam);
             sim.names.ponds[i].cells = sample;
             taken.insert(sim.names.ponds[i].name.clone());
-            claimed.extend(cells.iter().copied());
             continue;
         }
         let (name, landform) = wild_pond_name(sim, cells_center(cells), dam.0, &taken);
         taken.insert(name.clone());
-        claimed.extend(cells.iter().copied());
         sim.names.ponds.push(Pond { dam: Some(dam), name, landform, founder: None, cells: sample });
     }
     let mut newly_settled: Vec<(usize, BuildingId, PondFounder)> = Vec::new();
     for (i, p) in sim.names.ponds.iter().enumerate() {
         let Some(dam) = p.dam else { continue };
         if p.founder.is_some() { continue; }
-        let full = by_id.get(&dam).copied().unwrap_or(&p.cells);
-        if let Some(founder) = settling_family(sim, full) {
+        if let Some(founder) = settling_family(sim, dam) {
             newly_settled.push((i, dam, founder));
         }
     }

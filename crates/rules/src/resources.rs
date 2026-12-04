@@ -1,3 +1,5 @@
+use crate::ecology::HabitatMap;
+use crate::fields::{Fields, Species};
 pub use crate::tuning::resources::*;
 use std::collections::{HashSet, VecDeque};
 
@@ -21,7 +23,8 @@ pub enum ResourceError { NoSuchResource, WrongKind, InvalidAmount, TooYoung }
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Resource {
     pub id: ResourceId, pub kind: ResourceKind, pub cell: Cell, pub amount: f32, pub max_amount: f32,
-    pub branches: f32, pub bark: f32, pub wet: bool, pub age_days: f32, pub snag: bool,
+    pub branches: f32, pub bark: f32, #[serde(rename = "wet")]
+    _wet: bool, pub age_days: f32, pub snag: bool,
     pub species: Option<crate::trees::Tree>, pub plant: Option<crate::plants::Plant>, pub seedling: bool,
 }
 
@@ -183,8 +186,8 @@ impl ResourceWorld {
             let cell = (x, y);
             if rocks.contains(&cell) { continue; }
             if let Some(Some(sp)) = world.forest.get(x, y).copied() { out.add_tree(cell, crate::forestry::start_age(seed, cell), sp); }
-            else if is_wet(world, cell) && unit() < PLANT_CHANCE { let id = out.add(ResourceKind::food_plant(false), cell, PLANT_MAX); out.get_mut(id).unwrap().wet = true; }
-            else if upland(cell) && unit() < UPLAND_PLANT_CHANCE { let id = out.add(ResourceKind::food_plant(false), cell, PLANT_MAX); out.get_mut(id).unwrap().wet = true; }
+            else if is_wet(world, cell) && unit() < PLANT_CHANCE { out.add(ResourceKind::food_plant(false), cell, PLANT_MAX); }
+            else if upland(cell) && unit() < UPLAND_PLANT_CHANCE { out.add(ResourceKind::food_plant(false), cell, PLANT_MAX); }
         }}
         out.boulders = boulders;
         out
@@ -429,13 +432,13 @@ impl ResourceWorld {
         self.nav_revision = self.nav_revision.wrapping_add(1);
     }
 
-    pub fn step(&mut self, dt_days: f32, growth: f32, fields: &crate::fields::Fields, water: &crate::water::Water) -> Result<(), ResourceError> {
+    pub fn step(&mut self, dt_days: f32, time_days: f64, fields: &Fields, habitat: HabitatMap<'_>) -> Result<(), ResourceError> {
         if !dt_days.is_finite() || dt_days < 0.0 { return Err(ResourceError::InvalidAmount); }
         self.pending_days += dt_days;
         if self.pending_days < 0.125 { return Ok(()); }
         let dt_days = std::mem::take(&mut self.pending_days);
-        let (decay, keep) = (plant_decay(growth), |r: &Resource| if r.kind.is_food_plant() { r.wet || r.amount >= PLANT_BARE } else { r.has_yield() });
-        let (survival, stress_survival, mut any_gone) = ((-decay * dt_days).exp(), (-WINTER_PLANT_DECAY_PER_DAY * dt_days).exp(), false);
+        let growth = habitat.climate_growth(time_days - 0.5 * dt_days as f64);
+        let mut gone = HashSet::new();
         let tree = ResourceKind::tree();
         if !self.non_trees_valid {
             self.non_trees.clear();
@@ -448,9 +451,6 @@ impl ResourceWorld {
             }
             self.non_trees_valid = true;
         }
-        let has_fields = !fields.items.is_empty();
-        let strata = &water.env.strata;
-        let (sw, sh) = (strata.width, strata.height);
         let (items, changes, non_trees) = (&mut self.items, &mut self.changes, &self.non_trees);
         let mut grew = |r: &Resource, was: f32, grown_out: bool| {
             let steps = r.kind.row().fill_steps as f32;
@@ -459,30 +459,20 @@ impl ResourceWorld {
         for &idx in non_trees {
             let r = &mut items[idx as usize];
             if r.kind.is_food_plant() {
-                if !r.wet {
-                    let was = r.amount;
-                    r.amount *= stress_survival;
-                    grew(r, was, false);
-                } else if decay > 1e-7 || r.amount < r.max_amount || r.seedling {
-                    let soil_x = if r.kind.aquatic() {
-                        1.0
-                    } else if r.cell.0 < sw && r.cell.1 < sh {
-                        crate::forestry::fertility_mul(strata.surface_fertility(r.cell.1 * sw + r.cell.0))
-                    } else {
-                        1.0
-                    };
-                    let boost = if has_fields { r.plant.and_then(|p| fields.plant_boost(r.cell, p)).unwrap_or(soil_x) } else { soil_x };
-                    let (was, rate) = (r.amount, plant_regrow(r, growth) * boost + decay * plant_winter_floor(r));
-                    r.amount = (if decay > 1e-7 { r.amount * survival + rate / decay * (1.0 - survival) } else { r.amount + rate * dt_days }).clamp(0.0, r.max_amount);
-                    let grown_out = r.seedling && r.amount >= SEEDLING_GROWN * r.max_amount;
-                    if grown_out { r.seedling = false; }
-                    grew(r, was, grown_out);
+                let was = r.amount;
+                let soil = plant_growth(habitat, fields, r);
+                r.amount = plant_amount(r, soil, growth, dt_days);
+                if soil.is_none() && r.amount < PLANT_BARE {
+                    gone.insert(r.id);
                 }
+                let grown_out = r.seedling && r.amount >= SEEDLING_GROWN * r.max_amount;
+                r.seedling &= !grown_out;
+                grew(r, was, grown_out);
+            } else if !r.has_yield() {
+                gone.insert(r.id);
             }
-            any_gone |= !keep(r);
         }
-        if !any_gone { return Ok(()); }
-        self.keep(keep);
+        if !gone.is_empty() { self.keep(|r| !gone.contains(&r.id)); }
         Ok(())
     }
 
@@ -495,7 +485,7 @@ impl ResourceWorld {
         self.changes.note(id);
         self.items.push(Resource {
             id, kind, cell, amount, max_amount: amount,
-            branches: 0.0, bark: 0.0, wet: false, age_days: if kind.is_tree() { crate::forestry::DEFAULT_TREE_AGE } else { 0.0 },
+            branches: 0.0, bark: 0.0, _wet: false, age_days: if kind.is_tree() { crate::forestry::DEFAULT_TREE_AGE } else { 0.0 },
             snag: false, species: None, plant: None, seedling: false,
         });
         let idx = self.items.len() - 1;
@@ -515,7 +505,7 @@ impl ResourceWorld {
         self.changes.note(id);
         self.items.push(Resource {
             id, kind, cell, amount, max_amount: amount,
-            branches: 0.0, bark: 0.0, wet: false, age_days: age,
+            branches: 0.0, bark: 0.0, _wet: false, age_days: age,
             snag: false, species: Some(species), plant: None, seedling: false,
         });
         let idx = self.items.len() - 1;
@@ -601,9 +591,44 @@ fn boulder_outcrops(world: &World, reach: &[usize], unit: &mut impl FnMut() -> f
     boulders
 }
 
-pub fn plant_regrow(r: &Resource, growth: f32) -> f32 {
-    if !r.wet { return 0.0; }
-    growth * match r.plant { Some(p) => p.spec().regrow, None if r.kind.aquatic() => WATER_PLANT_REGROW_PER_DAY, None => PLANT_REGROW_PER_DAY }
+pub fn plant_growth(habitat: HabitatMap<'_>, fields: &Fields, r: &Resource) -> Option<f32> {
+    if let Some(p) = r.plant {
+        return habitat.growth(fields, Species::Plant(p), r.cell);
+    }
+    let suitable = if r.kind.aquatic() {
+        habitat.still_water(r.cell)
+    } else {
+        habitat.depth(r.cell) < crate::buildings::WET_DEPTH
+            && (habitat.is_shore(r.cell) || habitat.moisture(r.cell) >= WET_MOISTURE)
+    };
+    suitable.then(|| habitat.soil_growth(r.cell, r.kind.aquatic()))
 }
-pub fn plant_winter_floor(r: &Resource) -> f32 { r.plant.map_or(0.0, |p| p.spec().keep * r.max_amount) }
-pub fn plant_decay(growth: f32) -> f32 { WINTER_PLANT_DECAY_PER_DAY * (1.0 - growth) }
+
+fn plant_amount(r: &Resource, soil: Option<f32>, climate: f32, dt: f32) -> f32 {
+    let Some(soil) = soil else {
+        return r.amount * (-WINTER_PLANT_DECAY_PER_DAY * dt).exp();
+    };
+    let (regrow, keep) = match r.plant {
+        Some(p) => (p.spec().regrow, p.spec().keep),
+        None if r.kind.aquatic() => (WATER_PLANT_REGROW_PER_DAY, 0.0),
+        None => (PLANT_REGROW_PER_DAY, 0.0),
+    };
+    let gain = regrow * climate * soil;
+    let decay = WINTER_PLANT_DECAY_PER_DAY * (1.0 - climate);
+    let amount = if decay > 1e-7 {
+        let loss = -(-decay * dt).exp_m1();
+        r.amount + loss * (gain / decay + keep * r.max_amount - r.amount)
+    } else {
+        r.amount + gain * dt
+    };
+    amount.clamp(0.0, r.max_amount)
+}
+
+pub fn plant_forecast(sim: &crate::SimState, r: &Resource) -> (f32, Option<f32>, f32) {
+    let habitat = HabitatMap::of(sim);
+    let soil = plant_growth(habitat, &sim.fields, r);
+    let climate = habitat.climate_growth(sim.time_days + 0.5);
+    let amount = plant_amount(r, soil, climate, 1.0);
+    let amount = if soil.is_none() && amount < PLANT_BARE { 0.0 } else { amount };
+    (amount - r.amount, soil, climate)
+}

@@ -32,7 +32,6 @@ pub enum Command {
     SetShoreLimit { #[serde(default)] pond: ponds::PondId, role: jobs::Job, cells: Option<u16> },
     SetAutoAssign { #[serde(default)] pond: ponds::PondId, on: bool },
     SetPondLeader { pond: ponds::PondId, beaver: Option<colony::BeaverId> },
-    SetPondManage { pond: ponds::PondId, on: bool },
     SetPondDirective { pond: ponds::PondId, directive: ponds::PondDirective },
     PairBeavers { a: colony::BeaverId, b: colony::BeaverId, lodge: buildings::BuildingId },
     MigrateFamily { family: colony::FamilyId, lodge: buildings::BuildingId },
@@ -40,6 +39,7 @@ pub enum Command {
     PlaceField { seedbed: buildings::BuildingId, species: crate::fields::Species, cells: Vec<water::Cell> },
     RemoveField { field: crate::fields::FieldId },
     SetFieldHarvest { field: crate::fields::FieldId, harvest: crate::fields::HarvestAt },
+    SetRaftRoute { a: buildings::BuildingId, b: buildings::BuildingId, on: bool },
 }
 
 impl SimState {
@@ -110,19 +110,17 @@ impl SimState {
             Command::SetShoreLimit { pond, role, cells } => { ponds::set_shore_limit(self, pond, role, cells); Ok(()) }
             Command::SetAutoAssign { pond, on } => {
                 ponds::set_auto_assign(self, pond, on);
-                if on {
-                    let clear: Vec<_> = self.ponds.manual_free.iter().copied()
-                        .filter(|&id| ponds::pond_of_beaver(self, id) == pond)
-                        .collect();
-                    for id in clear { self.ponds.manual_free.remove(&id); }
-                    jobs::auto_assign_pond(self, pond);
-                }
+                if on { jobs::auto_assign_pond(self, pond); }
                 Ok(())
             }
             Command::CancelSite { building } => {
                 let r = self.cancel_site(building).map(|_| ());
                 if r.is_ok() { ponds::invalidate(self); }
                 r
+            }
+            Command::SetRaftRoute { a, b, on } => {
+                ponds::step(self);
+                crate::raft_landing::set_route(self, a, b, on)
             }
             Command::SetBalance { building, on } => {
                 let ok = self.buildings.building(building).is_some_and(|b| b.is_complete() && (b.kind.balances() || b.kind.balances_rafts()));
@@ -152,11 +150,6 @@ impl SimState {
                 r
             }
             Command::SetPondLeader { pond, beaver } => ponds::set_leader(self, pond, beaver),
-            Command::SetPondManage { pond, on } => {
-                ponds::set_auto_manage(self, pond, on)?;
-                if on { crate::pond_ai::step_pond(self, pond); }
-                Ok(())
-            }
             Command::SetPondDirective { pond, directive } => {
                 ponds::set_directive(self, pond, directive)?;
                 crate::pond_ai::step_pond(self, pond);
@@ -240,7 +233,6 @@ fn apply_assign(sim: &mut SimState, who: Vec<colony::BeaverId>, to: Option<agent
         for id in who {
             sim.work.vacate(id);
             sim.agents.assign(id, None);
-            sim.ponds.manual_free.insert(id);
         }
         return Ok(());
     };
@@ -285,7 +277,6 @@ fn apply_assign(sim: &mut SimState, who: Vec<colony::BeaverId>, to: Option<agent
         if ok && !queue { ag.queue.clear(); }
         sim.agents.by_id.insert(id, ag);
         if ok {
-            sim.ponds.manual_free.remove(&id);
             placed += 1;
         } else {
             last_err = Some(match a {

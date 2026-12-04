@@ -8,3 +8,12 @@ saves/
 __pycache__/
 *.blend1
 *.blend2
+art/concepts/
+art/source/beaver-anatomy/
+art/source/wildlife-anatomy/
+art/source/game-renders/
+art/source/*.png
+!art/source/*_brushwork.png
+art/source/*.mp4
+art/source/*report.json
+art/source/*review.json

@@ -964,7 +964,8 @@ impl Water {
                         d_marks.at(x, y);
                         any_depth = true;
                     }
-                    if (was > WET_DEPTH) != (h > WET_DEPTH) {
+                    let raft_depth = crate::tuning::raft_landing::RAFT_DEPTH;
+                    if (was > WET_DEPTH) != (h > WET_DEPTH) || (was >= raft_depth) != (h >= raft_depth) {
                         self.nav_revision = self.nav_revision.wrapping_add(1);
                         if !self.nav_marked[i] {
                             self.nav_marked[i] = true;

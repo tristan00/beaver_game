@@ -279,10 +279,11 @@ impl Colony {
         piles: &mut crate::piles::Piles,
         ponds: &crate::ponds::Ponds,
         slot_jobs: &HashMap<BeaverId, (Job, bool)>,
+        food_access: &crate::stock::FoodAccess,
     ) -> Result<(), ColonyError> {
         if !dt_days.is_finite() || dt_days < 0.0 { return Err(ColonyError::InvalidDt(dt_days)); }
         let mut left = dt_days;
-        while left > 0.0 { let dt = left.min(SUBSTEP_DAYS); self.tick(dt, land, buildings, depth, piles, ponds, slot_jobs); left -= dt; }
+        while left > 0.0 { let dt = left.min(SUBSTEP_DAYS); self.tick(dt, land, buildings, depth, piles, ponds, slot_jobs, food_access); left -= dt; }
         Ok(())
     }
 
@@ -296,6 +297,7 @@ impl Colony {
         piles: &mut crate::piles::Piles,
         ponds: &crate::ponds::Ponds,
         slot_jobs: &HashMap<BeaverId, (Job, bool)>,
+        food_access: &crate::stock::FoodAccess,
     ) {
         self.time_days += dt as f64;
         let sky = self.sky.at(self.time_days);
@@ -320,7 +322,7 @@ impl Colony {
             }
         }
         self.teach_young(dt);
-        self.update_needs(dt, cold, sky.ground_frozen(), buildings, depth, piles, ponds);
+        self.update_needs(dt, cold, sky.ground_frozen(), buildings, depth, piles, ponds, food_access);
         self.age_and_stage(dt);
         self.remove_dead(dt);
         self.pair_and_disperse(&buildings.buildings);
@@ -371,18 +373,11 @@ impl Colony {
         })
     }
 
-    fn update_needs(&mut self, dt: f32, cold: f32, ground_frozen: bool, buildings: &mut Buildings, depth: &Grid<f32>, piles: &mut crate::piles::Piles, ponds: &crate::ponds::Ponds) {
+    fn update_needs(&mut self, dt: f32, cold: f32, ground_frozen: bool, buildings: &mut Buildings, depth: &Grid<f32>, piles: &mut crate::piles::Piles, ponds: &crate::ponds::Ponds, food_access: &crate::stock::FoodAccess) {
         let occ = self.lodge_occupancy();
-        let (blds, stores) = (&buildings.buildings, &mut buildings.stores);
+        let blds = &buildings.buildings;
         let food = Good::food();
-        let mut food_stores: BTreeMap<crate::ponds::PondId, Vec<BuildingId>> = BTreeMap::new();
-        for docks in [false, true] {
-            for b in blds {
-                if b.is_complete() && b.kind.docks_rafts() == docks && crate::agents::accepts(b.kind, food) && stores.stock_of(b.id, food) > 0.0 {
-                    food_stores.entry(ponds.building_pond_of(b.id)).or_default().push(b.id);
-                }
-            }
-        }
+        let stores = &mut buildings.stores;
         for b in &mut self.beavers {
             let (ins, sleep) = (insulation(blds, depth, b), lodge_insulation(blds, depth, b).max(OPEN_REST));
             let worked = if b.current_job.is_some() { WORK_FRACTION } else { IDLE_FRACTION };
@@ -394,27 +389,16 @@ impl Colony {
                 let use_kind = Use::eaten_by(b.stage);
                 let pid = ponds.beaver_pond_of(b.id);
                 let mut from_store = 0.0;
-                if let Some(owners) = food_stores.get(&pid) {
+                if let Some(owners) = food_access.stores.get(&pid) {
                     for &owner in owners {
                         let want = need - from_store;
                         if want <= 1e-4 { break; }
                         from_store += stores.withdraw_from_for(owner, pid, food, want, use_kind);
                     }
                 }
-                if need - from_store > 1e-4 {
-                    for (&spid, owners) in &food_stores {
-                        if spid == pid || !ponds.same_or_unsettled(pid, spid) { continue; }
-                        for &owner in owners {
-                            let want = need - from_store;
-                            if want <= 1e-4 { break; }
-                            from_store += stores.withdraw_from_for(owner, spid, food, want, use_kind);
-                        }
-                        if need - from_store <= 1e-4 { break; }
-                    }
-                }
                 let mut from_pile = 0.0;
                 if need - from_store > 1e-4 {
-                    let (booked, unbooked) = piles.take_good_where(food, need - from_store, |c| ponds.same_or_unsettled(pid, ponds.cell_pond(c)));
+                    let (booked, unbooked) = piles.take_good_where(food, need - from_store, |p| ponds.pile_pond(p) == pid && food_access.piles.contains(&p.id));
                     if unbooked > 0.0 { stores.book_delivery(pid, food, unbooked, Some(Producer::Other), use_kind); }
                     if booked > 0.0 { stores.book_used(pid, food, booked, use_kind); }
                     from_pile = booked + unbooked;

@@ -41,7 +41,7 @@ shore_limit = true
 freezes = true
 icon = "RoleMudDigger"
 path_colour = [0.75, 0.45, 0.3]
-strata = { material = "Mud", good = "Mud", rate = 7.0, m3_per_unit = 0.005, min_active = 0.025, max_water = 0.55, wet_only = true, doing = "Digging mud", lens_colour = [0.80, 0.46, 0.14] }
+strata = { material = "Mud", good = "Mud", rate = 1.5, m3_per_unit = 0.005, min_active = 0.025, max_water = 0.55, wet_only = true, doing = "Digging mud", lens_colour = [0.80, 0.46, 0.14] }
 
 [[job]]
 key = "Hauler"

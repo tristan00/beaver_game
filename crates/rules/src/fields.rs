@@ -2,6 +2,7 @@ pub use crate::tuning::fields::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::buildings::{BuildingId, WET_DEPTH};
+use crate::ecology::HabitatMap;
 use crate::plants::Plant;
 use crate::resources::Resource;
 use crate::trees::Tree;
@@ -148,8 +149,6 @@ impl HarvestAt {
 pub struct FieldCell {
     pub cell: Cell,
     pub loam: f32,
-    #[serde(skip)]
-    pub boost: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -159,32 +158,35 @@ pub struct Field {
     pub species: Species,
     pub cells: Vec<FieldCell>,
     pub tended: f32,
-    pub irrigated: bool,
+    #[serde(rename = "irrigated")]
+    _irrigated: bool,
     #[serde(default)]
     pub harvest: HarvestAt,
 }
 
 impl Field {
+    pub fn new(id: FieldId, seedbed: BuildingId, species: Species, cells: Vec<FieldCell>) -> Self {
+        Self { id, seedbed, species, cells, tended: 0.0, _irrigated: false, harvest: HarvestAt::default() }
+    }
+
     pub fn centre(&self) -> Cell {
         if self.cells.is_empty() { return (0, 0); }
         let (sx, sy) = self.cells.iter().fold((0usize, 0usize), |(ax, ay), c| (ax + c.cell.0, ay + c.cell.1));
         (sx / self.cells.len(), sy / self.cells.len())
     }
 
-    pub fn avg_loam(&self) -> f32 {
-        if self.cells.is_empty() { return 0.0; }
-        self.cells.iter().map(|c| c.loam).sum::<f32>() / self.cells.len() as f32
+    fn cultivation(&self, cell: &FieldCell) -> f32 {
+        let loam = if self.species.aquatic() { 0.0 } else { cell.loam };
+        (1.0 + loam * LOAM_BONUS) * (1.0 + self.tended * TENDED_BONUS)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GrowthBreakdown {
     pub total: f32,
-    pub water_x: f32,
+    pub suitable: usize,
     pub loam_avg: f32,
     pub tended: f32,
-    pub irrigated: bool,
-    pub moist: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -279,18 +281,10 @@ impl Fields {
         true
     }
 
-    pub fn tree_boost(&self, cell: Cell, tree: Tree) -> Option<f32> {
-        let (f, fc) = self.at(cell)?;
-        (f.species == Species::Tree(tree) && fc.boost > 0.0).then_some(fc.boost)
-    }
-
-    pub fn plant_boost(&self, cell: Cell, plant: Plant) -> Option<f32> {
-        let (f, fc) = self.at(cell)?;
-        (f.species == Species::Plant(plant) && fc.boost > 0.0).then_some(fc.boost)
-    }
-
-    pub fn is_irrigated_for(&self, cell: Cell, plant: Plant) -> bool {
-        self.at(cell).is_some_and(|(f, _)| f.species == Species::Plant(plant) && f.irrigated)
+    pub fn cultivation(&self, cell: Cell, species: Species) -> f32 {
+        self.at(cell)
+            .filter(|(f, _)| f.species == species)
+            .map_or(1.0, |(f, fc)| f.cultivation(fc))
     }
 
     pub fn allows_gather(&self, r: &Resource, continuing: bool) -> bool {
@@ -331,80 +325,19 @@ fn near4((x, y): Cell) -> [Cell; 4] {
     [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)]
 }
 
-pub fn touches_water(sim: &SimState, c: Cell) -> bool {
-    near4(c).iter().any(|&(nx, ny)| sim.water.depth.get(nx, ny).is_some_and(|&d| d >= WET_DEPTH))
-}
-
-fn field_irrigated(sim: &SimState, f: &Field) -> bool {
-    match f.species {
-        Species::Plant(p) if p.aquatic() => {
-            let max_d = p.spec().max_depth;
-            let min_d = p.spec().min_depth.max(WET_DEPTH);
-            let wet = f.cells.iter().filter(|fc| sim.water.depth.get(fc.cell.0, fc.cell.1).is_some_and(|&d| d >= min_d && d <= max_d)).count();
-            wet * 2 >= f.cells.len().max(1)
-        }
-        _ => f.cells.iter().any(|fc| touches_water(sim, fc.cell)),
-    }
-}
-
-fn cell_water_x(sim: &SimState, sp: Species, irrigated: bool, c: Cell) -> f32 {
-    if sp.aquatic() {
-        if irrigated { MOIST_GROWTH } else { DRY_GROWTH }
-    } else if irrigated {
-        IRRIGATED_GROWTH
-    } else if crate::forestry::moisture_at(sim, c) >= crate::resources::WET_MOISTURE {
-        MOIST_GROWTH
-    } else {
-        DRY_GROWTH
-    }
-}
-
-fn cell_soil_x(sim: &SimState, sp: Species, c: Cell) -> f32 {
-    if sp.aquatic() { 1.0 } else { 0.82 + 0.36 * crate::forestry::soil_fertility_at(sim, c) }
-}
-
-fn update_boosts(sim: &SimState, f: &mut Field) {
-    let tended_x = 1.0 + f.tended * TENDED_BONUS;
-    for fc in &mut f.cells {
-        let wx = cell_water_x(sim, f.species, f.irrigated, fc.cell);
-        let sx = cell_soil_x(sim, f.species, fc.cell);
-        let loam_x = if f.species.aquatic() { 1.0 } else { 1.0 + fc.loam * LOAM_BONUS };
-        fc.boost = wx * sx * loam_x * tended_x;
-    }
-}
-
-fn refresh_field(sim: &SimState, f: &mut Field) -> bool {
-    let was = f.irrigated;
-    f.irrigated = field_irrigated(sim, f);
-    update_boosts(sim, f);
-    was != f.irrigated
-}
-
-pub fn step(sim: &mut SimState, dt_days: f32, new_day: bool) {
+pub fn step(sim: &mut SimState, dt_days: f32) {
     sim.fields.ensure_index();
-    if sim.fields.items.is_empty() {
-        return;
-    }
+    if dt_days == 0.0 { return; }
     let mut changed = false;
-    let mut items = std::mem::take(&mut sim.fields.items);
-    for f in &mut items {
-        if dt_days > 0.0 {
-            f.tended = (f.tended - TENDED_DECAY_PER_DAY * dt_days).max(0.0);
-            if !f.species.aquatic() {
-                for fc in &mut f.cells {
-                    let prev = (fc.loam * 4.0) as u8;
-                    fc.loam = (fc.loam - LOAM_DECAY_PER_DAY * dt_days).max(0.0);
-                    if (fc.loam * 4.0) as u8 != prev { changed = true; }
-                }
-            }
-        }
-        if new_day || f.cells.first().is_some_and(|c| c.boost <= 0.0) {
-            changed |= refresh_field(sim, f);
-        } else {
-            update_boosts(sim, f);
+    for f in &mut sim.fields.items {
+        f.tended = (f.tended - TENDED_DECAY_PER_DAY * dt_days).max(0.0);
+        if f.species.aquatic() { continue; }
+        for fc in &mut f.cells {
+            let prev = (fc.loam * 4.0) as u8;
+            fc.loam = (fc.loam - LOAM_DECAY_PER_DAY * dt_days).max(0.0);
+            changed |= (fc.loam * 4.0) as u8 != prev;
         }
     }
-    sim.fields.items = items;
     if changed {
         sim.fields.revision = sim.fields.revision.wrapping_add(1);
     }
@@ -491,18 +424,23 @@ pub fn cell_fit(sim: &SimState, seedbed: BuildingId, sp: Species, c: Cell) -> Ce
     {
         return CellFit::Invalid;
     }
-    if let Species::Plant(p) = sp && p.aquatic() {
-        return if crate::wetland::suits(sim, p, c) { CellFit::Ideal } else { CellFit::Invalid };
+    let habitat = HabitatMap::of(sim);
+    if habitat.suits(sp, c) {
+        if sp.is_tree() && habitat.moisture(c) < crate::resources::WET_MOISTURE {
+            CellFit::Workable
+        } else {
+            CellFit::Ideal
+        }
+    } else if !sp.aquatic() && habitat.depth(c) < WET_DEPTH {
+        CellFit::Workable
+    } else {
+        CellFit::Invalid
     }
-    let dry = sim.water.depth.get(c.0, c.1).is_some_and(|&d| d < WET_DEPTH)
-        && !sim.world.river.get(c.0, c.1).copied().unwrap_or(false)
-        && !sim.world.lake.get(c.0, c.1).copied().unwrap_or(false);
-    if !dry { return CellFit::Invalid; }
-    let ideal = touches_water(sim, c) || match sp {
-        Species::Tree(_) => crate::forestry::moisture_at(sim, c) >= crate::resources::WET_MOISTURE,
-        Species::Plant(p) => crate::wetland::suits(sim, p, c),
-    };
-    if ideal { CellFit::Ideal } else { CellFit::Workable }
+}
+
+pub fn can_plant(sim: &SimState, species: Species, cell: Cell) -> bool {
+    HabitatMap::of(sim).suits(species, cell)
+        && !sim.buildings.buildings.iter().any(|b| b.blocks_cell(cell))
 }
 
 fn connected(cells: &[Cell]) -> bool {
@@ -550,17 +488,8 @@ pub fn place_field(sim: &mut SimState, seedbed: BuildingId, species: Species, ra
     }
     sim.fields.next_id += 1;
     let id = FieldId(sim.fields.next_id);
-    let mut field = Field {
-        id,
-        seedbed,
-        species,
-        cells: cells.into_iter().map(|cell| FieldCell { cell, loam: 0.0, boost: 1.0 }).collect(),
-        tended: 0.0,
-        irrigated: false,
-        harvest: HarvestAt::default(),
-    };
-    refresh_field(sim, &mut field);
-    sim.fields.items.push(field);
+    let cells = cells.into_iter().map(|cell| FieldCell { cell, loam: 0.0 }).collect();
+    sim.fields.items.push(Field::new(id, seedbed, species, cells));
     sim.fields.rebuild_index();
     sim.fields.revision = sim.fields.revision.wrapping_add(1);
     Ok(id)
@@ -597,25 +526,32 @@ pub fn wild_count(sim: &SimState, sp: Species) -> usize {
     sim.resources.items().iter().filter(|r| is_wild_source(sim, sp, r)).count()
 }
 
-fn breakdown(water_x: f32, soil_x: f32, loam_avg: f32, tended: f32, irrigated: bool) -> GrowthBreakdown {
-    let total = water_x * soil_x * (1.0 + loam_avg * LOAM_BONUS) * (1.0 + tended * TENDED_BONUS);
-    let moist = !irrigated && water_x >= (MOIST_GROWTH + DRY_GROWTH) * 0.5;
-    GrowthBreakdown { total, water_x, loam_avg, tended, irrigated, moist }
+pub fn cell_breakdown(sim: &SimState, cell: Cell, species: Species) -> Option<GrowthBreakdown> {
+    let (f, fc) = sim.fields.at(cell)?;
+    (f.species == species).then(|| cell_growth(HabitatMap::of(sim), f, fc))
 }
 
-pub fn cell_breakdown(sim: &SimState, cell: Cell, sp: Species) -> Option<(FieldId, GrowthBreakdown)> {
-    let (f, fc) = sim.fields.at(cell)?;
-    if f.species != sp { return None; }
-    let water_x = cell_water_x(sim, f.species, f.irrigated, cell);
-    let soil_x = cell_soil_x(sim, f.species, cell);
-    let loam_avg = if f.species.aquatic() { 0.0 } else { fc.loam };
-    Some((f.id, breakdown(water_x, soil_x, loam_avg, f.tended, f.irrigated)))
+fn cell_growth(habitat: HabitatMap<'_>, f: &Field, fc: &FieldCell) -> GrowthBreakdown {
+    let base = habitat.base_growth(f.species, fc.cell);
+    GrowthBreakdown {
+        total: base.unwrap_or_default() * f.cultivation(fc),
+        suitable: usize::from(base.is_some()),
+        loam_avg: fc.loam,
+        tended: f.tended,
+    }
 }
 
 pub fn growth_breakdown(sim: &SimState, f: &Field) -> GrowthBreakdown {
+    let habitat = HabitatMap::of(sim);
+    let mut summary = GrowthBreakdown { tended: f.tended, ..GrowthBreakdown::default() };
+    for fc in &f.cells {
+        let cell = cell_growth(habitat, f, fc);
+        summary.total += cell.total;
+        summary.suitable += cell.suitable;
+        summary.loam_avg += cell.loam_avg;
+    }
     let n = f.cells.len().max(1) as f32;
-    let water_x = f.cells.iter().map(|fc| cell_water_x(sim, f.species, f.irrigated, fc.cell)).sum::<f32>() / n;
-    let soil_x = f.cells.iter().map(|fc| cell_soil_x(sim, f.species, fc.cell)).sum::<f32>() / n;
-    let loam_avg = if f.species.aquatic() { 0.0 } else { f.avg_loam() };
-    breakdown(water_x, soil_x, loam_avg, f.tended, f.irrigated)
+    summary.total /= n;
+    summary.loam_avg /= n;
+    summary
 }

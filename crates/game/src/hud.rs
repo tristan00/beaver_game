@@ -129,6 +129,8 @@ impl LedgerView {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlay { Colony(ColonyTab), Ledger(LedgerView), FieldPicker }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PondOptions { Directive, Leader }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Msg { pub icon: Option<(Icon, Color)>, pub icon2: Option<(Icon, Color)>, pub text: String }
 
@@ -153,8 +155,10 @@ pub struct HudState {
     pub remove_armed: Option<(BuildingId, f32)>,
     pub exile_armed: Option<(BeaverId, f32)>,
     pub selected_pond: sim::ponds::PondId,
+    pub pond_options: Option<(sim::ponds::PondId, PondOptions)>,
     pub pair_pick: Option<BeaverId>,
     pub migrate_pick: Option<sim::colony::FamilyId>,
+    pub migrate_lodge: Option<BuildingId>,
     pub dam_ghost: Option<(BuildingId, f64, Vec<Cell>)>,
     pub msg: Option<Msg>,
     idle_cursor: usize,
@@ -278,8 +282,10 @@ pub enum HudAction {
     ClosePanel(Selection, bool),
     RemoveSite(BuildingId, bool),
     SelectPond(sim::ponds::PondId),
+    TogglePondOptions(sim::ponds::PondId, PondOptions),
     PickPair(Option<BeaverId>),
     PickMigrate(Option<sim::colony::FamilyId>),
+    MigrateInto(BuildingId),
     ExileBeaver(BeaverId),
     BeaverFilter(BeaverFilter),
     LedgerPond(Option<sim::ponds::PondId>),
@@ -381,6 +387,8 @@ impl HudState {
         flow.focus = Some(cell_world(&s.height, b.centre()));
     }
     pub(crate) fn set_overlay(&mut self, o: Option<Overlay>) {
+        self.pond_options = None;
+        self.migrate_lodge = None;
         match o {
             Some(Overlay::Ledger(next)) => {
                 if next.detail.is_none() {

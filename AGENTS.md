@@ -16,3 +16,7 @@ After making a working change, do a pass through the related code to minimize re
 
 Keeping legacy functionality in the code is usually bad if it leads to increased lines of code or code decision points to the alternative.
 
+
+
+Keep the directory clear. data and scratchwork not needed to run the game should go elsewhere. 
+

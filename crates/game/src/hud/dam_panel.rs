@@ -294,7 +294,7 @@ pub fn dam_panel(c: &Ctx, id: BuildingId, d: &Dam) -> VNode {
             works::gate_row(u, s, id, g, d.pond.as_ref().map(|p| p.level), true, Ok(()));
         }
         if d.pond.is_some() {
-            let pid = sim::ponds::PondId::of_dam(id);
+            let pid = sim::ponds::pond_of_building(s, id);
             if let Some(f) = sim::ponds::founder(s, pid) {
                 u.row(5.0, |r| {
                     r.icon(Icon::Home, 12.0, MUTED);

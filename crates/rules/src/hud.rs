@@ -68,7 +68,7 @@ pub fn food_spoilage(sim: &SimState, pond: Option<crate::ponds::PondId>) -> f32 
 pub fn stored_decay(sim: &SimState, pond: Option<crate::ponds::PondId>, good: Good) -> f32 {
     if sim.water.sky.at(sim.time_days).ground_frozen() { return 0.0; }
     let (mut total, mut loss) = (0.0, 0.0);
-    for b in sim.buildings.buildings.iter().filter(|b| pond.is_none_or(|p| crate::ponds::pond_of_building(sim, b.id) == p)) {
+    for b in crate::stock::open_stores(sim, good).filter(|b| pond.is_none_or(|p| crate::ponds::pond_of_building(sim, b.id) == p)) {
         let amount = sim.buildings.stores.stock_of(b.id, good);
         total += amount;
         loss += amount * crate::stock::decay_rate(good, b.kind.row().exposed, false);
@@ -77,8 +77,7 @@ pub fn stored_decay(sim: &SimState, pond: Option<crate::ponds::PondId>, good: Go
 }
 
 pub fn available_good(sim: &SimState, g: Good) -> f32 {
-    let piles: f32 = sim.work.piles.items.iter().filter(|p| p.good == g).map(|p| p.amount).sum();
-    sim.buildings.stores.amount(g) + piles
+    crate::stock::totals(sim, None, g).usable
 }
 
 pub fn pond_food_need_per_day(sim: &SimState, pond: crate::ponds::PondId) -> f32 {

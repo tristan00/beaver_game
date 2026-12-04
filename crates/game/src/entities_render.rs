@@ -94,7 +94,7 @@ fn canopy_key(keys: Res<ButtonInput<KeyCode>>, menu: Option<Res<crate::hud::Menu
 #[derive(Resource)]
 struct Models {
     white: Handle<StandardMaterial>,
-    fur: [[[Handle<StandardMaterial>; 5]; 5]; 2],
+    fur: [[[[Handle<StandardMaterial>; 5]; 5]; 3]; 2],
     tree_tints: [Handle<StandardMaterial>; 4],
     old_tree: Handle<StandardMaterial>,
     blob_mat: Handle<StandardMaterial>,
@@ -112,7 +112,6 @@ struct Models {
     felled: HashMap<(sim::trees::Tree, Season, u8, bool, bool), Handle<Mesh>>,
     plants: Vec<Handle<Mesh>>,
     boulders: Vec<Handle<Mesh>>,
-    damp: Handle<StandardMaterial>,
     wake: Handle<Mesh>,
     blob: Handle<Mesh>,
     structs: HashMap<(sim::buildings::BuildingKind, u8, u32, bool), Handle<Mesh>>,
@@ -124,9 +123,10 @@ struct Models {
 }
 
 impl Models {
-    fn fur(&self, l: &sim::looks::Looks, wet: bool) -> Handle<StandardMaterial> {
+    fn fur(&self, species: usize, l: &sim::looks::Looks, wetness: f32) -> Handle<StandardMaterial> {
         let q = |x: f32| (((x.clamp(-1.0, 1.0) + 1.0) * 2.0).round() as usize).min(4);
-        self.fur[wet as usize][q(l.shade)][q(l.warmth)].clone()
+        let w = if wetness > 0.65 { 2 } else if wetness > 0.20 { 1 } else { 0 };
+        self.fur[species.min(1)][w][q(l.shade)][q(l.warmth)].clone()
     }
     fn plant(&self, p: sim::plants::Plant, season: Season) -> Handle<Mesh> { self.plants[p.index() * Season::COUNT + season.index()].clone() }
     fn tree(&mut self, meshes: &mut Assets<Mesh>, sp: sim::trees::Tree, season: Season, lod: u8, stage: sim::forestry::TreeStage) -> Handle<Mesh> {
@@ -216,18 +216,26 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     };
     let blend = |m: &mut Assets<StandardMaterial>, c: Color| m.add(StandardMaterial { base_color: c, alpha_mode: AlphaMode::Blend, unlit: true, ..default() });
     let white = tint(&mut materials, 1.0, 1.0, 1.0, 0.86, 0.14);
-    let fur: [[[Handle<StandardMaterial>; 5]; 5]; 2] = std::array::from_fn(|wet| {
-        let (gain, rough, refl) = if wet == 1 { (0.84, 0.40, 0.26) } else { (1.0, 0.94, 0.06) };
-        std::array::from_fn(|si| {
-            let shade = si as f32 * 0.5 - 1.0;
-            std::array::from_fn(|wi| {
-                let warmth = wi as f32 * 0.5 - 1.0;
-                let base = fur_tint(&sim::looks::Looks { shade, warmth, ..default() }).to_linear();
-                materials.add(StandardMaterial {
-                    base_color: Color::linear_rgb(base.red * gain, base.green * gain, base.blue * gain),
-                    perceptual_roughness: rough,
-                    reflectance: refl,
-                    ..default()
+    let fur: [[[[Handle<StandardMaterial>; 5]; 5]; 3]; 2] = std::array::from_fn(|_| {
+        std::array::from_fn(|wet| {
+            let (gain, rough, refl) = match wet {
+                2 => (0.82, 0.36, 0.28),
+                1 => (0.91, 0.62, 0.17),
+                _ => (1.0, 0.90, 0.08),
+            };
+            std::array::from_fn(|si| {
+                let shade = si as f32 * 0.5 - 1.0;
+                std::array::from_fn(|wi| {
+                    let warmth = wi as f32 * 0.5 - 1.0;
+                    let base = fur_tint(&sim::looks::Looks { shade, warmth, ..default() }).to_linear();
+                    materials.add(StandardMaterial {
+                        base_color: Color::linear_rgb(base.red * gain, base.green * gain, base.blue * gain),
+                        perceptual_roughness: rough,
+                        reflectance: refl,
+                        double_sided: true,
+                        cull_mode: None,
+                        ..default()
+                    })
                 })
             })
         })
@@ -243,10 +251,9 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     let wake_mat = blend(&mut materials, Color::srgba(0.88, 0.96, 0.98, 0.34));
     let wear = [[0.86, 0.84, 0.8], [0.72, 0.7, 0.66], [0.58, 0.56, 0.54]].map(|[r, g, b]| tint(&mut materials, r, g, b, 0.90, 0.08));
     let rot = [[0.84, 0.86, 0.66], [0.56, 0.6, 0.42]].map(|[r, g, b]| tint(&mut materials, r, g, b, 0.92, 0.06));
-    let damp = materials.add(StandardMaterial { base_color: Color::linear_rgb(ENTITY_GAIN, ENTITY_GAIN, ENTITY_GAIN), perceptual_roughness: 0.74, reflectance: 0.10, ..default() });
     let trees = HashMap::new();
     commands.insert_resource(Models {
-        white, fur, tree_tints, old_tree, blob_mat, wake_mat, wear, rot, damp, trees,
+        white, fur, tree_tints, old_tree, blob_mat, wake_mat, wear, rot, trees,
         cutaway_trees: sim::trees::Tree::all().map(|sp| meshes.add(trees::tree_cutaway_mesh(sp))).collect(),
         snags: [[meshes.add(trees::snag_mesh(0, false)), meshes.add(trees::snag_mesh(1, false))], [meshes.add(trees::snag_mesh(0, true)), meshes.add(trees::snag_mesh(1, true))]],
         chips: build_mesh(&mut meshes, models::gnaw_chips),
@@ -292,31 +299,31 @@ fn action_burst(pose: Pose, pt: f32, id: f32) -> (u8, Transform) {
     let k = work_phase(pose, pt, id);
     let alt = |n: f32| if n.floor().rem_euclid(2.0) < 1.0 { 1.0 } else { -1.0 };
     let (kind, u, side, z0, dz, vy, y0) = match pose {
-        Pose::Gnaw if (0.04..0.85).contains(&k) => (1u8, (k * 9.0).rem_euclid(1.0), if k < 0.47 { -1.0 } else { 1.0 }, 0.95, 0.45, 1.35, 0.48),
-        Pose::Buck if (0.04..0.36).contains(&k) || (0.50..0.82).contains(&k) => (1u8, (k * 10.0).rem_euclid(1.0), if k < 0.45 { -1.0 } else { 1.0 }, 1.05, 0.35, 1.05, 0.22),
+        Pose::Gnaw if (0.04..0.85).contains(&k) => (1u8, (k * 9.0).rem_euclid(1.0), if k < 0.47 { -1.0 } else { 1.0 }, 1.02, 0.35, 1.10, 0.38),
+        Pose::Buck if (0.04..0.36).contains(&k) || (0.50..0.82).contains(&k) => (1u8, (k * 10.0).rem_euclid(1.0), if k < 0.45 { -1.0 } else { 1.0 }, 1.05, 0.30, 0.90, 0.18),
         Pose::Work if (0.20..0.70).contains(&k) => {
             let n = (k - 0.20) * 8.0;
-            (2u8, n.rem_euclid(1.0), alt(n), 1.10, 0.35, 1.15, 0.48)
+            (2u8, n.rem_euclid(1.0), alt(n), 0.95, 0.28, 0.85, 0.24)
         }
-        Pose::Work if (0.86..0.98).contains(&k) => (2u8, ((k - 0.86) / 0.12).clamp(0.0, 1.0), 0.0, -0.95, -0.35, 1.25, 0.48),
+        Pose::Work if (0.86..0.98).contains(&k) => (2u8, ((k - 0.86) / 0.12).clamp(0.0, 1.0), 0.0, -0.95, -0.30, 0.95, 0.28),
         Pose::Mend if (0.26..0.68).contains(&k) => {
             let n = (k - 0.26) * 10.0;
-            (2u8, n.rem_euclid(1.0), alt(n), 1.05, 0.35, 1.10, 0.48)
+            (2u8, n.rem_euclid(1.0), alt(n), 0.92, 0.28, 0.82, 0.22)
         }
-        Pose::Mend if (0.80..0.95).contains(&k) => (2u8, ((k - 0.80) / 0.15).clamp(0.0, 1.0), 0.0, -0.95, -0.35, 1.25, 0.48),
+        Pose::Mend if (0.80..0.95).contains(&k) => (2u8, ((k - 0.80) / 0.15).clamp(0.0, 1.0), 0.0, -0.95, -0.30, 0.95, 0.28),
         Pose::Dig if k <= 0.44 => {
             let n = k * 14.0;
-            (2u8, n.rem_euclid(1.0), alt(n), 0.35, -1.05, 1.45, 0.48)
+            (2u8, n.rem_euclid(1.0), alt(n), 0.35, -0.85, 1.10, 0.18)
         }
         Pose::Forage if (0.10..0.34).contains(&k) || (0.40..0.84).contains(&k) => {
             let n = k * 9.0;
-            (3u8, n.rem_euclid(1.0), alt(n), 0.90, 0.28, 1.12, 0.48)
+            (3u8, n.rem_euclid(1.0), alt(n), 0.85, 0.22, 0.78, 0.24)
         }
         _ => return (0, Transform::IDENTITY),
     };
-    let tr = Transform::from_xyz(side * (0.22 + 0.68 * u), y0 + vy * u - 1.35 * u * u, z0 + dz * u)
+    let tr = Transform::from_xyz(side * (0.16 + 0.52 * u), y0 + vy * u - 1.35 * u * u, z0 + dz * u)
         .with_rotation(Quat::from_rotation_z(side * u * 4.5) * Quat::from_rotation_x(u * 3.0))
-        .with_scale(Vec3::splat((1.10 - 0.75 * u * u).max(0.2)));
+        .with_scale(Vec3::splat((0.64 - 0.42 * u * u).max(0.14)));
     (kind, tr)
 }
 

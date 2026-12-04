@@ -18,6 +18,7 @@ pub mod colony;
 pub mod dam_preview;
 pub mod dams;
 pub mod deeds;
+pub mod ecology;
 pub mod fields;
 pub mod forestry;
 pub mod gates;
@@ -197,23 +198,26 @@ impl SimState {
             b.pond_aura = aura;
             b.pond_crowd = crowd;
         }
+        { let mut nav = std::mem::replace(&mut self.nav, nav::NavGrid::new(1, 1)); nav.refresh(self); self.nav = nav; }
+        let food_access = stock::food_access(self);
         let land = WorldLand { world: &self.world, depth: &self.water.depth };
-        self.colony.step_with_stores(dt_days, &land, &mut self.buildings, &self.water.depth, &mut self.work.piles, &self.ponds, &slot_jobs).map_err(|_| SimError::InvalidDt(dt_days))?;
+        self.colony.step_with_stores(dt_days, &land, &mut self.buildings, &self.water.depth, &mut self.work.piles, &self.ponds, &slot_jobs, &food_access).map_err(|_| SimError::InvalidDt(dt_days))?;
         names::step(self);
         let terrain = buildings::Terrain { depth: &self.water.depth };
         self.buildings.step(terrain);
         maintenance::step(self, dt_days);
         let day = self.time_days.floor();
         let new_day = day > (self.time_days - dt_days as f64).floor();
-        fields::step(self, dt_days, new_day);
-        let growth = self.water.sky.vegetation_growth(self.time_days - dt_days as f64 * 0.5);
-        self.resources.step(dt_days, growth, &self.fields, &self.water).expect("dt validated above");
+        fields::step(self, dt_days);
+        let habitat = ecology::HabitatMap::new(&self.water, &self.forestry.vegetation);
+        self.resources.step(dt_days, self.time_days, &self.fields, habitat).expect("dt validated above");
         forestry::step(self, dt_days);
         if new_day {
             wetland::seed_water_plants(self);
             wetland::step(self, day as u64);
         }
         { let mut nav = std::mem::replace(&mut self.nav, nav::NavGrid::new(1, 1)); nav.refresh(self); self.nav = nav; }
+        raft_landing::step(self);
         Ok(new_day)
     }
 
@@ -222,7 +226,6 @@ impl SimState {
         lives::step(self);
         dams::step(self);
         canals::step(self);
-        raft_landing::step(self);
         if new_day {
             pond_ai::step(self);
         }

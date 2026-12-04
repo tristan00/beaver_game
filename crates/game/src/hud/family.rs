@@ -219,7 +219,6 @@ pub fn body(c: &Ctx, u: &mut Ui, lodge: BuildingId) {
     let pid = sim::ponds::pond_of_building(s, lodge);
     let pname = sim::ponds::pond_name(s, pid);
     let home = residents(s, lodge);
-    let empty = super::colony::empty_lodges(s);
     u.row(12.0, |r| {
         r.portrait(crate::hud::words::building_icon(sim::buildings::BuildingKind::home()), MUD);
         r.col(5.0, |x| {
@@ -236,14 +235,10 @@ pub fn body(c: &Ctx, u: &mut Ui, lodge: BuildingId) {
             });
         });
         r.spacer();
-        let picking = fam_id.is_some() && c.hud.migrate_pick == fam_id && !empty.is_empty();
-        super::colony::migrate_button(r, fam_id, picking, empty.is_empty());
+        super::colony::lodge_migrate_button(r, s, lodge);
         r.small_button(Some(Icon::Hammer), Some("Costs"), Some(HudAction::OpenWorks(lodge)), Tip::name("View building cost & upkeep history"), Small::Idle);
         r.small_button(Some(Icon::Focus), Some("Locate"), Some(HudAction::GoTo(super::NoticeAt::Building(lodge))), Tip::name("Show lodge on map"), Small::Idle);
     });
-    if let Some(fid) = fam_id && c.hud.migrate_pick == Some(fid) && !empty.is_empty() {
-        super::colony::migrate_chips(u, fid, &empty);
-    }
     u.rule();
     u.row(5.0, |r| {
         let living = format!("Living here · {} / {}", home.len(), sim::colony::LODGE_CAPACITY);

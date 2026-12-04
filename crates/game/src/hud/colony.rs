@@ -1,7 +1,7 @@
 use super::panels::{stage_icon, Ctx};
 use super::ui::*;
 use super::words::*;
-use super::{ColonyTab, HudAction, LedgerView, NoticeAt, Overlay};
+use super::{ColonyTab, HudAction, LedgerView, NoticeAt, Overlay, PondOptions};
 use crate::icons::Icon;
 use bevy::prelude::*;
 use sim::buildings::{BuildingId, Good};
@@ -105,19 +105,6 @@ fn free_dot(r: &mut Ui) {
     r.add(VNode::new(Node { width: Val::Px(7.0), height: Val::Px(7.0), border_radius: BorderRadius::all(Val::Px(3.5)), ..default() })).bg(ACCENT);
 }
 
-fn leader_auto_button(r: &mut Ui, s: &sim::SimState, pid: PondId, icon: Icon, label: &str) {
-    let mgr = sim::ponds::auto_manage(s, pid);
-    let has_l = s.ponds.leaders.contains_key(&pid);
-    let tip = if has_l {
-        Tip::name("Leader auto-manage")
-            .with_value(if mgr { "On" } else { "Off" })
-            .line("Leader assigns jobs, builds stores & lodges, and follows directive", "")
-    } else {
-        Tip::name("Leader auto-manage").line("Appoint a pond leader first", "")
-    };
-    r.small_button(Some(icon), Some(label), has_l.then_some(HudAction::Cmd(sim::Command::SetPondManage { pond: pid, on: !mgr })), tip, if mgr { Small::On } else { Small::Idle });
-}
-
 fn pond_chip(r: &mut Ui, label: &str, on: bool, hc: sim::jobs::Headcount, a: HudAction) {
     let tip = Tip::name(label).line("Working", format!("{}", hc.working)).line("Free", format!("{}", hc.free));
     let v = r.node(Node { padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)), column_gap: Val::Px(5.0), align_items: AlignItems::Center, ..default() }, |x| {
@@ -178,16 +165,15 @@ fn work_tab(c: &Ctx, u: &mut Ui) {
             r.text(format!("· {} young", hc.kits), 11.0, MUTED);
         }
         r.spacer();
-        if pid.dam().is_some() {
-            leader_auto_button(r, s, pid, Icon::Adult, "Leader");
+        if sim::ponds::directive(s, pid) == sim::PondDirective::None {
+            r.small_button(
+                Some(Icon::Jobs),
+                Some("Auto assign"),
+                Some(HudAction::Cmd(sim::Command::SetAutoAssign { pond: pid, on: !auto })),
+                Tip::name("Auto assign").with_value(if auto { "On" } else { "Off" }),
+                if auto { Small::On } else { Small::Idle },
+            );
         }
-        r.small_button(
-            Some(Icon::Jobs),
-            Some("Auto assign"),
-            Some(HudAction::Cmd(sim::Command::SetAutoAssign { pond: pid, on: !auto })),
-            Tip::name("Auto assign").with_value(if auto { "On" } else { "Off" }),
-            if auto { Small::On } else { Small::Idle },
-        );
     });
 
     for row in sim::jobs::jobs_board_pond(s, Some(pid)) {
@@ -199,7 +185,8 @@ fn work_tab(c: &Ctx, u: &mut Ui) {
                 for i in 0..row.slots.min(6) {
                     match row.beavers.get(i).and_then(|id| s.colony.beaver(*id)) {
                         Some(b) => {
-                            t.token(Icon::Beaver, 17.0, None).action(HudAction::GoTo(NoticeAt::Beaver(b.id))).peek(b.id).tip(Tip::titled(Some((stage_icon(b.stage), INK)), full_name(s, b.id, &b.name)));
+                            let tip = Tip::titled(Some((stage_icon(b.stage), INK)), full_name(s, b.id, &b.name));
+                            t.token(Icon::Beaver, 17.0, None).action(HudAction::GoTo(NoticeAt::Beaver(b.id))).peek(b.id).tip(tip);
                         }
                         None if i < row.filled => {
                             t.token(Icon::Beaver, 17.0, None);
@@ -235,6 +222,19 @@ fn work_tab(c: &Ctx, u: &mut Ui) {
     }
 }
 
+fn directive_choices() -> impl Iterator<Item = (sim::PondDirective, &'static str, Option<Icon>, String)> {
+    std::iter::once((sim::PondDirective::None, "No directive", None, "Keep assignments under your control".into()))
+        .chain(sim::content::content().directives.iter().map(|row| {
+            let weights = sim::jobs::Job::by_priority().into_iter()
+                .map(|job| format!("{} x{}", job.name(), row.jobs[&job])).collect::<Vec<_>>().join(", ");
+            (sim::PondDirective::from_config(row), row.name.as_str(), row.good.map(good_icon).or(Some(Icon::Jobs)), weights)
+        }))
+}
+
+fn pond_column(r: &mut Ui, label: impl Into<String>, width: f32, color: Color) {
+    r.text(label.into(), 11.0, color).style(|n| { n.width = Val::Px(width); n.flex_shrink = 0.0; });
+}
+
 fn ponds_tab(c: &Ctx, u: &mut Ui) {
     let s = c.s;
     let ponds = sim::ponds::list(s);
@@ -246,46 +246,25 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
         return;
     }
 
-    let goods: Vec<Good> = Good::all().collect();
-    let gw = |g: Good| if g == Good::food() { 88.0 } else { 76.0 };
-    let hdr = u.row(8.0, |r| {
-        r.text("Pond", 11.0, MUTED).style(|n| n.width = Val::Px(156.0));
-        for &g in &goods {
-            r.row(4.0, |x| {
-                x.icon(good_icon(g), 13.0, good_color(g));
-                x.text(g.name(), 11.0, MUTED);
-            }).style(|n| n.width = Val::Px(gw(g)));
+    let choices: Vec<_> = directive_choices().collect();
+    u.row(8.0, |r| {
+        for (label, width) in [("Pond", 170.0), ("Pop / Cap", 100.0), ("Leader", 145.0), ("Directive", 125.0)] {
+            pond_column(r, label, width, MUTED);
         }
-        r.text("Pop / Cap", 11.0, MUTED).style(|n| n.width = Val::Px(116.0));
-    });
-    hdr.style(|n| n.padding = UiRect::axes(Val::Px(6.0), Val::Px(2.0)));
+    }).style(|n| n.padding = UiRect::axes(Val::Px(6.0), Val::Px(2.0)));
     u.rule();
-
     for p in &ponds {
         let on = p.id == c.hud.selected_pond;
-        let ccol = if p.crowding >= sim::ponds::OVERCROWD_URGENT { BAD } else if p.crowding >= sim::ponds::OVERCROWD_WARN { WARN } else { GOOD };
-        let pop_str = if p.crowding >= sim::ponds::OVERCROWD_WARN {
-            format!("{}/{:.0} (+{:.0}%)", p.population, p.capacity, p.crowding * 100.0)
-        } else {
-            format!("{}/{:.0}", p.population, p.capacity)
-        };
+        let leader = p.leader.and_then(|id| s.colony.beaver(id)).map_or("—", |b| b.name.as_str());
+        let dir = sim::ponds::directive(s, p.id);
+        let label = choices.iter().find(|(d, _, _, _)| *d == dir).map_or("—", |(_, label, _, _)| *label);
+        let name = if p.settled && p.population > 0 { p.name.clone() } else { format!("{} · Unsettled", p.name) };
         let row = u.row(8.0, |r| {
-            let icon_col = if on { ACCENT } else if p.settled { WATER } else { MUTED };
-            let name_col = if on { ACCENT } else if p.settled { INK } else { MUTED };
-            r.row(6.0, |x| {
-                x.icon(Icon::Pond, 14.0, icon_col);
-                x.bold(p.name.clone(), 12.0, name_col);
-                if !p.settled {
-                    x.text("unsettled", 10.0, MUTED);
-                }
-            }).style(|n| n.width = Val::Px(156.0));
-            for &g in &goods {
-                let (have, cap) = sim::ponds::pond_stock(s, p.id, g);
-                let col = if g == Good::food() && p.population > 0 && have < 0.5 { BAD } else if have < 0.5 && cap < 0.5 { MUTED } else { INK };
-                let qty = if cap < 0.5 { format!("{}", have.round() as i64) } else { format!("{}/{}", have.round() as i64, cap.round() as i64) };
-                r.bold(qty, 11.0, col).style(|n| n.width = Val::Px(gw(g))).tip(super::panels::pond_good_tip(s, p.id, g));
-            }
-            r.bold(pop_str, 11.0, ccol).style(|n| n.width = Val::Px(116.0));
+            pond_column(r, name, 170.0, if on { ACCENT } else { INK });
+            pond_column(r, format!("{} / {:.0}", p.population, p.capacity), 100.0,
+                if p.crowding >= sim::ponds::OVERCROWD_WARN { WARN } else { INK });
+            pond_column(r, leader, 145.0, INK);
+            pond_column(r, label, 125.0, if dir == sim::PondDirective::None { MUTED } else { ACCENT });
             r.spacer();
             r.pebble(Icon::Focus, 10.0, HudAction::GoTo(NoticeAt::Pond(p.id)), Peb::Idle).tip(Tip::name("Focus pond"));
         });
@@ -308,22 +287,39 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
         r.text(format!("{} water cells", pond.water_cells), 11.0, MUTED);
     });
 
-    u.row(12.0, |r| {
-        for g in Good::all() {
-            let (have, cap) = sim::ponds::pond_stock(s, pid, g);
-            if !super::panels::staple(g) && have < 0.5 && cap < 0.5 { continue; }
-            let net = s.ledger.pond_net_per_day(pid, g);
-            let ncol = if net > 0.05 { GOOD } else if net < -0.05 { BAD } else { MUTED };
-            r.row(4.0, |x| {
-                x.icon(good_icon(g), 14.0, good_color(g));
-                let qty = if cap < 0.5 { format!("{}", have.round() as i64) } else { format!("{}/{}", have.round() as i64, cap.round() as i64) };
-                x.bold(qty, 12.0, INK);
-                if s.ledger.has_data() && net.abs() > 0.05 {
-                    x.text(format!("{}/d", signed(net)), 11.0, ncol);
-                }
-            }).tip(super::panels::pond_good_tip(s, pid, g));
+    let dir = sim::ponds::directive(s, pid);
+    let active = dir != sim::PondDirective::None;
+    u.row(8.0, |r| {
+        pond_column(r, "Stock", 125.0, MUTED);
+        pond_column(r, "Usable / Cap", 100.0, MUTED);
+        pond_column(r, "Net / day", 85.0, MUTED);
+        if active {
+            pond_column(r, "Raft reserve", 105.0, MUTED);
+            pond_column(r, "Route requests", 105.0, MUTED);
         }
-    }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(4.0); });
+    });
+    for g in Good::all() {
+        let (have, cap) = sim::ponds::pond_stock(s, pid, g);
+        let target = if active { sim::jobs::reserve_target(s, pid, g) } else { 0.0 };
+        let exports = if active { sim::stock::export_demand(s, pid, g) } else { 0.0 };
+        if !super::panels::staple(g) && have < 0.5 && cap < 0.5 && target < 0.5 && exports < 0.5 { continue; }
+        let net = s.ledger.pond_net_per_day(pid, g);
+        u.row(8.0, |r| {
+            r.row(5.0, |x| {
+                x.icon(good_icon(g), 13.0, good_color(g));
+                x.text(g.name(), 11.0, INK);
+            }).style(|n| n.width = Val::Px(125.0));
+            pond_column(r, format!("{have:.0} / {cap:.0}"), 100.0, INK);
+            pond_column(r, if s.ledger.has_data() { signed(net) } else { "—".into() }, 85.0, MUTED);
+            if active {
+                let goal = if g == Good::food() {
+                    format!("{:.0} / {:.0} days", sim::jobs::food_reserve_days(s, pid), sim::jobs::food_target_days(s, pid))
+                } else if target > 0.0 { format!("{target:.1}") } else { "—".into() };
+                pond_column(r, goal, 105.0, INK);
+                pond_column(r, if exports > 0.0 { format!("{exports:.1}") } else { "—".into() }, 105.0, MUTED);
+            }
+        }).tip(super::panels::pond_good_tip(s, pid, g));
+    }
 
     let linked: Vec<sim::ponds::PondId> = {
         let mut v: Vec<_> = sim::raft_landing::connected_routes(s).into_iter()
@@ -349,57 +345,57 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
     }
 
     u.rule();
-    let leader = pond.leader.and_then(|id| s.colony.beaver(id));
-    let dir = sim::ponds::directive(s, pid);
+    let blocker = sim::ponds::directive_blocker(s, pid);
+    let show_directives = c.hud.pond_options == Some((pid, PondOptions::Directive));
+    let show_leaders = c.hud.pond_options == Some((pid, PondOptions::Leader));
     u.row(6.0, |r| {
-        r.icon(Icon::Adult, 14.0, ACCENT);
-        r.text("Leader:", 12.0, MUTED);
-        match leader {
-            Some(lb) => {
-                r.bold(full_name(s, lb.id, &lb.name), 12.0, INK).action(HudAction::GoTo(NoticeAt::Beaver(lb.id))).tip(Tip::name("Select leader"));
-                r.text(aura_summary(sim::traits::leader_aura(lb)), 11.0, GOOD);
-            }
-            None => { r.text("None", 12.0, MUTED); }
-        }
+        pond_column(r, "Directive", 125.0, MUTED);
+        r.text(choices.iter().find(|(d, _, _, _)| *d == dir).map_or("No directive", |(_, label, _, _)| *label), 12.0, INK);
         r.spacer();
-        leader_auto_button(r, s, pid, Icon::Jobs, "Leader auto");
-    }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(2.0); });
-
-    u.row(5.0, |r| {
-        use sim::PondDirective as D;
-        r.text("Directive:", 11.0, MUTED);
-        let food = Good::food();
-        let cur_supply = match dir { D::Supply(g) => g, _ => food };
-        for (lbl, d, desc) in [
-            ("Balanced", D::Balanced, "Keep food, wood, mud, and upkeep steady"),
-            ("Grow", D::Grow, "Prioritize food surplus, lodges, and pairing"),
-            ("Supply", D::Supply(cur_supply), "Specialize on one good and export via rafts"),
-            ("Projects", D::Projects, "Focus builders, mud diggers, fellers, and haulers on works"),
-        ] {
-            let on = std::mem::discriminant(&dir) == std::mem::discriminant(&d);
-            r.small_button(
-                None,
-                Some(lbl),
-                Some(HudAction::Cmd(sim::Command::SetPondDirective { pond: pid, directive: d })),
-                Tip::name(lbl).line(desc, ""),
-                if on { Small::On } else { Small::Idle },
-            );
-        }
-        if let D::Supply(sel_g) = dir {
-            r.text("·", 11.0, MUTED);
-            for g in Good::all() {
-                let on = g == sel_g;
-                r.small_button(
-                    Some(good_icon(g)),
-                    Some(g.name()),
-                    Some(HudAction::Cmd(sim::Command::SetPondDirective { pond: pid, directive: D::Supply(g) })),
-                    Tip::name(format!("Supply {}", g.name())).line("Focus workers on this good and balance exports", ""),
-                    if on { Small::On } else { Small::Idle },
-                );
+        r.small_button(None, Some(if show_directives { "Close" } else { "Change directive" }),
+            Some(HudAction::TogglePondOptions(pid, PondOptions::Directive)), Tip::name("Choose a pond directive"),
+            if show_directives { Small::On } else { Small::Idle });
+    });
+    if show_directives {
+        if let Some(reason) = blocker { u.text(reason, 11.0, MUTED); }
+        u.row(5.0, |r| {
+            for (d, label, icon, desc) in choices {
+                let enabled = d == sim::PondDirective::None || blocker.is_none();
+                let action = enabled.then_some(HudAction::Cmd(sim::Command::SetPondDirective { pond: pid, directive: d }));
+                r.small_button(icon, Some(label), action, Tip::name(label).line(desc, ""),
+                    if dir == d { Small::On } else { Small::Idle });
             }
-        }
-    }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(3.0); });
+        }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(4.0); });
+    }
 
+    if active && show_directives {
+        u.row(8.0, |r| {
+            pond_column(r, "Role", 125.0, MUTED);
+            pond_column(r, "Assigned", 100.0, MUTED);
+            pond_column(r, "Target", 85.0, MUTED);
+        });
+        for job in sim::jobs::staffing_plan(s, pid).into_iter().filter(|job| job.target > 0 || job.current > 0) {
+            u.row(8.0, |r| {
+                r.row(5.0, |x| {
+                    x.icon(job_icon(job.role), 13.0, MUTED);
+                    x.text(job.role.name(), 11.0, INK);
+                }).style(|n| n.width = Val::Px(125.0));
+                pond_column(r, job.current.to_string(), 100.0, INK);
+                pond_column(r, job.target.to_string(), 85.0, MUTED);
+            }).tip(Tip::name(job.role.name()).line("Weight", job.weight.to_string()));
+        }
+    }
+    u.rule();
+
+    u.row(6.0, |r| {
+        pond_column(r, "Leader", 125.0, MUTED);
+        r.text(pond.leader.and_then(|id| s.colony.beaver(id)).map_or("No leader", |b| b.name.as_str()), 12.0, INK);
+        r.spacer();
+        r.small_button(None, Some(if show_leaders { "Close" } else { "Change leader" }),
+            Some(HudAction::TogglePondOptions(pid, PondOptions::Leader)), Tip::name("Choose a pond leader"),
+            if show_leaders { Small::On } else { Small::Idle });
+    });
+    if !show_leaders { return; }
     let mut adults: Vec<&sim::colony::Beaver> = s.colony.beavers.iter()
         .filter(|b| b.stage == Stage::Adult && sim::ponds::pond_of_beaver(s, b.id) == pid).collect();
     if !adults.is_empty() {
@@ -453,6 +449,28 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
 
 fn families_tab(c: &Ctx, u: &mut Ui) {
     let s = c.s;
+    if let Some(lodge) = c.hud.migrate_lodge {
+        let pond = sim::ponds::pond_of_building(s, lodge);
+        u.bold(format!("Move a family into this lodge · {}", sim::ponds::pond_label(s, pond)), 14.0, INK);
+        u.rule();
+        if !s.buildings.building(lodge).is_some_and(|b| b.is_home_ready()) {
+            u.text("This lodge is not ready.", 12.0, MUTED);
+        } else if s.colony.beavers.iter().any(|b| b.lodge == Some(lodge)) {
+            u.text("This lodge is occupied.", 12.0, MUTED);
+        } else {
+            for f in &s.colony.families {
+                let members: Vec<_> = s.colony.beavers.iter().filter(|b| b.family == f.id).collect();
+                let Some(first) = members.first() else { continue };
+                u.row(8.0, |r| {
+                    r.small_button(Some(Icon::Home), Some(&f.name),
+                        Some(HudAction::Cmd(sim::Command::MigrateFamily { family: f.id, lodge })),
+                        Tip::name("Move this family into the selected lodge"), Small::Idle);
+                    r.text(format!("{} beavers · {}", members.len(), sim::ponds::pond_label(s, sim::ponds::pond_of_beaver(s, first.id))), 11.0, MUTED);
+                });
+            }
+        }
+        return;
+    }
     let pending = s.society.pending();
     if !pending.is_empty() {
         for req in pending {
@@ -516,12 +534,27 @@ pub(super) fn migrate_button(r: &mut Ui, fid: Option<sim::colony::FamilyId>, pic
 }
 
 pub(super) fn migrate_chips(u: &mut Ui, fid: sim::colony::FamilyId, empty: &[(BuildingId, PondId, String)]) {
+    let mut ponds = std::collections::BTreeMap::new();
+    for (lid, pid, label) in empty {
+        let entry = ponds.entry(*pid).or_insert((*lid, label));
+        if *lid < entry.0 { *entry = (*lid, label); }
+    }
     u.row(4.0, |r| {
         r.text("Migrate to:", 11.0, MUTED);
-        for (lid, _, label) in empty {
-            r.small_button(Some(Icon::Home), Some(label), Some(HudAction::Cmd(sim::Command::MigrateFamily { family: fid, lodge: *lid })), Tip::name("Migrate here"), Small::On);
+        for (pid, (lid, label)) in ponds {
+            r.small_button(Some(Icon::Pond), Some(if pid == PondId::NONE { "No pond" } else { label }),
+                Some(HudAction::Cmd(sim::Command::MigrateFamily { family: fid, lodge: lid })),
+                Tip::name("Migrate to this pond").line("Lodge", "Automatically choose an empty lodge"), Small::On);
         }
     }).style(|n| { n.flex_wrap = FlexWrap::Wrap; n.row_gap = Val::Px(4.0); });
+}
+
+pub(super) fn lodge_migrate_button(r: &mut Ui, s: &sim::SimState, lodge: BuildingId) {
+    let ready = s.buildings.building(lodge).is_some_and(|b| b.is_home_ready());
+    let empty = !s.colony.beavers.iter().any(|b| b.lodge == Some(lodge));
+    let tip = Tip::name("Migrate a family here").line(
+        if !ready { "Lodge is not ready" } else if !empty { "Lodge is occupied" } else { "Choose a family for this lodge" }, "");
+    r.small_button(Some(Icon::Walk), Some("Migrate"), (ready && empty).then_some(HudAction::MigrateInto(lodge)), tip, Small::Idle);
 }
 
 fn family_block(c: &Ctx, u: &mut Ui, f: &sim::colony::Family, empty: &[(BuildingId, PondId, String)]) {

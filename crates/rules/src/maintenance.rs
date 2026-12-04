@@ -155,7 +155,7 @@ pub fn cancel(s: &mut SimState, id: BuildingId) -> Result<Vec<Amount>, SimError>
     }
     let delivered = s.work.place(id).and_then(|p| p.site.as_ref()).map(|p| p.delivered.clone()).unwrap_or_default();
     let pos = s.buildings.building(id).map_or((0, 0), |b| b.pos);
-    let refunds = delivered.into_iter().map(|(g, a)| (g, s.refund_or_drop(pos, g, a))).collect();
+    let refunds = delivered.into_iter().map(|(g, a)| (g, crate::supply::refund(s, crate::supply::Spot::building(id), pos, g, a))).collect();
     s.work.clear_site(id);
     s.release_beavers(id);
     Ok(refunds)

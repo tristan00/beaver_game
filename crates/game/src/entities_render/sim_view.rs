@@ -171,6 +171,39 @@ pub fn load_of(ag: &Agent) -> Option<(Good, f32)> {
     if matches!(ag.task, Task::Raft { .. }) { None } else { ag.load.map(|l| (l.good, l.amount)) }
 }
 
+pub fn work_target(sim: &SimState, ag: &Agent) -> Option<(Vec2, f32)> {
+    let at_cell = |c: (usize, usize)| cell_xz(sim, (c.0 as f32 + 0.5, c.1 as f32 + 0.5));
+    let building = |id| sim.buildings.building(id).map(|b| {
+        let (w, h) = b.kind.spec().footprint;
+        let center = cell_xz(sim, (b.pos.0 as f32 + w as f32 * 0.5, b.pos.1 as f32 + h as f32 * 0.5));
+        (center, (w.min(h) as f32 * 0.45 + 0.42).min(1.6))
+    });
+    match &ag.task {
+        Task::Collect { target: sim::agents::CollectTarget::Resource(target), .. } => {
+            sim.resources.get(*target).map(|r| {
+                let mut c = (r.cell.0 as f32 + 0.5, r.cell.1 as f32 + 0.5);
+                if r.kind.is_felled() && r.has_yield() {
+                    let yaw = super::sim_sync::tree_yaw(r.cell);
+                    c.0 += yaw.cos() * 0.45;
+                    c.1 -= yaw.sin() * 0.45;
+                }
+                let standoff = if r.kind.is_tree() { 0.58 } else if r.kind.is_felled() { 0.50 } else { 0.42 };
+                (cell_xz(sim, c), standoff)
+            })
+        }
+        Task::Collect { target: sim::agents::CollectTarget::Strata(cell, _), .. } => Some((at_cell(*cell), 0.46)),
+        Task::Work { cell: Some(c), .. } => Some((at_cell(*c), 0.52)),
+        Task::Work { site, .. } => building(*site),
+        Task::Farm { seedbed, job, .. } => match job {
+            sim::agents::FarmJob::Plant { cell, from: None, .. } | sim::agents::FarmJob::Tend { cell, .. } => Some((at_cell(*cell), 0.44)),
+            sim::agents::FarmJob::Gather { target, .. } => sim.resources.get(*target).map(|r| (at_cell(r.cell), 0.42)),
+            sim::agents::FarmJob::Deposit { .. } => building(*seedbed),
+            sim::agents::FarmJob::Plant { from: Some(sb), .. } => building(*sb),
+        },
+        _ => None,
+    }
+}
+
 pub fn facing_of(sim: &SimState, ag: &Agent) -> Option<f32> {
     let here = (ag.cell.0 as f32 + 0.5, ag.cell.1 as f32 + 0.5);
     let toward = |c: (f32, f32)| {
