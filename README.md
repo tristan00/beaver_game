@@ -1,6 +1,6 @@
 # Beaver Colony
 
-A beaver colony builder and river simulation. Dam streams, flood valleys into ponds, dig canals and locks, manage timber and food through the seasons, and keep your families safe from wolves.
+A beaver colony builder and river simulation. Dam streams, flood valleys into ponds, dig canals and locks, manage timber and food through the seasons, and keep your families safe from predators.
 
 ## How to Play
 
@@ -112,7 +112,7 @@ Each directive lists building weights, `maximum` (0 means unlimited), and `disab
 | **Planter** | Unlimited once a Seedbed is built | None | Gathers wild slips and seeds into Seedbeds, mixes mud into soil, plants chosen species in Fields, and weeds and tends them. |
 | **Hauler** | 1 per Haul mound | Haul mound | Moves goods between stores and balances store levels within a pond. |
 | **Rafter** | 2 per Raft landing | Raft landing | Sails log rafts to supply shortages across established routes, canals, and locks. |
-| **Sentry** | 1 per Lookout | Lookout | Watches for wolves at extended range and slaps tail to warn nearby beavers. |
+| **Sentry** | 1 per Lookout | Lookout | Watches for predators at extended range and slaps tail to warn nearby beavers. |
 | **Pebbler** | 1 per Pebble heap | Pebble heap | Collects river pebbles for pebble-facing dams, dug ponds, and buildings; pauses when ground freezes. |
 
 ---
@@ -132,7 +132,7 @@ Each directive lists building weights, `maximum` (0 means unlimited), and `disab
 | **Seedbed** | 3×3 on water | 14 Sticks, 6 Mud | Lodge | 60 Seeds | — | Stores seeds and slips for Fields and enables Planters in the pond. |
 | **Field** | Freeform box, 4–80 cells | Planting labour | Seedbed | — | Open to Planters | Designates a plot for growing and tending a chosen tree or food-plant species where local water, soil, and climate support growth. Mud mixed into the soil and regular tending improve growth on suitable cells. |
 | **Haul mound** | 2×2 on water | 10 Sticks, 3 Mud | Stick pile | — | 1 Hauler | Coordinates haulers to move and balance goods between stores within a pond. |
-| **Lookout** | 2×2 on water | 12 Sticks, 2 Mud | Lodge | — | 1 Sentry | Watch post where a Sentry spots wolves from far away and warns nearby beavers. |
+| **Lookout** | 2×2 on water | 12 Sticks, 2 Mud | Lodge | — | 1 Sentry | Watch post where a Sentry spots predators from far away and warns nearby beavers. |
 | **Raft landing** | 3×3 on water | 22 Sticks, 6 Mud | Haul mound | 120 of each good, 1 Raft | 1 Rafter | Launches a log raft so a Rafter can carry bulk loads across deep connected water and locks. |
 
 ### Waterworks Upgrades
@@ -190,13 +190,19 @@ Water plants grow in ponds and slow shallows, and become inaccessible when water
 
 ## Animals
 
-| Animal | Role | Max on Map | Diet / Target | Behavior & Colony Interaction |
-| --- | --- | --- | --- | --- |
-| **Beaver** | Colonist | Unlimited | Food plants, water plants, tree bark | Your colonists. Live in family lodges, swim fast in water, flee wolves to water, and work assigned roles. |
-| **Rabbit** | Wildlife | 36 | Food plants, seedlings, ground food piles | Grazes near the valley edges, bolts from both beavers and wolves, and is hunted by wolves. |
-| **Deer** | Wildlife | 15 | Food plants, seedlings | Grazes across the valley; unafraid of beavers, flees wolves, and is hunted by wolves. |
-| **Bird** | Wildlife | 10 | Food plants, ground food piles | Roams and pecks at plants and dropped food; flies away from beavers and wolves. |
-| **Wolf** | Predator | 3 | Beavers on land, rabbits, deer | Hunts on land and never enters water. Beavers spotted far from water are at risk; Sentries at Lookouts spot wolves early and warn nearby beavers. |
+The four maps have regional rosters totaling 18 species. See [Regional animals](docs/animals.md) for habitats, seasonal visitors, save compatibility, and the distinction between runtime models and the asset library.
+
+| Animal group | Target on a 512 × 512 map | Colony interaction |
+| --- | --- | --- |
+| Beavers | Colony population | Families, work, swimming, and shelter. |
+| Deer / moose | 4 per deer species / 2 moose | Browse plants and seedlings; can eat exposed food. |
+| Hares | 8 per species | Browse plants and seedlings, raid exposed food, and flee nearby beavers and predators. |
+| Birds | 5 per species | Species-specific feeding; robins and Canada jays can raid exposed food. |
+| Gray wolf | Limit 3 | Prefers exposed beavers; also hunts deer and hares. |
+| Eastern coyote | Limit 2 | Prefers hares; also hunts exposed beavers. |
+| Eurasian lynx | Limit 1 | Prefers roe deer and hares; short, close-range pursuits can also target exposed beavers. |
+
+Wildlife targets scale with map area and available habitat. Only the regional predator species visits a map. Water refuges and staffed lookouts protect exposed workers. Predator profiles are data in `crates/world/content/predators.toml`.
 
 ### Diagnostic logs
 
@@ -209,3 +215,13 @@ Building records include construction and upgrade materials/progress, pause and 
 Files roll at 64 MiB and the latest eight files are retained. Buffers flush every real second, after commands, and at orderly shutdown. Logging failures appear in-game. Logging starts with this build; it cannot reconstruct actions that happened before logging was enabled.
 
 Pending facing or reinforcement upgrades no longer prevent routine repair. Repairs leave the upgrade queued and preserve its delivered materials and progress.
+
+## Headless inspection
+
+Build `beaver_headless` with `cargo build -p sim --bin beaver_headless --locked` to control the simulation through newline-delimited JSON without a window or desktop input. It supports ordinary gameplay commands, bounded stepping, state inspection, save/load, and diagnostics.
+
+For offscreen gameplay and HUD images, build the game and run `beaver_colony --scene-capture DIRECTORY --load FILE`. See [the headless API guide](docs/headless-api.md) for requests, examples, limits, and capture options.
+
+## Behavior checks
+
+Run `python tools/check.py` from the repository root. It builds all workspace test targets, then runs tests individually and serially with a five-second limit per test. CI, the GitHub release workflow, and `tools/release.ps1` require this gate before distributing a build. Local release records also record that behavior tests passed.

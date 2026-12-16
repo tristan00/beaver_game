@@ -20,7 +20,7 @@ impl Plugin for WaterRenderPlugin {
         app.add_plugins(MaterialPlugin::<WaterMaterial>::default())
             .init_resource::<WaterChunks>()
             .init_resource::<WaterfallRender>()
-            .add_systems(Startup, setup_water)
+            .add_systems(Startup, setup_water.after(crate::terrain_render::spawn_terrain))
             .add_systems(Update, (update_water_chunks, update_waterfalls, update_water_style, hide_water_under_lens));
     }
 }
@@ -41,6 +41,14 @@ pub struct WaterStyle {
     pub sky: Vec4,
     #[uniform(100)]
     pub look: Vec4,
+    #[uniform(100)]
+    pub map_info: Vec4,
+    #[texture(101)]
+    #[sampler(102)]
+    pub ground_tex: Handle<Image>,
+    #[texture(103)]
+    #[sampler(104)]
+    pub strata_tex: Handle<Image>,
 }
 
 impl MaterialExtension for WaterStyle {
@@ -74,7 +82,7 @@ struct WaterfallRender {
     timer: f32,
 }
 
-fn style_for(p: &Palette, flow_t: f32, overcast: f32) -> WaterStyle {
+fn style_for(p: &Palette, flow_t: f32, overcast: f32, map_dims: (usize, usize), gt: &GroundTextures) -> WaterStyle {
     let sky = crate::palette::mix(p.sky, [0.62, 0.66, 0.71], 0.58 * overcast);
     let to_v4 = |c: [f32; 3], w: f32| {
         let l = lin(c, w);
@@ -87,6 +95,9 @@ fn style_for(p: &Palette, flow_t: f32, overcast: f32) -> WaterStyle {
         ice: to_v4(p.ice, 1.0),
         sky: to_v4(sky, 0.0),
         look: Vec4::new(WATER_DEEP_M, WATER_FILM_ALPHA, WATER_DEEP_ALPHA, flow_t),
+        map_info: Vec4::new(map_dims.0 as f32 * CELL_SIZE, map_dims.1 as f32 * CELL_SIZE, 0.0, 0.0),
+        ground_tex: gt.ground.clone(),
+        strata_tex: gt.strata.clone(),
     }
 }
 
@@ -112,24 +123,34 @@ pub fn water_sheet(corners: [Vec3; 4], depth: f32, ice: f32) -> Mesh {
         .with_inserted_indices(Indices::U32((0..n as u32).collect()))
 }
 
-fn setup_water(mut commands: Commands, sim: Res<Sim>, season: Res<Season>, mut water: ResMut<WaterChunks>, mut materials: ResMut<Assets<WaterMaterial>>) {
+fn setup_water(
+    mut commands: Commands,
+    sim: Res<Sim>,
+    season: Res<Season>,
+    gt: Res<GroundTextures>,
+    mut water: ResMut<WaterChunks>,
+    mut materials: ResMut<Assets<WaterMaterial>>,
+) {
+    let dims = (sim.0.height.width(), sim.0.height.height());
     water.material = materials.add(WaterMaterial {
         base: StandardMaterial { base_color: Color::WHITE, alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.3, reflectance: 0.06, cull_mode: None, ..default() },
-        extension: style_for(&Palette::at(season.phase), 0.0, 0.0),
+        extension: style_for(&Palette::at(season.phase), 0.0, 0.0, dims, &gt),
     });
     commands.insert_resource(SharedWater(water.material.clone()));
     let (cols, rows) = chunk_dims(&sim.0);
     water.slots = (0..cols * rows).map(|_| WSlot::default()).collect();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_water_style(
     sim: Res<Sim>,
     time: Res<Time>,
     clock: Option<Res<crate::sim_driver::SimClock>>,
     season: Res<Season>,
+    gt: Res<GroundTextures>,
     water: Res<WaterChunks>,
     mut materials: ResMut<Assets<WaterMaterial>>,
-    mut last: Local<Option<(u32, u32)>>,
+    mut last: Local<Option<(u32, u32, usize, usize)>>,
     mut smooth_overcast: Local<Option<f32>>,
     mut flow_t: Local<f32>,
 ) {
@@ -146,13 +167,15 @@ fn update_water_style(
     *smooth_overcast = Some(overcast);
     let bucket = season.bucket();
     let overcast_q = (overcast * 256.0) as u32;
-    if paused && *last == Some((bucket, overcast_q)) {
+    let dims = (sim.0.height.width(), sim.0.height.height());
+    let key = (bucket, overcast_q, dims.0, dims.1);
+    if paused && *last == Some(key) {
         return;
     }
     if let Some(mut m) = materials.get_mut(&water.material) {
-        if *last != Some((bucket, overcast_q)) {
-            *last = Some((bucket, overcast_q));
-            m.extension = style_for(&Palette::at(season.phase), *flow_t, overcast);
+        if *last != Some(key) {
+            *last = Some(key);
+            m.extension = style_for(&Palette::at(season.phase), *flow_t, overcast, dims, &gt);
         } else if !paused {
             m.extension.look.w = *flow_t;
         }
@@ -222,6 +245,21 @@ const DIAG_LEVEL_M: f32 = 0.6;
 
 use crate::seasonal::smooth as smooth_step;
 const SURFACE_LIFT: f32 = 0.01;
+const PUDDLE_SURFACE_MIN_M: f32 = 0.035;
+
+fn water_surface_shown(s: &SimState, x: i32, y: i32) -> bool {
+    let (w, h) = (s.height.width() as i32, s.height.height() as i32);
+    let (cx, cy) = (x.clamp(0, w - 1) as usize, y.clamp(0, h - 1) as usize);
+    let i = cy * s.height.width() + cx;
+    if s.water.ice.as_slice()[i] > sim::water::SHOW_MIN_M {
+        return true;
+    }
+    if !s.water.shown(x, y) {
+        return false;
+    }
+    let persistent = cell_flow_wear(s, i) >= 0.15 || cell_flood_maturity(s, i) >= 0.08;
+    persistent || s.water.depth.as_slice()[i] >= PUDDLE_SURFACE_MIN_M
+}
 
 fn vertex_water(s: &SimState, x: i32, y: i32, step: i32) -> Option<(f32, [f32; 2], f32, f32)> {
     let n = s.height.width() as i32;
@@ -231,14 +269,14 @@ fn vertex_water(s: &SimState, x: i32, y: i32, step: i32) -> Option<(f32, [f32; 2
         for bx in 0..step {
             let (cx, cy) = ((x + bx).clamp(0, n - 1), (y + by).clamp(0, n - 1));
             let h = at(&s.water.depth, cx, cy);
-            if !s.water.shown(cx, cy) {
+            if !water_surface_shown(s, cx, cy) {
                 continue;
             }
             let (u, v) = s.water.velocity.get(cx as usize, cy as usize).copied().unwrap_or((0.0, 0.0));
             let speed = (u * u + v * v).sqrt();
-            let froude = speed / (9.81 * h).sqrt();
+            let froude = speed / (9.81 * h.max(1e-5)).sqrt();
             white = white.max(smooth_step(0.55, 1.0, froude) * smooth_step(0.2, 0.8, speed));
-            level += at(&s.height, cx, cy) + at(&s.water.dam_height, cx, cy) + h;
+            level += at(&s.height, cx, cy) + at(&s.water.dam_height, cx, cy) + s.water.surface_depth(cx as usize, cy as usize);
             vx += u;
             vy += v;
             ice += (at(&s.water.ice, cx, cy) / sim::tuning::water::ICE_COVER_M).min(1.0);
@@ -326,7 +364,7 @@ impl WaterField {
                 if let Some(c) = cells[(j * n + i) as usize].as_mut() { c.1 = [sum[0] / k, sum[1] / k]; }
             }
         }
-        let shown = Field::new(cx, cy, |x, y| s.water.shown(x, y) as i32 as f32);
+        let shown = Field::new(cx, cy, |x, y| water_surface_shown(s, x, y) as i32 as f32);
         let wet = blur_field(&shown, cx, cy);
         WaterField { x0, y0, n, cells, wet }
     }
@@ -560,7 +598,7 @@ fn update_water_chunks(
     mut first: Local<bool>,
     mut cursor: Local<usize>,
     mut backlog: ResMut<MeshBacklog>,
-    mut settled: Local<Option<[(u64, u64); 9]>>,
+    mut settled: Local<Option<[(u64, u64); 10]>>,
     mut settled_fog: Local<Option<u64>>,
 ) {
     backlog.water = true;
@@ -819,5 +857,30 @@ fn update_waterfalls(
             wf.entity = None;
         }
         (None, None) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thin_rain_film_suppresses_water_surface_while_deeper_puddle_and_channel_show() {
+        let mut s = crate::terrain_render::test_flat_sim(32);
+        let i = 16 * 32 + 4;
+        for dy in -1isize..=1 {
+            for dx in -1isize..=1 {
+                let k = (16 + dy) as usize * 32 + (4 + dx) as usize;
+                s.world.river[k] = false;
+                s.water.riverbed[k] = 0.0;
+                s.water.depth[k] = 0.015;
+            }
+        }
+        assert!(!water_surface_shown(&s, 4, 16));
+        s.water.depth[i] = 0.05;
+        assert!(water_surface_shown(&s, 4, 16));
+        s.water.depth[i] = 0.015;
+        s.water.riverbed[i] = 0.5;
+        assert!(water_surface_shown(&s, 4, 16));
     }
 }

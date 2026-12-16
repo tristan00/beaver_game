@@ -18,6 +18,10 @@ struct PlumShadow {
 @group(3) @binding(100) var<uniform> plum_shadow: PlumShadow;
 @group(3) @binding(101) var lens_tex: texture_2d<f32>;
 @group(3) @binding(102) var lens_sampler: sampler;
+@group(3) @binding(103) var ground_tex: texture_2d<f32>;
+@group(3) @binding(104) var ground_sampler: sampler;
+@group(3) @binding(105) var strata_tex: texture_2d<f32>;
+@group(3) @binding(106) var strata_sampler: sampler;
 
 fn sun_visibility(p: ptr<function, bevy_pbr::render::pbr_types::PbrInput>) -> f32 {
     if ((*p).flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) == 0u || view_bindings::lights.n_directional_lights == 0u {
@@ -109,7 +113,16 @@ fn pebbles(p: vec2<f32>) -> vec3<f32> {
     return vec3(sqrt(d1), sqrt(d2) - sqrt(d1), id);
 }
 
-fn river_surface(base: vec3<f32>, p: vec2<f32>, world_y: f32, normal_y: f32, uv0: vec2<f32>, uv1: vec2<f32>) -> vec3<f32> {
+fn river_surface(
+    base: vec3<f32>,
+    p: vec2<f32>,
+    world_y: f32,
+    normal_y: f32,
+    uv0: vec2<f32>,
+    uv1: vec2<f32>,
+    gstate: vec4<f32>,
+    strata: vec4<f32>,
+) -> vec3<f32> {
     let pix = length(fwidth(p));
     let fine_fade = 1.0 - smoothstep(0.05, 0.30, pix);
     let mid_fade = 1.0 - smoothstep(0.18, 0.85, pix);
@@ -132,89 +145,148 @@ fn river_surface(base: vec3<f32>, p: vec2<f32>, world_y: f32, normal_y: f32, uv0
     land *= 1.0 + grass_grain * (1.0 - rock * 0.5) + snow_spark;
     land += vec3(macro_n * 0.028, macro_n * 0.018, -macro_n * 0.016) * meadow;
     if rock > 0.01 {
-        let strata = gnoise(vec2((p.x + p.y) * 0.35, world_y * 2.4)) * 0.6 + n3 * 0.4;
-        let cleft = smoothstep(0.28, 0.68, strata);
+        let strata_r = gnoise(vec2((p.x + p.y) * 0.35, world_y * 2.4)) * 0.6 + n3 * 0.4;
+        let cleft = smoothstep(0.28, 0.68, strata_r);
         land *= mix(1.0, 0.78 + 0.34 * cleft, rock * mid_fade);
     }
 
-    let bed = uv0.x;
-    let shore = uv0.y;
-    let wet = uv1.x;
-    let depth = uv1.y;
-    if bed + shore + wet <= 0.002 {
+    let v_bed = uv0.x;
+    let v_shore = uv0.y;
+    let v_wet = uv1.x;
+    let v_depth = uv1.y;
+    let bank_allow = smoothstep(0.03, 0.35, v_bed + v_shore + v_wet + gstate.b);
+    let wear = clamp(max(v_bed, gstate.r * bank_allow) * (1.0 - rock * 0.72), 0.0, 1.0);
+    let flood = gstate.g;
+    let wet_any = clamp(max(v_wet, gstate.b), 0.0, 1.0);
+    let depth = max(v_depth, gstate.a * 1.54);
+    if wear + v_shore + wet_any + flood <= 0.004 {
         return land;
     }
+
+    let s_gravel = strata.r;
+    let s_sand = strata.g;
+    let s_clay = strata.b;
+    let s_mud = strata.a;
+    let s_bedrock = clamp(1.0 - (s_gravel + s_sand + s_clay + s_mud), 0.0, 1.0);
+    let sw = max(s_bedrock + s_gravel + s_sand + s_clay + s_mud, 1e-4);
+    let w_rock = s_bedrock / sw;
+    let w_gravel = s_gravel / sw;
+    let w_sand = s_sand / sw;
+    let w_clay = s_clay / sw;
+    let w_mud = s_mud / sw;
+
     let bar_n = gnoise(pr * 0.32 + vec2(6.4, 2.9));
     let warp = (bar_n - 0.5) * 0.24 + (n1 - 0.5) * 0.30 + (n2 - 0.5) * 0.14;
     let bank_steep = smoothstep(0.97, 0.84, normal_y);
+    let gravel_bar = smoothstep(0.30, 0.74, bar_n) * (1.0 - bank_steep * 0.72);
 
-    var cobble_h = 0.0;
-    var cobble_id = 0.5;
-    if mid_fade > 0.01 {
-        let pm = pr + vec2(n1 - 0.5, n2 - 0.5) * 0.28;
-        let big = pebbles(pm * 1.25 + vec2(1.9, 4.3));
-        let big_mask = smoothstep(0.03, 0.16, big.y) * smoothstep(0.50, 0.18, big.x);
-        cobble_h = big_mask * 0.55 * mid_fade;
-        cobble_id = big.z;
+    var pebble_h = 0.0;
+    var pebble_id = 0.5;
+    if w_gravel > 0.04 && (wear > 0.04 || v_shore > 0.04) {
+        var cobble_h = 0.0;
+        var cobble_id = 0.5;
+        if mid_fade > 0.01 {
+            let pm = pr + vec2(n1 - 0.5, n2 - 0.5) * 0.28;
+            let big = pebbles(pm * 1.25 + vec2(1.9, 4.3));
+            let big_mask = smoothstep(0.03, 0.16, big.y) * smoothstep(0.50, 0.18, big.x);
+            cobble_h = big_mask * 0.55 * mid_fade;
+            cobble_id = big.z;
+        }
+        pebble_h = cobble_h;
+        pebble_id = cobble_id;
+        if fine_fade > 0.01 {
+            let pw = p + vec2(n1 - 0.5, n2 - 0.5) * 0.20;
+            let cob = pebbles(pw * 2.65);
+            let cob_small = pebbles(pw * 5.2 + vec2(5.7, 2.1));
+            let stone_mask = smoothstep(0.02, 0.14, cob.y) * smoothstep(0.47, 0.15, cob.x);
+            let small_mask = smoothstep(0.02, 0.14, cob_small.y) * smoothstep(0.45, 0.14, cob_small.x);
+            let fine_h = max(stone_mask, small_mask * 0.65) * fine_fade;
+            let fine_id = mix(cob.z, cob_small.z, step(stone_mask, small_mask * 0.65));
+            pebble_h = max(cobble_h * 0.72, fine_h);
+            pebble_id = mix(cobble_id, fine_id, step(cobble_h * 0.72, fine_h));
+        }
     }
-    var pebble_h = cobble_h;
-    var pebble_id = cobble_id;
-    if fine_fade > 0.01 {
-        let pw = p + vec2(n1 - 0.5, n2 - 0.5) * 0.20;
-        let cob = pebbles(pw * 2.65);
-        let cob_small = pebbles(pw * 5.2 + vec2(5.7, 2.1));
-        let stone_mask = smoothstep(0.02, 0.14, cob.y) * smoothstep(0.47, 0.15, cob.x);
-        let small_mask = smoothstep(0.02, 0.14, cob_small.y) * smoothstep(0.45, 0.14, cob_small.x);
-        let fine_h = max(stone_mask, small_mask * 0.65) * fine_fade;
-        let fine_id = mix(cob.z, cob_small.z, step(stone_mask, small_mask * 0.65));
-        pebble_h = max(cobble_h * 0.72, fine_h);
-        pebble_id = mix(cobble_id, fine_id, step(cobble_h * 0.72, fine_h));
-    }
 
-    let gravel_bar = smoothstep(0.32, 0.74, bar_n) * (1.0 - bank_steep * 0.75);
-    let shore_k = smoothstep(0.14, 0.68, shore + warp * 0.75) * (1.0 - rock * 0.85);
-    let wet_rim = smoothstep(0.12, 0.58, wet + warp * 0.35);
-    let bed_k = smoothstep(0.24, 0.68, bed + warp * 0.52) * (1.0 - rock * 0.75);
+    let ledge = smoothstep(0.28, 0.72, gnoise(vec2(pr.x * 1.35, pr.y * 0.42)) * 0.65 + n2 * 0.35);
+    let rock_dry = mix(vec3(0.36, 0.39, 0.42), vec3(0.54, 0.56, 0.58), ledge);
+    let rock_wet = mix(vec3(0.17, 0.20, 0.23), vec3(0.31, 0.34, 0.37), ledge);
 
-    let loam_col = mix(vec3(0.34, 0.29, 0.22), vec3(0.47, 0.41, 0.32), n1 * 0.65 + n2 * 0.35);
-    let gravel_col = mix(vec3(0.50, 0.47, 0.42), vec3(0.64, 0.59, 0.52), n1 * 0.5 + pebble_id * 0.5);
-    let shore_stone = mix(vec3(0.45, 0.44, 0.42), vec3(0.66, 0.61, 0.54), pebble_id);
-    var shore_srgb = mix(loam_col, gravel_col, gravel_bar * 0.78);
-    shore_srgb = mix(shore_srgb, shore_stone, pebble_h * (0.28 + 0.34 * gravel_bar));
-    let mossy_rim = vec3(0.27, 0.34, 0.21);
-    shore_srgb = mix(shore_srgb, mossy_rim, (1.0 - gravel_bar) * smoothstep(0.38, 0.75, n2) * (1.0 - winter) * 0.28);
-    shore_srgb *= 0.94 + 0.12 * n3 * fine_fade;
+    let grav_grout_d = mix(vec3(0.48, 0.43, 0.36), vec3(0.60, 0.54, 0.45), n1);
+    let grav_stone_d = mix(vec3(0.54, 0.51, 0.46), vec3(0.72, 0.65, 0.55), pebble_id);
+    let grav_dry = mix(grav_grout_d, grav_stone_d, 0.30 + 0.54 * pebble_h);
+    let grav_silt_w = mix(vec3(0.21, 0.18, 0.14), vec3(0.33, 0.28, 0.21), n2 * 0.6 + bar_n * 0.4);
+    let grav_stone_w = mix(vec3(0.32, 0.33, 0.31), vec3(0.60, 0.52, 0.40), smoothstep(0.25, 0.92, pebble_id));
+    let grav_wet = mix(grav_silt_w, grav_stone_w, (0.26 + 0.62 * pebble_h) * (0.58 + 0.42 * gravel_bar));
 
-    let wet_bank_srgb = mix(vec3(0.24, 0.20, 0.15), vec3(0.36, 0.31, 0.24), n2 * 0.55 + pebble_id * 0.45);
-    shore_srgb = mix(shore_srgb, wet_bank_srgb, wet_rim * (0.58 + 0.24 * bank_steep));
+    let ripple = sin(pr.x * 5.6 + n1 * 3.8 + bar_n * 2.2) * 0.5 + 0.5;
+    let sand_dry = mix(vec3(0.66, 0.57, 0.40), vec3(0.79, 0.70, 0.51), ripple * 0.45 * mid_fade + n1 * 0.55);
+    let sand_wet = mix(vec3(0.39, 0.33, 0.21), vec3(0.54, 0.45, 0.30), ripple * 0.40 * mid_fade + n2 * 0.60);
+
+    let clay_dry = mix(vec3(0.49, 0.34, 0.25), vec3(0.60, 0.43, 0.32), n1 * 0.65 + n2 * 0.35);
+    let clay_wet = mix(vec3(0.28, 0.19, 0.13), vec3(0.39, 0.27, 0.19), n1 * 0.55 + n2 * 0.45);
+
+    let mud_dry = mix(vec3(0.28, 0.23, 0.17), vec3(0.39, 0.32, 0.24), n1 * 0.6 + n2 * 0.4);
+    let mud_wet = mix(vec3(0.14, 0.12, 0.09), vec3(0.23, 0.19, 0.14), n2 * 0.55 + bar_n * 0.45);
+
+    let strata_dry = rock_dry * w_rock + grav_dry * w_gravel + sand_dry * w_sand + clay_dry * w_clay + mud_dry * w_mud;
+    let strata_wet = rock_wet * w_rock + grav_wet * w_gravel + sand_wet * w_sand + clay_wet * w_clay + mud_wet * w_mud;
 
     let frost_bank = mix(vec3(0.74, 0.80, 0.85), vec3(0.86, 0.90, 0.94), n1 * 0.65 + n3 * 0.35 * fine_fade);
-    let snow_shore = winter * (1.0 - smoothstep(0.02, 0.20, depth)) * (0.76 + 0.22 * n1);
-    shore_srgb = mix(shore_srgb, frost_bank, clamp(snow_shore, 0.0, 0.94));
+    let damp_k = smoothstep(0.05, 0.72, wet_any) * (1.0 - rock * 0.65);
 
-    let silt_col = mix(vec3(0.18, 0.17, 0.14), vec3(0.29, 0.26, 0.20), n2 * 0.6 + bar_n * 0.4);
-    let slate_stone = mix(vec3(0.28, 0.30, 0.30), vec3(0.48, 0.45, 0.39), pebble_id);
-    let warm_quartz = vec3(0.56, 0.49, 0.39);
-    let wet_stone = mix(slate_stone, warm_quartz, smoothstep(0.62, 0.92, pebble_id) * 0.65);
-    var wet_bed = mix(silt_col, wet_stone, (0.24 + 0.64 * pebble_h) * (0.55 + 0.45 * gravel_bar));
-    let thalweg = smoothstep(0.15, 0.85, depth);
-    wet_bed = mix(wet_bed, vec3(0.13, 0.15, 0.14), thalweg * 0.56);
-    let shallow_sun = smoothstep(0.03, 0.16, depth) * (1.0 - smoothstep(0.22, 0.65, depth)) * (1.0 - winter * 0.7);
-    let dapple = smoothstep(0.42, 0.78, gnoise(pr * 1.85 + vec2(2.4, 5.1))) * mid_fade;
-    wet_bed *= 1.0 + shallow_sun * dapple * 0.16;
+    var c = land;
+    let puddle_soil = mix(0.22, 0.42, w_mud + w_clay * 0.8 + w_sand * 0.5) * (1.0 - w_rock * 0.5);
+    let damp_land = mix(c * mix(1.0, 0.66, damp_k * (1.0 - winter * 0.55)), srgb_to_linear(strata_wet), damp_k * puddle_soil * (1.0 - winter * 0.7));
+    c = mix(c, damp_land, damp_k);
+    let sheen = smoothstep(0.18, 0.75, gstate.b) * (1.0 - smoothstep(0.05, 0.12, depth)) * (1.0 - winter * 0.85) * (1.0 - rock);
+    c = mix(c, c + srgb_to_linear(vec3(0.10, 0.14, 0.16)), sheen * (0.28 + 0.22 * n2 * mid_fade));
 
-    let dry_grout = mix(vec3(0.46, 0.42, 0.36), vec3(0.58, 0.53, 0.45), n1);
-    let dry_stone = mix(vec3(0.52, 0.51, 0.48), vec3(0.70, 0.65, 0.57), pebble_id);
-    var dry_bed = mix(dry_grout, dry_stone, 0.32 + 0.52 * pebble_h);
-    dry_bed = mix(dry_bed, frost_bank, winter * 0.82);
+    if flood > 0.01 {
+        let flood_mid = smoothstep(0.04, 0.45, flood);
+        let flood_mature = smoothstep(0.32, 0.92, flood);
+        let dull_grass = mix(c, srgb_to_linear(vec3(0.36, 0.37, 0.19)), flood_mid * (1.0 - flood_mature * 0.5) * 0.52 * (1.0 - winter * 0.7));
+        let receded = 1.0 - smoothstep(0.01, 0.07, depth);
+        let pond_muck = mix(strata_wet, vec3(0.13, 0.12, 0.08), 0.58);
+        let receded_silt = mix(strata_dry, pond_muck, 0.52 + 0.30 * damp_k);
+        var pond_srgb = mix(pond_muck, receded_silt, receded * 0.65);
+        pond_srgb = mix(pond_srgb, vec3(0.09, 0.11, 0.09), smoothstep(0.18, 0.85, depth) * 0.42);
+        pond_srgb *= 0.94 + 0.12 * n3 * fine_fade;
+        pond_srgb = mix(pond_srgb, frost_bank, winter * (1.0 - smoothstep(0.01, 0.14, depth)) * 0.82);
+        let pond_cover = clamp(flood_mature * 0.92 + flood_mid * 0.32 * smoothstep(0.02, 0.18, depth), 0.0, 0.96);
+        c = mix(dull_grass, srgb_to_linear(pond_srgb), pond_cover * (1.0 - rock * 0.7));
+    }
 
-    let bed_wet_k = smoothstep(0.08, 0.40, wet + depth * 0.9);
-    var bed_srgb = mix(dry_bed, wet_bed, bed_wet_k) * (0.93 + 0.14 * n3 * fine_fade);
-    bed_srgb = mix(bed_srgb, frost_bank, winter * (1.0 - smoothstep(0.01, 0.14, depth)) * 0.85);
+    let shore_k = smoothstep(0.14, 0.68, v_shore + warp * 0.70) * (1.0 - rock * 0.85);
+    if shore_k > 0.005 {
+        let river_rim = smoothstep(0.15, 0.55, wear);
+        let wet_rim = smoothstep(0.10, 0.56, wet_any + warp * 0.30);
+        let loam_col = mix(strata_dry, vec3(0.35, 0.29, 0.21), 0.35);
+        var shore_srgb = mix(loam_col, strata_wet, wet_rim * (0.52 + 0.22 * bank_steep));
+        let mossy_rim = mix(vec3(0.20, 0.34, 0.17), vec3(0.29, 0.42, 0.21), n2 * 0.6 + bar_n * 0.4);
+        let moss_w = (1.0 - river_rim * 0.68) * (1.0 - winter) * (0.42 + 0.48 * smoothstep(0.25, 0.72, n2 + flood * 0.35));
+        shore_srgb = mix(shore_srgb, mossy_rim, clamp(moss_w, 0.0, 0.82));
+        shore_srgb *= 0.94 + 0.12 * n3 * fine_fade;
+        let snow_shore = winter * (1.0 - smoothstep(0.02, 0.20, depth)) * (0.76 + 0.22 * n1);
+        shore_srgb = mix(shore_srgb, frost_bank, clamp(snow_shore, 0.0, 0.94));
+        c = mix(c, srgb_to_linear(shore_srgb), shore_k * 0.84);
+    }
 
-    var c = mix(land, srgb_to_linear(shore_srgb), shore_k * 0.88);
-    c = mix(c, srgb_to_linear(bed_srgb), bed_k);
-    c = mix(c, c * 0.72, rock * wet_rim * (1.0 - winter * 0.6) * 0.85);
+    let bed_k = smoothstep(0.20, 0.64, wear + warp * 0.42) * (1.0 - rock * 0.75);
+    if bed_k > 0.005 {
+        var wet_bed = strata_wet;
+        let thalweg = smoothstep(0.15, 0.85, depth);
+        wet_bed = mix(wet_bed, vec3(0.12, 0.15, 0.14), thalweg * 0.50);
+        let shallow_sun = smoothstep(0.03, 0.16, depth) * (1.0 - smoothstep(0.22, 0.65, depth)) * (1.0 - winter * 0.7);
+        let dapple = smoothstep(0.42, 0.78, gnoise(pr * 1.85 + vec2(2.4, 5.1))) * mid_fade;
+        wet_bed *= 1.0 + shallow_sun * dapple * 0.18;
+        var dry_bed = mix(strata_dry, frost_bank, winter * 0.82);
+        let bed_wet_k = smoothstep(0.06, 0.36, wet_any + depth * 0.9);
+        var bed_srgb = mix(dry_bed, wet_bed, bed_wet_k) * (0.93 + 0.14 * n3 * fine_fade);
+        bed_srgb = mix(bed_srgb, frost_bank, winter * (1.0 - smoothstep(0.01, 0.14, depth)) * 0.85);
+        c = mix(c, srgb_to_linear(bed_srgb), bed_k);
+    }
+
+    c = mix(c, c * 0.72, rock * smoothstep(0.12, 0.58, wet_any) * (1.0 - winter * 0.6) * 0.85);
     return c;
 }
 
@@ -232,11 +304,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     let luv = clamp(in.world_position.xz / max(plum_shadow.lens.yz, vec2(1.0)) + vec2(0.5), vec2(0.0), vec2(1.0));
     let lcol = textureSample(lens_tex, lens_sampler, luv);
+    let gstate = textureSample(ground_tex, ground_sampler, luv);
+    let strata = textureSample(strata_tex, strata_sampler, luv);
     if plum_shadow.lens.x > 0.5 {
         pbr_input.material.base_color = vec4(lcol.rgb, pbr_input.material.base_color.a);
     } else {
         pbr_input.material.base_color = vec4(
-            river_surface(pbr_input.material.base_color.rgb, in.world_position.xz, in.world_position.y, in.world_normal.y, uv0, uv1),
+            river_surface(pbr_input.material.base_color.rgb, in.world_position.xz, in.world_position.y, in.world_normal.y, uv0, uv1, gstate, strata),
             pbr_input.material.base_color.a
         );
     }

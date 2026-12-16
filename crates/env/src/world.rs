@@ -344,12 +344,12 @@ impl EnvWorld {
     }
 
     fn step_coupled(&mut self, dt_s: f64, max_hyd_s: f64) -> WaterMetrics {
-        if dt_s <= 0.0 {
+        if !dt_s.is_finite() || dt_s <= 0.0 || !max_hyd_s.is_finite() || max_hyd_s < 0.0 {
             return WaterMetrics::default();
         }
         let t0 = Instant::now();
         let w_state = self.climate.sample_weather_for_dt(self.climate.time_s, dt_s);
-        self.climate.update_ground_temp(w_state.temp_c, dt_s);
+        self.climate.ground_temp_c = w_state.ground_temp_c;
         let dt_f = dt_s as f32;
         let n = self.width * self.height;
         let area = self.cell_area();
@@ -364,11 +364,6 @@ impl EnvWorld {
         }
 
         let large = n > 4096;
-        let surf_scale = if large && max_hyd_s < dt_s {
-            (max_hyd_s / dt_s).clamp(1.0e-5, 1.0) as f32
-        } else {
-            1.0
-        };
 
         if self.climate.weather_enabled {
             let temp = w_state.temp_c;
@@ -379,13 +374,7 @@ impl EnvWorld {
                     if sw > 0.0 {
                         let m = sw.min(melt_pot);
                         self.climate.snow_swe[i] -= m;
-                        let to_surf = if surf_scale < 0.1 && self.water.h[i] <= 1.0e-4 && m * surf_scale < 1.0e-3 {
-                            0.0
-                        } else {
-                            m * surf_scale
-                        };
-                        self.water.h[i] += to_surf;
-                        self.groundwater.cum_gw_out_m3 += (m - to_surf) as f64 * area;
+                        self.water.h[i] += m;
                     }
                 }
             }
@@ -456,7 +445,7 @@ impl EnvWorld {
                     }
                     (dt_s, total_rain_m_s, w_state.evap_m_s)
                 };
-                let ground_frozen = self.climate.ground_temp_c < -1.0;
+                let ground_frozen = self.climate.ground_temp_c < crate::climate::FROZEN_GROUND_C;
                 let borders = [
                     self.water.border_west.as_slice(),
                     self.water.border_east.as_slice(),
@@ -474,7 +463,6 @@ impl EnvWorld {
                     gw_dt,
                     do_slow,
                     slow_dt,
-                    surf_scale,
                 );
                 self.climate.cum_evap_m3 += evap;
             }
@@ -514,19 +502,21 @@ impl EnvWorld {
             metrics = self.water.step(&self.strata, &self.climate.ice_m, inflow_mult, max_hyd_s);
         } else {
             let mut done = 0.0f64;
-            let chunk = 30.0f64.min(max_hyd_s).max(5.0);
-            while done < max_hyd_s {
+            let chunk = max_hyd_s.clamp(5.0, 30.0);
+            while max_hyd_s - done > 1.0e-9 {
                 let step_h = chunk.min(max_hyd_s - done);
                 let v0 = self.water.total_volume_m3();
                 let in0 = self.water.cum_inflow_m3;
                 metrics = self.water.step(&self.strata, &self.climate.ice_m, inflow_mult, step_h);
-                done += step_h;
+                done += metrics.advanced_s;
+                if metrics.advanced_s + 1e-9 < step_h { break; }
                 let v1 = self.water.total_volume_m3();
                 let din = (self.water.cum_inflow_m3 - in0).abs().max(1.0e-3);
                 if done >= 30.0 && (v1 - v0).abs() / din < 0.01 && metrics.max_dh_dt < 1.0e-3 {
                     break;
                 }
             }
+            metrics.advanced_s = done;
         }
         self.profile.water_s += t2.elapsed().as_secs_f64();
 

@@ -211,12 +211,12 @@ fn hash01(seed: u64, i: usize) -> f32 {
 }
 
 pub fn inflow_discharge(km2: f32, runoff_mm: f32) -> f32 {
-    let q_real = km2 * 1.0e6 * (runoff_mm / 1000.0) / (365.0 * 86400.0);
+    let q_real = km2 * 1.0e6 * (runoff_mm / 1000.0) / (env::climate::YEAR_DAYS * env::climate::DAY_S) as f32;
     (1.65 * q_real.max(1.0e-4).powf(0.38)).clamp(0.22, 0.95)
 }
 
 pub fn inflow_walls(n: usize, cell_m: f32, inflows: &[(usize, usize, f32)]) -> Vec<bool> {
-    let wall = (INFLOW_WALL_M / cell_m.max(0.5)).round().max(12.0) as isize;
+    let wall = ((INFLOW_WALL_M / cell_m.max(0.5)).round().max(12.0) as usize).min(n / 3) as isize;
     let mut closed = vec![false; n * n];
     let border = |x: isize, y: isize| {
         (0..n as isize).contains(&x)
@@ -547,7 +547,7 @@ pub fn from_heights(seed: u64, size: usize, mut raw: Vec<f32>, map: &RealMap) ->
     cfg.cell_m = cell_m;
     cfg.climate = map.climate;
     cfg.seed = seed;
-    cfg.start_day = 90.0;
+    cfg.start_day = crate::weather::START_DAY;
     cfg.morph_scale = 1.0;
     cfg.enable_weather = true;
     cfg.enable_groundwater = true;
@@ -605,7 +605,7 @@ pub fn from_heights(seed: u64, size: usize, mut raw: Vec<f32>, map: &RealMap) ->
                 cell: (ix, iy),
                 catchment: extra,
                 kind: InputKind::Inflow,
-                rate: q_total * 86_400.0 / cell_area,
+                rate: q_total * env::climate::DAY_S as f32 / cell_area,
             });
         } else {
             for (cx, cy, wt) in weights {
@@ -615,7 +615,7 @@ pub fn from_heights(seed: u64, size: usize, mut raw: Vec<f32>, map: &RealMap) ->
                     cell: (cx, cy),
                     catchment: ((extra as f32) * (wt / w_sum)).round() as u32,
                     kind: InputKind::Inflow,
-                    rate: q * 86_400.0 / cell_area,
+                    rate: q * env::climate::DAY_S as f32 / cell_area,
                 });
             }
         }

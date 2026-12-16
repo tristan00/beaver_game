@@ -628,8 +628,8 @@ fn hidden(sim: &sim::SimState, r: &sim::resources::Resource) -> bool {
     }
     let stands = r.plant.map_or(0.0, |p| p.spec().max_depth);
     (r.kind.is_food_plant() && !r.kind.aquatic())
-        && (sim.water.depth.get(r.cell.0, r.cell.1).is_some_and(|&d| if stands > 0.05 { d > stands + 0.1 } else { sim::water::shore_step(d) > 0 })
-            || sim.water.riverbed.get(r.cell.0, r.cell.1).is_some_and(|&b| (b * sim::water::RIVERBED_STEPS).round() > 3.0))
+        && (sim.water.depth.get(r.cell.0, r.cell.1).is_some_and(|&d| if stands > 0.05 { d > stands + 0.1 } else { d > 0.05 })
+            || sim.water.riverbed.get(r.cell.0, r.cell.1).is_some_and(|&b| b >= 0.25))
 }
 
 #[allow(clippy::too_many_arguments)]

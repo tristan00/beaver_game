@@ -79,9 +79,9 @@ pub struct Forestry {
     #[serde(skip)]
     told: crate::grid::Own<crate::grid::Told<f32>>,
     #[serde(skip)]
-    ecology_nav: Option<u64>,
+    pub(crate) ecology_nav: Option<u64>,
     #[serde(skip)]
-    surface_span: Option<(f32, f32)>,
+    pub(crate) surface_span: Option<(f32, f32)>,
     day: Option<i64>,
     rng: Pcg32,
 }

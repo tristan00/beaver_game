@@ -2,7 +2,7 @@ pub const YEAR_DAYS: f64 = 365.0;
 pub const DAY_S: f64 = 86_400.0;
 pub const ICE_DENSITY_RATIO: f32 = 0.917;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum WeatherKind {
     Clear,
     Cloudy,
@@ -11,6 +11,15 @@ pub enum WeatherKind {
     Snow,
     Blizzard,
 }
+
+impl WeatherKind {
+    pub fn name(self) -> &'static str {
+        match self { Self::Clear => "Clear", Self::Cloudy => "Cloudy", Self::Rain => "Rain",
+            Self::Storm => "Storm", Self::Snow => "Snow", Self::Blizzard => "Blizzard" }
+    }
+}
+
+pub const FROZEN_GROUND_C: f32 = -1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClimateProfile {
@@ -68,6 +77,9 @@ pub struct WeatherState {
     pub evap_m_s: f32,
     pub inflow_scale: f32,
     pub kind: WeatherKind,
+    pub cloud: f32,
+    pub wind: f32,
+    pub feels_c: f32,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -152,8 +164,39 @@ impl ClimateState {
         self.sample_weather_for_dt(time_s, 0.0)
     }
 
+    pub fn atmosphere(&self) -> Atmosphere {
+        Atmosphere { profile: self.profile, seed: self.seed, start_day: self.start_day, weather_enabled: self.weather_enabled,
+            precip_scale: self.precip_scale, evap_scale: self.evap_scale, temp_offset_c: self.temp_offset_c }
+    }
+
     pub fn sample_weather_for_dt(&self, time_s: f64, dt_s: f64) -> WeatherState {
-        let day = self.start_day + (time_s + 0.5 * dt_s) / DAY_S;
+        self.atmosphere().sample(time_s, dt_s)
+    }
+
+    pub fn snow_volume_m3(&self, cell_area: f64) -> f64 {
+        let s: f64 = self.snow_swe.iter().map(|&v| v as f64).sum();
+        s * cell_area
+    }
+
+    pub fn ice_water_volume_m3(&self, cell_area: f64) -> f64 {
+        let s: f64 = self.ice_m.iter().map(|&v| v as f64).sum();
+        s * (ICE_DENSITY_RATIO as f64) * cell_area
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Atmosphere {
+    pub profile: ClimateProfile,
+    pub seed: u64,
+    pub start_day: f64,
+    pub weather_enabled: bool,
+    pub precip_scale: f32,
+    pub evap_scale: f32,
+    pub temp_offset_c: f32,
+}
+
+impl Atmosphere {
+    fn temperature(&self, day: f64, dt_s: f64) -> f32 {
         let doy = day.rem_euclid(YEAR_DAYS);
         let base_t = ClimateProfile::sample_monthly(&self.profile.temp_c, doy);
         let diurnal_scale = if dt_s >= DAY_S {
@@ -166,7 +209,26 @@ impl ClimateState {
         };
         let diurnal = -3.0 * diurnal_scale * (2.0 * std::f64::consts::PI * (day - 0.15)).cos() as f32;
         let syn = smooth_noise(self.seed ^ 0x101, day, 4.5) * 4.5;
-        let temp_c = base_t + diurnal + syn + self.temp_offset_c;
+        base_t + diurnal + syn + self.temp_offset_c
+
+    }
+
+    fn ground(&self, day: f64) -> f32 {
+        let mut weighted = 0.0;
+        let mut weight = 0.0;
+        let mut w = 1.0;
+        for k in 0..12 {
+            weighted += self.temperature(day - k as f64 - 0.5, DAY_S) * w;
+            weight += w;
+            w *= 0.67032003;
+        }
+        weighted / weight
+    }
+
+    pub fn sample(&self, time_s: f64, dt_s: f64) -> WeatherState {
+        let day = self.start_day + (time_s + 0.5 * dt_s) / DAY_S;
+        let doy = day.rem_euclid(YEAR_DAYS);
+        let temp_c = self.temperature(day, dt_s);
 
         let month_precip = ClimateProfile::sample_monthly(&self.profile.precip_mm, doy).max(0.0);
         let month_evap = ClimateProfile::sample_monthly(&self.profile.evap_mm, doy).max(0.0);
@@ -208,39 +270,26 @@ impl ClimateState {
             if storm_wave > 0.75 { WeatherKind::Blizzard } else { WeatherKind::Snow }
         } else if rain_m_s > 0.0 {
             if storm_wave > 0.72 { WeatherKind::Storm } else { WeatherKind::Rain }
-        } else if cloud > 0.55 {
+        } else if cloud > 0.35 {
             WeatherKind::Cloudy
         } else {
             WeatherKind::Clear
         };
 
+        let gust = smooth_noise(self.seed ^ 0x5717, day, 2.0) * 0.5 + 0.5;
+        let wind = (0.12 + 0.3 * gust + 0.15 * cloud + if matches!(kind, WeatherKind::Storm | WeatherKind::Blizzard) {0.5} else {0.0}).min(1.0);
         WeatherState {
             day_of_year: doy,
             temp_c,
-            ground_temp_c: self.ground_temp_c,
+            ground_temp_c: self.ground(day),
             rain_m_s,
             snow_swe_m_s,
             evap_m_s,
             inflow_scale,
-            kind,
+            kind, cloud, wind, feels_c: temp_c - wind * (4.0 + (-temp_c).max(0.0) * 0.35),
         }
     }
 
-    pub fn update_ground_temp(&mut self, air_temp_c: f32, dt_s: f64) {
-        let tau = 2.5 * DAY_S;
-        let alpha = (1.0 - (-dt_s / tau).exp()) as f32;
-        self.ground_temp_c += (air_temp_c - self.ground_temp_c) * alpha;
-    }
-
-    pub fn snow_volume_m3(&self, cell_area: f64) -> f64 {
-        let s: f64 = self.snow_swe.iter().map(|&v| v as f64).sum();
-        s * cell_area
-    }
-
-    pub fn ice_water_volume_m3(&self, cell_area: f64) -> f64 {
-        let s: f64 = self.ice_m.iter().map(|&v| v as f64).sum();
-        s * (ICE_DENSITY_RATIO as f64) * cell_area
-    }
 }
 
 fn hash_u64(seed: u64, x: i64) -> u64 {

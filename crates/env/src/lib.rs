@@ -2,6 +2,7 @@ pub mod climate;
 pub mod erosion;
 pub mod groundwater;
 pub mod primitives;
+mod solver;
 pub mod strata;
 pub mod water;
 pub mod world;

@@ -10,7 +10,10 @@ use crate::{SimError, SimState};
 pub fn invalid(m: impl Into<String>) -> SimError { SimError::InvalidCommand(m.into()) }
 pub fn ground(sim: &SimState, c: Cell) -> f32 { sim.height.get(c.0, c.1).copied().unwrap_or(0.0) }
 pub fn depth(sim: &SimState, c: Cell) -> f32 { sim.water.depth.get(c.0, c.1).copied().unwrap_or(0.0) }
-pub fn surface(sim: &SimState, c: Cell) -> f32 { ground(sim, c) + depth(sim, c) }
+pub fn surface(sim: &SimState, c: Cell) -> f32 {
+    let bed = ground(sim, c) + sim.water.dam_height.get(c.0, c.1).copied().unwrap_or(0.0);
+    crate::env::water::pressure_head(bed, depth(sim, c), sim.water.ice.get(c.0, c.1).copied().unwrap_or(0.0))
+}
 pub fn is_water(sim: &SimState, c: Cell) -> bool {
     sim.water.shown(c.0 as i32, c.1 as i32)
         || sim.world.river.get(c.0, c.1).copied().unwrap_or(false)

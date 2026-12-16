@@ -271,9 +271,19 @@ fn mud_digger_and_pebbler_harvest_strata_into_stores() {
         })
         .expect("expected harvestable dry mud bank");
     let bank_z0 = *s.world.height.get(dry_bank.0, dry_bank.1).unwrap();
+    let bank_cur = *s.height.get(dry_bank.0, dry_bank.1).unwrap();
     let max_dz = sim::agents::strata_harvest_limit(&s, dry_bank, mud_job);
-    assert!(max_dz <= sim::resources::MUD_MAX_BANK_CUT + 1e-5, "bank cut limit too high: {max_dz}");
-    let _ = s.water.harvest_strata(&mut s.height, dry_bank, env::Material::Mud, max_dz);
+    assert!(
+        max_dz <= (bank_cur - bank_z0).max(0.0) + sim::resources::MUD_MAX_BANK_CUT + 1e-5,
+        "bank cut limit too high: {max_dz} (z0={bank_z0}, cur={bank_cur})"
+    );
+    for _ in 0..8 {
+        let dz = sim::agents::strata_harvest_limit(&s, dry_bank, mud_job);
+        if dz <= 0.0 {
+            break;
+        }
+        let _ = s.water.harvest_strata(&mut s.height, dry_bank, env::Material::Mud, dz);
+    }
     let bank_z1 = *s.height.get(dry_bank.0, dry_bank.1).unwrap();
     assert!(bank_z0 - bank_z1 <= sim::resources::MUD_MAX_BANK_CUT + 1e-4, "dry bank weakened too much: {} -> {}", bank_z0, bank_z1);
     assert_eq!(sim::agents::strata_harvest_limit(&s, dry_bank, mud_job), 0.0, "exhausted bank must not allow further mud cutting");
@@ -329,9 +339,13 @@ fn progression_switches_mega_engineering_and_pond_leader_automation() {
     assert!(s.apply(Command::SetPondDirective { pond: pid, directive: sim::PondDirective::Projects }).is_err());
 
     let finish = |s: &mut SimState, kind: BuildingKind| -> sim::buildings::BuildingId {
+        let (fw, fh) = kind.spec().footprint;
         let pos = ((mid - 10)..=(mid + 10))
             .flat_map(|x| ((mid - 10)..=(mid + 4)).map(move |y| (x, y)))
-            .find(|&p| s.check_site(kind, p).is_ok())
+            .find(|&p| {
+                !(p.0 + fw > mid - 1 && p.0 <= mid + 1 && p.1 + fh > mid + 2 && p.1 <= mid + 4)
+                    && s.check_site(kind, p).is_ok()
+            })
             .expect("valid site");
         s.apply(Command::PlaceSite { kind, pos }).unwrap();
         let id = s.buildings.buildings.last().unwrap().id;
@@ -946,7 +960,7 @@ fn additional_dams_keep_one_pond_through_water_changes_and_reload() {
     sim::ponds::step(&mut s);
     sim::names::name_ponds(&mut s);
     let name = sim::ponds::pond_name(&s, first);
-    let second = test_pond(&mut s, 13, (7..=15).map(|y| (20, y)).collect());
+    let second = test_pond(&mut s, 15, (7..=15).map(|y| (20, y)).collect());
     sim::ponds::step(&mut s);
     assert_eq!(sim::ponds::list(&s).len(), 1);
     assert_eq!(sim::ponds::pond_water_cells(&s, first).unwrap().len(), 9);

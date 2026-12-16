@@ -425,7 +425,7 @@ pub(super) fn init_meshes(mut commands: Commands, mut meshes: ResMut<Assets<Mesh
 
 pub(super) fn spawn(commands: &mut Commands, wm: &WildMeshes, m: &Models, kind: Kind, id: u32, at: Transform, winter: bool) -> Entity {
     let part = |commands: &mut Commands, h: &Handle<Mesh>, pos: Vec3, parent: Entity| {
-        commands.spawn((Mesh3d(h.clone()), MeshMaterial3d(m.white.clone()), Transform::from_translation(pos), ChildOf(parent))).id()
+        commands.spawn((Mesh3d(h.clone()), MeshMaterial3d(m.animal.clone()), Transform::from_translation(pos), ChildOf(parent))).id()
     };
     let size = kind.size() * (0.9 + 0.2 * hash(id));
     let root = commands.spawn((at.with_scale(Vec3::splat(size)), Visibility::Inherited)).id();

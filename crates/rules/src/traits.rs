@@ -186,7 +186,7 @@ impl Epithet {
     pub fn spec(&self) -> &'static EpithetSpec { self.kind.spec() }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Modifier {
     pub work: f32,
     pub move_land: f32,

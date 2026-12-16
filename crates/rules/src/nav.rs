@@ -101,6 +101,20 @@ pub struct NavGrid {
 
 crate::grid::clone_fields!(NavGrid { surface, lodge, region, regions_ok, labelled, labelled_lodge, refresh_key, dry_surface, wet_surface, floating, current, fastest, switches });
 
+pub type Continuation = (Vec<u32>, bool, Vec<u8>, Vec<u32>, Option<(u64, u64, u64, u64, u64)>, Vec<Surface>, Vec<Surface>, Vec<bool>, Vec<(f32, f32)>, [f32; 2], Vec<u8>);
+
+impl NavGrid {
+    pub fn continuation(&self) -> Continuation {
+        (self.region.clone(), self.regions_ok, self.labelled.clone(), self.labelled_lodge.clone(), self.refresh_key,
+            self.dry_surface.clone(), self.wet_surface.clone(), self.floating.clone(), self.current.clone(), self.fastest, self.switches.clone())
+    }
+
+    pub fn restore_continuation(&mut self, c: Continuation) {
+        (self.region, self.regions_ok, self.labelled, self.labelled_lodge, self.refresh_key,
+            self.dry_surface, self.wet_surface, self.floating, self.current, self.fastest, self.switches) = c;
+    }
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Scratch {
     stamp: u32,

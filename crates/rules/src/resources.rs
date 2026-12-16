@@ -105,6 +105,18 @@ pub struct ResourceWorld {
     nav_revision: u64,
 }
 
+pub type Continuation = (Vec<Vec<u32>>, usize, Vec<u32>, Vec<u32>, bool, f32);
+
+impl ResourceWorld {
+    pub fn continuation(&self) -> Continuation {
+        (self.buckets.clone(), self.bucket_cols, self.non_trees.clone(), self.sparse.clone(), self.non_trees_valid, self.pending_days)
+    }
+
+    pub fn restore_continuation(&mut self, c: Continuation) {
+        (self.buckets, self.bucket_cols, self.non_trees, self.sparse, self.non_trees_valid, self.pending_days) = c;
+    }
+}
+
 impl Clone for ResourceWorld {
     fn clone(&self) -> Self {
         Self {

@@ -4,6 +4,7 @@ mod app_icon;
 mod audio;
 mod build_logic;
 mod camera;
+mod capture;
 mod cli;
 mod entities_render;
 mod flow;
@@ -44,18 +45,21 @@ fn main() -> AppExit {
             std::process::exit(2);
         }
     };
-    os_timer::high_resolution();
     if let Some(path)=cli.art_capture {return entities_render::review::capture(path);}
     if let Some(path)=cli.work_capture {return entities_render::work_review::capture(path);}
     if let Some(path)=cli.menu_capture {return menu::review::capture(path);}
     if cli.art_review { return entities_render::review::run(); }
     if cli.vegetation_review { return entities_render::vegetation_review::run(); }
+    let capture = cli.scene_capture.clone();
+    let headless = capture.is_some();
+    if !headless { os_timer::high_resolution(); }
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(AssetPlugin {
+    let mut plugins = DefaultPlugins.set(AssetPlugin {
         file_path: "assets".to_string(),
         ..default()
     }).set(WindowPlugin {
-        primary_window: Some(primary_window()),
+        primary_window: Some(if headless { Window { visible: false, resolution: (1280, 720).into(), ..default() } } else { primary_window() }),
+        exit_condition: if headless { bevy::window::ExitCondition::DontExit } else { WindowPlugin::default().exit_condition },
         ..default()
     }).set(bevy::render::RenderPlugin {
         render_creation: bevy::render::settings::WgpuSettings {
@@ -68,16 +72,18 @@ fn main() -> AppExit {
         }
         .into(),
         ..default()
-    }))
+    });
+    if headless { plugins = plugins.disable::<bevy::winit::WinitPlugin>().disable::<bevy::audio::AudioPlugin>(); }
+    app.add_plugins(plugins)
     .insert_resource(cli)
+    .init_resource::<sim_driver::SimClock>()
+    .init_resource::<savegame::SaveRequest>()
     .add_plugins((
         state::StatePlugin,
-        sim_driver::SimDriverPlugin,
         flow::FlowPlugin,
         camera::CameraPlugin,
         input::InputPlugin,
         startflow::StartPlugin,
-        app_icon::AppIconPlugin,
         icons::IconsPlugin,
         hud::HudPlugin,
         menu::MenuPlugin,
@@ -89,9 +95,13 @@ fn main() -> AppExit {
         rapids::RapidsPlugin,
         weather_render::WeatherRenderPlugin,
         entities_render::EntitiesRenderPlugin,
-        audio::AudioPlugin,
-        savegame::SaveGamePlugin,
     ));
+    if let Some(path) = capture {
+        app.add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::from_secs_f64(1.0 / 60.0)));
+        capture::install(&mut app, path);
+    } else {
+        app.add_plugins((sim_driver::SimDriverPlugin, app_icon::AppIconPlugin, audio::AudioPlugin, savegame::SaveGamePlugin));
+    }
     app.run()
 }
 

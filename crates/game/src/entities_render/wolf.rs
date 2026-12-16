@@ -414,7 +414,7 @@ impl WolfTrack {
 
 pub(super) fn spawn_rig(commands: &mut Commands, wm: &WolfMeshes, m: &Models, kind: Species, at: Transform) -> Entity {
     let set = &wm.0[pred_index(kind)];
-    let mesh = |h: &Handle<Mesh>| (Mesh3d(h.clone()), MeshMaterial3d(m.white.clone()));
+    let mesh = |h: &Handle<Mesh>| (Mesh3d(h.clone()), MeshMaterial3d(m.animal.clone()));
     let root = commands.spawn((at.with_scale(Vec3::splat(kind.size())), Visibility::Inherited)).id();
     let body = commands.spawn((Transform::default(), Visibility::Inherited, ChildOf(root))).id();
     commands.spawn((mesh(&set.body), Transform::default(), ChildOf(body)));

@@ -41,11 +41,12 @@ impl Plugin for TerrainRenderPlugin {
         app.add_plugins(MaterialPlugin::<TerrainMaterial>::default());
         app.insert_resource(Season { phase: start })
             .init_resource::<TerrainChunks>()
+            .init_resource::<GroundTextures>()
             .init_resource::<EcologyField>()
             .init_resource::<LensOverlay>()
             .init_resource::<MeshBacklog>()
             .add_systems(Startup, spawn_terrain)
-            .add_systems(Update, (update_season, update_sky_and_light, update_terrain_chunks).chain().after(crate::sim_driver::step_sim))
+            .add_systems(Update, (update_season, update_sky_and_light, update_ground_textures, update_terrain_chunks).chain().after(crate::sim_driver::step_sim))
             .add_systems(Update, update_lens_overlay.after(update_terrain_chunks).after(crate::hud::HudSet));
     }
 }
@@ -188,6 +189,8 @@ pub fn region_hash(s: &SimState, cx: usize, cy: usize, pad: i32, extra: u64, wit
                 v ^= (vq as u32 as u64).rotate_left(17);
                 let bq = (at(&s.water.riverbed, x, y) * sim::water::RIVERBED_STEPS).round() as u64;
                 v ^= bq.rotate_left(41);
+                let fq = (at(&s.forestry.flood_days, x, y) / 3.0).floor() as u64;
+                v ^= fq.rotate_left(49);
             } else {
                 let ix = x.clamp(0, s.height.width() as i32 - 1) as usize;
                 let iy = y.clamp(0, s.height.height() as i32 - 1) as usize;
@@ -259,19 +262,19 @@ pub(crate) fn locks_hash_for(s: &SimState, cx: usize, cy: usize) -> u64 {
 }
 
 fn ground_stamp(s: &SimState, cx: usize, cy: usize) -> u64 {
-    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.shore, s.forestry.vegetation, s.water.riverbed, s.water.canal), locks_hash_for(s, cx, cy))
+    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.shore, s.forestry.vegetation, s.forestry.flood_days, s.water.riverbed, s.water.canal), locks_hash_for(s, cx, cy))
 }
 
-fn ground_stamps(s: &SimState, locks: u64) -> [(u64, u64); 7] {
-    [s.height.stamp(), s.water.dam_height.stamp(), s.water.shore.marked_stamp(), s.forestry.vegetation.marked_stamp(), s.water.riverbed.marked_stamp(), s.water.canal.stamp(), (locks, 0)]
+fn ground_stamps(s: &SimState, locks: u64) -> [(u64, u64); 8] {
+    [s.height.stamp(), s.water.dam_height.stamp(), s.water.shore.marked_stamp(), s.forestry.vegetation.marked_stamp(), s.forestry.flood_days.stamp(), s.water.riverbed.marked_stamp(), s.water.canal.stamp(), (locks, 0)]
 }
 
 pub(crate) fn water_stamp(s: &SimState, cx: usize, cy: usize) -> u64 {
-    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.depth, s.water.velocity, s.water.ice, s.water.shore, s.water.riverbed, s.water.canal), locks_hash_for(s, cx, cy))
+    fold(stamp_near!(cx, cy, s.height, s.water.dam_height, s.water.depth, s.water.velocity, s.water.ice, s.water.shore, s.forestry.flood_days, s.water.riverbed, s.water.canal), locks_hash_for(s, cx, cy))
 }
 
-pub(crate) fn water_stamps(s: &SimState, locks: u64) -> [(u64, u64); 9] {
-    [s.height.stamp(), s.water.dam_height.stamp(), s.water.depth.marked_stamp(), s.water.velocity.marked_stamp(), s.water.ice.marked_stamp(), s.water.shore.marked_stamp(), s.water.riverbed.marked_stamp(), s.water.canal.stamp(), (locks, 0)]
+pub(crate) fn water_stamps(s: &SimState, locks: u64) -> [(u64, u64); 10] {
+    [s.height.stamp(), s.water.dam_height.stamp(), s.water.depth.marked_stamp(), s.water.velocity.marked_stamp(), s.water.ice.marked_stamp(), s.water.shore.marked_stamp(), s.forestry.flood_days.stamp(), s.water.riverbed.marked_stamp(), s.water.canal.stamp(), (locks, 0)]
 }
 
 pub fn chunk_centre(s: &SimState, cx: usize, cy: usize) -> Vec3 {
@@ -303,10 +306,9 @@ fn river_cell(s: &SimState, x: i32, y: i32) -> f32 {
     if s.water.canal.as_slice()[i] || s.water.dam_height.as_slice()[i] > 0.0 {
         return 0.0;
     }
-    let depth = s.water.depth.as_slice()[i];
-    let wetted = smooth(BED_FILM, 0.09, depth);
-    let tagged = if s.world.river.as_slice()[i] { 0.45 } else { 0.0 };
-    wetted.max(tagged)
+    let wear = smooth(0.18, 0.65, s.water.riverbed.as_slice()[i]);
+    let tagged = if s.world.river.as_slice()[i] { 0.55 } else { 0.0 };
+    wear.max(tagged)
 }
 
 pub fn blur8(f: impl Fn(i32, i32) -> f32, x: i32, y: i32) -> f32 {
@@ -579,6 +581,145 @@ pub struct TerrainChunks {
 }
 
 #[derive(Resource, Default)]
+pub struct GroundTextures {
+    pub ground: Handle<Image>,
+    pub strata: Handle<Image>,
+    dims: (usize, usize),
+    ground_key: Option<(u64, (u64, u64), (u64, u64), (u64, u64), (u64, u64))>,
+    strata_key: Option<(u64, (u64, u64), u64)>,
+    next_paint: f32,
+}
+
+fn make_data_image(w: usize, d: usize, fill: [u8; 4]) -> Image {
+    let mut img = Image::new_fill(
+        Extent3d { width: w.max(1) as u32, height: d.max(1) as u32, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &fill,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::linear());
+    img
+}
+
+#[inline]
+fn to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+#[inline]
+pub(crate) fn cell_flow_wear(s: &SimState, i: usize) -> f32 {
+    let mut w = s.water.riverbed.as_slice()[i];
+    if s.world.river.as_slice()[i] {
+        w = w.max(0.65);
+    }
+    if s.water.canal.as_slice()[i] {
+        w = w.max(0.9);
+    }
+    w.clamp(0.0, 1.0)
+}
+
+#[inline]
+pub(crate) fn cell_flood_maturity(s: &SimState, i: usize) -> f32 {
+    if s.water.lake_level.as_slice()[i].is_finite() && s.water.depth.as_slice()[i] > 0.02 {
+        return 1.0;
+    }
+    ((s.forestry.flood_days.as_slice()[i] - 0.5) / 13.5).clamp(0.0, 1.0)
+}
+
+fn paint_ground_tex(s: &SimState, data: &mut Vec<u8>) {
+    let (w, h) = (s.height.width(), s.height.height());
+    let need = w * h * 4;
+    if data.len() != need {
+        data.resize(need, 0);
+    }
+    let depths = s.water.depth.as_slice();
+    let springs = &s.water.env.groundwater.spring_rate;
+    for i in 0..w * h {
+        let d = depths[i];
+        let wear = cell_flow_wear(s, i);
+        let flood = cell_flood_maturity(s, i);
+        let surf_wet = smooth(0.0015, 0.035, d);
+        let receded = if d <= 0.002 { (flood * 0.65).min(0.60) } else { 0.0 };
+        let spring = if springs.get(i).copied().unwrap_or(0.0) > 1.0e-7 { 0.55 } else { 0.0 };
+        let wet = surf_wet.max(receded).max(spring).clamp(0.0, 1.0);
+        let depth_n = (d / 0.85).clamp(0.0, 1.0);
+        let p = i * 4;
+        data[p] = to_u8(wear);
+        data[p + 1] = to_u8(flood);
+        data[p + 2] = to_u8(wet);
+        data[p + 3] = to_u8(depth_n);
+    }
+}
+
+fn paint_strata_tex(s: &SimState, data: &mut Vec<u8>) {
+    let (w, h) = (s.height.width(), s.height.height());
+    let need = w * h * 4;
+    if data.len() != need {
+        data.resize(need, 0);
+    }
+    let st = &s.water.env.strata;
+    for i in 0..w * h {
+        let tot = st.total_soil(i);
+        let cover = smooth(0.02, 0.14, tot);
+        let act = st.active_thickness(i).max(1.0e-5);
+        let p = i * 4;
+        data[p] = to_u8(st.active[0][i] / act * cover);
+        data[p + 1] = to_u8(st.active[1][i] / act * cover);
+        data[p + 2] = to_u8(st.active[2][i] / act * cover);
+        data[p + 3] = to_u8(st.active[3][i] / act * cover);
+    }
+}
+
+fn update_ground_textures(
+    time: Res<Time>,
+    sim: Res<Sim>,
+    mut gt: ResMut<GroundTextures>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let s = &sim.0;
+    let dims = (s.height.width(), s.height.height());
+    let gkey = (s.instance, s.water.depth.marked_stamp(), s.water.riverbed.marked_stamp(), s.forestry.flood_days.stamp(), s.water.canal.stamp());
+    let skey = (s.instance, s.height.stamp(), s.water.revision);
+    let resized = gt.dims != dims || gt.ground_key.is_none_or(|k| k.0 != s.instance);
+    let now = time.elapsed_secs();
+    if !resized && now < gt.next_paint {
+        return;
+    }
+    let mut painted = false;
+    if resized || gt.ground_key != Some(gkey) {
+        if let Some(mut img) = images.get_mut(&gt.ground) {
+            if resized {
+                *img = make_data_image(dims.0, dims.1, [0, 0, 0, 0]);
+            }
+            if let Some(data) = img.data.as_mut() {
+                paint_ground_tex(s, data);
+                gt.ground_key = Some(gkey);
+                painted = true;
+            }
+        }
+    }
+    if resized || gt.strata_key != Some(skey) {
+        if let Some(mut img) = images.get_mut(&gt.strata) {
+            if resized {
+                *img = make_data_image(dims.0, dims.1, [0, 0, 0, 0]);
+            }
+            if let Some(data) = img.data.as_mut() {
+                paint_strata_tex(s, data);
+                gt.strata_key = Some(skey);
+                painted = true;
+            }
+        }
+    }
+    if resized {
+        gt.dims = dims;
+    }
+    if painted {
+        gt.next_paint = now + 0.15;
+    }
+}
+
+#[derive(Resource, Default)]
 pub struct LensOverlay {
     tex: Handle<Image>,
     dims: (usize, usize),
@@ -620,6 +761,12 @@ pub struct PlumShadow {
     #[texture(101)]
     #[sampler(102)]
     pub lens_tex: Handle<Image>,
+    #[texture(103)]
+    #[sampler(104)]
+    pub ground_tex: Handle<Image>,
+    #[texture(105)]
+    #[sampler(106)]
+    pub strata_tex: Handle<Image>,
 }
 
 impl Default for PlumShadow {
@@ -631,6 +778,8 @@ impl Default for PlumShadow {
             env: Vec4::ZERO,
             lens_info: Vec4::ZERO,
             lens_tex: Handle::default(),
+            ground_tex: Handle::default(),
+            strata_tex: Handle::default(),
         }
     }
 }
@@ -646,6 +795,7 @@ pub fn spawn_terrain(
     mut commands: Commands,
     sim: Res<Sim>,
     mut chunks: ResMut<TerrainChunks>,
+    mut gt: ResMut<GroundTextures>,
     mut overlay: ResMut<LensOverlay>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
@@ -656,6 +806,21 @@ pub fn spawn_terrain(
 ) {
     let (mw, md) = (sim.0.height.width(), sim.0.height.height());
     let tex = images.add(make_lens_image(mw, md));
+    let mut gimg = make_data_image(mw, md, [0, 0, 0, 0]);
+    if let Some(data) = gimg.data.as_mut() {
+        paint_ground_tex(&sim.0, data);
+    }
+    let mut simg = make_data_image(mw, md, [0, 0, 0, 0]);
+    if let Some(data) = simg.data.as_mut() {
+        paint_strata_tex(&sim.0, data);
+    }
+    let ground_tex = images.add(gimg);
+    let strata_tex = images.add(simg);
+    gt.ground = ground_tex.clone();
+    gt.strata = strata_tex.clone();
+    gt.dims = (mw, md);
+    gt.ground_key = Some((sim.0.instance, sim.0.water.depth.marked_stamp(), sim.0.water.riverbed.marked_stamp(), sim.0.forestry.flood_days.stamp(), sim.0.water.canal.stamp()));
+    gt.strata_key = Some((sim.0.instance, sim.0.height.stamp(), sim.0.water.revision));
     overlay.tex = tex.clone();
     overlay.dims = (mw, md);
     overlay.instance = 0;
@@ -664,6 +829,8 @@ pub fn spawn_terrain(
     ext.env.x = Palette::at(season.phase).winter;
     ext.lens_info = Vec4::new(0.0, mw as f32 * CELL_SIZE, md as f32 * CELL_SIZE, 0.0);
     ext.lens_tex = tex;
+    ext.ground_tex = ground_tex;
+    ext.strata_tex = strata_tex;
     chunks.material = materials.add(TerrainMaterial {
         base: StandardMaterial { perceptual_roughness: 1.0, reflectance: 0.05, ..default() },
         extension: ext,
@@ -755,7 +922,7 @@ fn update_terrain_chunks(
     cam: Query<&Transform, With<MainCamera>>,
     mut backlog: ResMut<MeshBacklog>,
     mut cursor: Local<usize>,
-    mut settled: Local<Option<[(u64, u64); 7]>>,
+    mut settled: Local<Option<[(u64, u64); 8]>>,
 ) {
     backlog.terrain = true;
     let Some(campos) = cam.iter().next().map(|t| t.translation) else { return };
@@ -1220,15 +1387,6 @@ fn world_color(s: &SimState, p: &Palette, x: i32, y: i32) -> Rgb {
     let rock_c = mix(STONE_SHADE_ALBEDO, p.rock, (0.55 + sunny * 0.9 + patch * 0.3).clamp(0.0, 1.0));
     let soil = smooth(0.35, pal::ROCK_SLOPE_MIN, slope) * (1.0 - rock);
     c = mix(c, pal::MUD, soil * 0.55);
-    let (sx, sy) = (x.clamp(0, s.world.size as i32 - 1) as usize, y.clamp(0, s.world.size as i32 - 1) as usize);
-    let si = sy * s.world.size + sx;
-    let gravel = (s.water.env.strata.active[0][si] / 0.08).clamp(0.0, 1.0);
-    let mud = (s.water.env.strata.active[3][si] / 0.12).clamp(0.0, 1.0);
-    if gravel > 0.1 {
-        c = mix(c, BED_PEBBLE, gravel * 0.35 * (1.0 - rock));
-    } else if mud > 0.2 {
-        c = mix(c, SHORE_WET, (mud - 0.2) * 0.22 * (1.0 - rock));
-    }
     let litter = smooth(0.15, 0.6, patch_noise(x as f32, y as f32, 5.0, 3) * 0.5 + 0.5) * p.autumn * veg.max(0.4);
     c = mix(c, pal::AUTUMN_RUST, litter * 0.35 * (1.0 - rock));
     c = mix(c, rock_c, rock);
@@ -1259,20 +1417,25 @@ impl ShoreField {
         }
         let raw_depth = Field::new(cx, cy, |x, y| at(&s.water.depth, x, y));
         let depth = Field::new(cx, cy, |x, y| blur8(|i, j| raw_depth.get(i, j), x, y));
-        let raw_wet = Field::new(cx, cy, |x, y| smooth(BED_FILM * 0.5, 0.035, raw_depth.get(x, y)));
+        let raw_wet = Field::new(cx, cy, |x, y| smooth(0.0015, 0.035, raw_depth.get(x, y)));
         let wet = Field::new(cx, cy, |x, y| blur8(|i, j| raw_wet.get(i, j), x, y));
         let raw_bed = Field::new(cx, cy, |x, y| {
-            let d = raw_depth.get(x, y);
-            let rb = at(&s.water.riverbed, x, y);
-            let rv = river_cell(s, x, y) * 0.45;
-            rb.max(rv).max(smooth(BED_FILM, 0.03, d))
+            let ix = x.clamp(0, s.height.width() as i32 - 1) as usize;
+            let iy = y.clamp(0, s.height.height() as i32 - 1) as usize;
+            cell_flow_wear(s, iy * s.height.width() + ix)
         });
         let bed = Field::new(cx, cy, |x, y| blur8(|i, j| raw_bed.get(i, j), x, y));
+        let raw_bank = Field::new(cx, cy, |x, y| {
+            let d = raw_depth.get(x, y);
+            let fd = at(&s.forestry.flood_days, x, y);
+            let pond = smooth(0.035, 0.12, d) * smooth(0.8, 3.0, fd);
+            raw_bed.get(x, y).max(pond)
+        });
         let near = Field::new(cx, cy, |x, y| {
             let mut m = 0.0f32;
             for dy in -2..=2 {
                 for dx in -2..=2 {
-                    let src = raw_wet.get(x + dx, y + dy).max(raw_bed.get(x + dx, y + dy) * 0.8);
+                    let src = raw_bank.get(x + dx, y + dy);
                     if src <= 0.05 { continue; }
                     let d = ((dx * dx + dy * dy) as f32).sqrt();
                     m = m.max(src * (1.0 - smooth(0.15, 1.85, d)));
@@ -1330,11 +1493,11 @@ impl ShoreField {
     fn sample(&self, mut c: Rgb, p: &Palette, wx: f32, wy: f32, h: f32, mask: f32) -> (Rgb, [f32; 2], [f32; 2]) {
         let near = self.near.bicubic(wx, wy).clamp(0.0, 1.0);
         let bed_raw = self.bed.bicubic(wx, wy).clamp(0.0, 1.0).max(smooth(0.32, 0.65, mask) * 0.7);
-        if near <= 0.01 && bed_raw <= 0.02 {
-            return (c, [0.0, 0.0], [0.0, 0.0]);
-        }
         let depth = self.depth.bicubic(wx, wy).max(0.0);
         let wet_raw = self.wet.bicubic(wx, wy).clamp(0.0, 1.0);
+        if near <= 0.01 && bed_raw <= 0.02 && wet_raw <= 0.01 && depth <= 0.001 {
+            return (c, [0.0, 0.0], [0.0, 0.0]);
+        }
         let lvl = self.level_at(wx, wy);
         let bank_h = if lvl.is_finite() { h - lvl } else { 1.0 };
 
@@ -1343,9 +1506,8 @@ impl ShoreField {
 
         let low_bank = 1.0 - smooth(-0.02, 0.28, bank_h);
         let shore_w = (near * low_bank).max(bed_raw * low_bank * 0.85).clamp(0.0, 1.0);
-        let in_water = smooth(0.002, 0.03, depth).max((1.0 - smooth(-0.03, 0.04, bank_h)) * smooth(0.20, 0.55, wet_raw));
-        let bed_w = (bed_raw * (1.0 - smooth(0.04, 0.22, bank_h))).max(in_water).clamp(0.0, 1.0);
-        let wet_w = ((1.0 - smooth(-0.02, 0.14, bank_h)) * wet_raw.max(smooth(0.002, 0.025, depth))).clamp(0.0, 1.0);
+        let bed_w = (bed_raw * (1.0 - smooth(0.04, 0.22, bank_h))).clamp(0.0, 1.0);
+        let wet_w = ((1.0 - smooth(-0.02, 0.14, bank_h)) * wet_raw.max(smooth(0.0015, 0.03, depth))).clamp(0.0, 1.0);
         let depth_w = (depth / 0.55).clamp(0.0, 1.0);
         (c, [bed_w, shore_w], [wet_w, depth_w])
     }
@@ -1366,7 +1528,7 @@ pub fn canal_subdivisions(s: &SimState, cx: usize, cy: usize) -> usize {
     for y in y0..y1 {
         for x in x0..x1 {
             if *s.water.canal.get(x, y).unwrap() { return 4; }
-            if *s.world.river.get(x, y).unwrap() || *s.water.depth.get(x, y).unwrap() > BED_FILM || *s.water.riverbed.get(x, y).unwrap() >= 0.2 {
+            if *s.world.river.get(x, y).unwrap() || *s.water.depth.get(x, y).unwrap() > 0.035 || *s.water.riverbed.get(x, y).unwrap() >= 0.2 {
                 fine = RIVER_SUBDIVISIONS;
             }
         }
@@ -1691,24 +1853,32 @@ fn blob(d: &mut Detail, centre: Vec3, r: Vec3, yaw: f32, lean: f32, dark: Rgb, l
     }
 }
 
-fn grass_tuft(d: &mut Detail, centre: Vec3, yaw: f32, height: f32, dark: Rgb, light: Rgb) {
-    let name = if (centre.x*2.3+centre.z*1.7).sin()>0.60 {"DryTuft"} else {"MeadowTuft"};
-    let grass=crate::entities_render::grass_asset::geometry(name,1);
-    let base=d.pos.len() as u32;let rot=Quat::from_rotation_y(yaw);
-    for (p,n) in grass.positions.iter().zip(&grass.normals) {
-        let local=Vec3::from_array(*p)*height;
-        d.pos.push((centre+rot*local).to_array());d.nor.push((rot*Vec3::from_array(*n)).to_array());
+fn named_tuft(d: &mut Detail, name: &str, centre: Vec3, yaw: f32, height: f32, dark: Rgb, light: Rgb) {
+    let grass = crate::entities_render::grass_asset::geometry(name, 1);
+    let base = d.pos.len() as u32;
+    let rot = Quat::from_rotation_y(yaw);
+    for (p, n) in grass.positions.iter().zip(&grass.normals) {
+        let local = Vec3::from_array(*p) * height;
+        d.pos.push((centre + rot * local).to_array());
+        d.nor.push((rot * Vec3::from_array(*n)).to_array());
         let dc = crate::palette::display_linear(mix(dark, light, (local.y / 0.38).clamp(0.0, 1.0)));
         d.col.push([dc[0], dc[1], dc[2], 1.0]);
-        d.uv.push([0.0,0.0]);d.uv1.push([local.y.max(0.0).powi(2)*0.60,local.y.clamp(0.0,1.0)]);
+        d.uv.push([0.0, 0.0]);
+        d.uv1.push([local.y.max(0.0).powi(2) * 0.60, local.y.clamp(0.0, 1.0)]);
     }
-    d.idx.extend(grass.indices.iter().map(|i|i+base));
+    d.idx.extend(grass.indices.iter().map(|i| i + base));
+}
+
+fn grass_tuft(d: &mut Detail, centre: Vec3, yaw: f32, height: f32, dark: Rgb, light: Rgb) {
+    let name = if (centre.x * 2.3 + centre.z * 1.7).sin() > 0.60 { "DryTuft" } else { "MeadowTuft" };
+    named_tuft(d, name, centre, yaw, height, dark, light);
 }
 
 const DETAIL_DENSITY: f32 = 0.28;
 
 fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field: &GroundField, d: &mut Detail) {
     let (w, h) = (s.height.width() as i32, s.height.height() as i32);
+    let st = &s.water.env.strata;
     for y in y0..y0 + CHUNK as i32 {
         for x in x0..x0 + CHUNK as i32 {
             if x >= w - 1 || y >= h - 1 {
@@ -1717,14 +1887,25 @@ fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field:
             let r = (noise(x * 7 + 3, y * 5 - 11) * 0.5 + 0.5, noise(x * 13 - 5, y * 3 + 17) * 0.5 + 0.5, noise(x - 29, y * 11 + 2) * 0.5 + 0.5);
             let (fx, fz) = (r.1 * 0.8 + 0.1, r.2 * 0.8 + 0.1);
             let depth = at(&s.water.depth, x, y);
-            let mut near_water = false;
-            let mut dry_upland = true;
+            let mut near_channel = false;
+            let mut near_marsh = false;
+            let mut upland_ok = true;
             for dy in -1..=2 {
                 for dx in -1..=2 {
-                    let wet = at(&s.water.depth, x + dx, y + dy) > BED_FILM || at(&s.water.riverbed, x + dx, y + dy) >= 0.2;
-                    dry_upland &= !wet;
-                    if dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1 && wet {
-                        near_water = true;
+                    let nx = (x + dx).clamp(0, w - 1) as usize;
+                    let ny = (y + dy).clamp(0, h - 1) as usize;
+                    let ni = ny * s.world.size + nx;
+                    let nd = s.water.depth.as_slice()[ni];
+                    let wear = cell_flow_wear(s, ni);
+                    let flood = cell_flood_maturity(s, ni);
+                    let ch = wear >= 0.25;
+                    let marsh = flood >= 0.55 && wear < 0.35;
+                    if nd >= 0.08 || wear >= 0.22 || flood >= 0.26 {
+                        upland_ok = false;
+                    }
+                    if (0..=1).contains(&dx) && (0..=1).contains(&dy) {
+                        near_channel |= ch;
+                        near_marsh |= marsh;
                     }
                 }
             }
@@ -1732,20 +1913,32 @@ fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field:
             let ground = field.fine(s, x as f32 + fx, y as f32 + fz);
             let c = Vec3::new(wx + fx * CELL_SIZE, ground, wz + fz * CELL_SIZE);
             let yaw = r.2 * std::f32::consts::TAU;
-            let gravel = s.water.env.strata.active[0][y as usize * s.world.size + x as usize];
-            let cobble_chance = if gravel >= 0.015 { 0.42 } else { 0.10 };
-            if near_water && depth < 0.42 && slope_at(s, x, y) < 0.72 && r.0 < cobble_chance {
-                let is_cobble = gravel >= 0.015 || r.0 < 0.06;
-                let s0 = if is_cobble { 0.11 + r.1 * 0.12 } else { 0.06 + r.1 * 0.07 };
-                let s1 = if is_cobble { 0.08 + r.2 * 0.09 } else { 0.05 + r.2 * 0.05 };
-                let h0 = if is_cobble { 0.045 + r.1 * 0.035 } else { 0.028 };
-                let tone = mix(BED_PEBBLE, pal::STONE, r.1 * 0.7);
+            let si = y as usize * s.world.size + x as usize;
+            let gravel = st.active[0][si];
+            let mud = st.active[3][si];
+            let bedrock = st.total_soil(si) < 0.04;
+            let slope = slope_at(s, x, y);
+            let cobble_chance = if gravel >= 0.015 { 0.42 } else if bedrock { 0.22 } else { 0.0 };
+            if near_channel && depth < 0.42 && slope < 0.72 && r.0 < cobble_chance {
+                let is_cobble = gravel >= 0.015;
+                let s0 = if is_cobble { 0.11 + r.1 * 0.12 } else { 0.09 + r.1 * 0.09 };
+                let s1 = if is_cobble { 0.08 + r.2 * 0.09 } else { 0.07 + r.2 * 0.07 };
+                let h0 = if is_cobble { 0.045 + r.1 * 0.035 } else { 0.035 + r.1 * 0.025 };
+                let tone = if bedrock && !is_cobble { pal::STONE_SHADE } else { mix(BED_PEBBLE, pal::STONE, r.1 * 0.7) };
                 let dark = if depth > BED_FILM { BED_DARK } else { SHORE_WET };
                 let light = if depth > BED_FILM { mix(tone, BED_DARK, (depth / 0.5).clamp(0.0, 0.45)) } else { mix(tone, p.wetland, 0.18 * (1.0 - p.winter)) };
                 blob(d, c + Vec3::Y * (h0 * 0.35), Vec3::new(s0, h0, s1), yaw, (r.1 - 0.5) * 0.15, dark, light);
                 continue;
             }
-            if r.0 > DETAIL_DENSITY || !dry_upland || slope_at(s, x, y) > 0.45 || at(&s.height, x, y) / maxh > 0.62 {
+            if near_marsh && !near_channel && depth < 0.24 && slope < 0.45 && (mud >= 0.008 || s.forestry.flood_days.as_slice()[si] >= 10.0) && r.0 < 0.36 {
+                let kind = if r.1 > 0.84 && depth < 0.14 { "Cattail" } else { "Sedge" };
+                let height = (0.78 + r.2 * 0.38) * (1.0 - p.winter * 0.38);
+                let base_col = mix(p.wetland, p.grass_deep, 0.45);
+                let tip_col = mix(mix(p.grass_light, p.wetland, 0.35), p.snow, p.winter * 0.55);
+                named_tuft(d, kind, c, yaw, height, base_col, tip_col);
+                continue;
+            }
+            if r.0 > DETAIL_DENSITY || !upland_ok || slope > 0.45 || at(&s.height, x, y) / maxh > 0.62 {
                 continue;
             }
             let kind = r.0 / DETAIL_DENSITY;
@@ -1764,5 +1957,71 @@ fn scatter_detail(s: &SimState, p: &Palette, maxh: f32, x0: i32, y0: i32, field:
                 blob(d, c + Vec3::Y * 0.025, Vec3::new(0.15, 0.075, 0.11), yaw, 0.0, pal::STONE_SHADE, top);
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_flat_sim(n: usize) -> SimState {
+    let mut z = vec![0.0f32; n * n];
+    for y in 0..n {
+        let slope = (n - 1 - y) as f32 * 0.015;
+        for x in 0..n {
+            let bank = if (13..=16).contains(&x) { 0.0 } else { 1.2 };
+            z[y * n + x] = 3.0 + slope + bank;
+        }
+    }
+    let map = sim::worldgen::RealMap {
+        cell_m: 1.0,
+        inflows: &[(15, 0, 1.5)],
+        cover: None,
+        flora: "default",
+        climate: sim::env::ClimateProfile::boreal_continental(),
+        sea_level_m: 380.0,
+    };
+    let world = sim::worldgen::from_heights(1, n, z, &map).unwrap();
+    SimState::from_world_with_flora(1, world, "default")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rain_puddle_does_not_carve_channel_or_stamp_flow_wear() {
+        let mut s = test_flat_sim(32);
+        let i = 16 * 32 + 4;
+        s.world.river[i] = false;
+        s.water.riverbed[i] = 0.0;
+        s.water.depth[i] = 0.025;
+        assert_eq!(river_cell(&s, 4, 16), 0.0);
+        let mut gdata = Vec::new();
+        paint_ground_tex(&s, &mut gdata);
+        assert_eq!(gdata[i * 4], 0);
+        assert_eq!(gdata[i * 4 + 1], 0);
+        assert!(gdata[i * 4 + 2] > 100);
+        s.forestry.flood_days[i] = 14.0;
+        paint_ground_tex(&s, &mut gdata);
+        assert_eq!(gdata[i * 4], 0);
+        assert_eq!(gdata[i * 4 + 1], 255);
+    }
+
+    #[test]
+    fn strata_texture_encodes_bedrock_and_active_fractions() {
+        let mut s = test_flat_sim(32);
+        let rock_i = 8 * 32 + 4;
+        let sand_i = 16 * 32 + 4;
+        let st = &mut s.water.env.strata;
+        for m in 0..4 {
+            st.active[m][rock_i] = 0.0;
+            st.sub[m][rock_i] = 0.0;
+            st.active[m][sand_i] = if m == 1 { 0.4 } else { 0.0 };
+        }
+        let mut sdata = Vec::new();
+        paint_strata_tex(&s, &mut sdata);
+        assert_eq!(&sdata[rock_i * 4..rock_i * 4 + 4], &[0, 0, 0, 0]);
+        assert_eq!(sdata[sand_i * 4], 0);
+        assert_eq!(sdata[sand_i * 4 + 1], 255);
+        assert_eq!(sdata[sand_i * 4 + 2], 0);
+        assert_eq!(sdata[sand_i * 4 + 3], 0);
     }
 }

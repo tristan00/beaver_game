@@ -48,10 +48,11 @@ pub enum CanalGrowth { Deepen, Raftable, Widen, Extend, Raise }
 
 static CONTENT: OnceLock<Content> = OnceLock::new();
 
-static EMBEDDED: [(&str, &str); 9] = [
+static EMBEDDED: [(&str, &str); 10] = [
     ("buildings.toml", include_str!("../content/buildings.toml")),
     ("directives.toml", include_str!("../content/directives.toml")),
     ("flora.toml", include_str!("../content/flora.toml")),
+    ("predators.toml", include_str!("../content/predators.toml")),
     ("goods.toml", include_str!("../content/goods.toml")),
     ("jobs.toml", include_str!("../content/jobs.toml")),
     ("names.toml", include_str!("../content/names.toml")),
@@ -582,6 +583,7 @@ struct Flora {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct File {
+    predator: Vec<crate::fauna::PredatorSpec>,
     good: Vec<GoodRow>,
     repair_fallback: Vec<Amount>,
     works: Option<Works>,
@@ -598,6 +600,7 @@ struct File {
 
 #[derive(Debug)]
 pub struct Content {
+    pub predators: Vec<crate::fauna::PredatorSpec>,
     pub goods: Vec<GoodRow>,
     pub food: Good,
     pub repair_fallback: Vec<Amount>,
@@ -653,6 +656,7 @@ impl Content {
         LOADING.with(|l| *l.borrow_mut() = None);
         let mut c = File::default();
         for f in parsed? {
+            c.predator.extend(f.predator);
             c.good.extend(f.good);
             c.repair_fallback.extend(f.repair_fallback);
             c.works = c.works.or(f.works);
@@ -759,7 +763,9 @@ impl Content {
             }
         }
         check(c.directive.iter().any(|d| d.key == "Balanced") && c.directive.iter().any(|d| d.key == "Projects"), || "directives: Balanced and Projects required".into())?;
+        crate::fauna::validate_predators(&c.predator)?;
         Ok(Content {
+            predators: c.predator,
             goods: c.good, food, repair_fallback: c.repair_fallback, works: c.works.ok_or("content: buildings: no `works`")?, buildings: c.building, resources: c.resource, jobs: c.job, trees: c.tree, plants: c.plant, tree_flora, plant_flora,
             directives: c.directive,
             names: c.names.into_iter().map(|(k, v)| (k, v.into_iter().map(|w| &*Box::leak(w.into_boxed_str())).collect())).collect(),

@@ -26,6 +26,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
 
       - name: Bump version
         env:
@@ -44,6 +47,8 @@ jobs:
           echo "VERSION=$new" >> "$GITHUB_ENV"
           echo "Releasing $old -> $new"
 
+      - name: Behavior tests
+        run: python tools/check.py
       - run: cargo build --profile dist --locked --bin beaver_colony
       - run: mv target/dist/beaver_colony.exe "beaver_colony-v$VERSION-windows-x86_64.exe"
 

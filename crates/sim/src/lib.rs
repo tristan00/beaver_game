@@ -1,5 +1,6 @@
 pub mod runtime;
 pub mod diagnostics;
+pub mod inspection;
 pub mod save;
 
 pub use rules::{

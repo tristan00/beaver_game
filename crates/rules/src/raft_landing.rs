@@ -90,6 +90,13 @@ pub struct Fleet {
 }
 
 impl Fleet {
+    pub fn continuation(&self) -> Continuation {
+        (self.regions.clone(), self.wet.clone(), self.had_switches, self.regions_key, self.recent_routes.clone(), self.route_paths.clone())
+    }
+
+    pub fn restore_continuation(&mut self, c: Continuation) {
+        (self.regions, self.wet, self.had_switches, self.regions_key, self.recent_routes, self.route_paths) = c;
+    }
     pub fn get(&self, id: u32) -> Option<&Raft> {
         self.rafts.iter().find(|b| b.id == id)
     }
@@ -120,6 +127,8 @@ impl Fleet {
         }
     }
 }
+
+pub type Continuation = (Vec<u32>, Vec<bool>, bool, Option<(u64, u64, u64)>, Vec<(f64, Vec<Cell>)>, BTreeMap<(BuildingId, BuildingId), Vec<Cell>>);
 
 pub const RAFT_ICE_M: f32 = crate::tuning::water::ICE_WALK_M;
 

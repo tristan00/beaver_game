@@ -81,7 +81,7 @@ pub struct Wildlife {
     pub food: FoodIndex,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FoodIndex {
     day: Option<i64>,
     pub across: usize,

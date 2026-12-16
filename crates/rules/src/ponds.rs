@@ -113,6 +113,19 @@ pub struct Ponds {
     beaver_hash: Option<u64>,
 }
 
+pub type Continuation = (BTreeMap<PondId, (usize, Cell)>, BTreeMap<PondId, HashSet<Cell>>, BTreeMap<PondId, f32>,
+    BTreeMap<PondId, Modifier>, BTreeSet<PondId>, Option<(i64, usize, usize)>, Option<u64>);
+
+impl Ponds {
+    pub fn continuation(&self) -> Continuation {
+        (self.water.clone(), self.flooded.clone(), self.crowding.clone(), self.leader_aura.clone(), self.populated.clone(), self.cache_key, self.beaver_hash)
+    }
+
+    pub fn restore_continuation(&mut self, c: Continuation) {
+        (self.water, self.flooded, self.crowding, self.leader_aura, self.populated, self.cache_key, self.beaver_hash) = c;
+    }
+}
+
 mod directive_wire {
     use super::{BTreeMap, BTreeSet, PondDirective, PondId};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};

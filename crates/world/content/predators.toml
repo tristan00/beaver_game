@@ -1,0 +1,41 @@
+[[predator]]
+species = "GrayWolf"
+prey = ["NorthAmericanBeaver", "EurasianBeaver", "WhiteTailedDeer", "RoeDeer", "RedDeer", "SnowshoeHare", "EuropeanBrownHare", "MountainHare"]
+prefer_beavers = true
+limit = 3
+hunt_range = 40.0
+warning_range = 22.0
+roam_speed = 10.0
+chase_speed = 58.0
+chase_days = 1.8
+rest_days = 0.6
+roam_radius = 30.0
+description = "Pursues exposed beavers, deer and hares; wide-ranging and persistent"
+
+[[predator]]
+species = "EasternCoyote"
+prey = ["NorthAmericanBeaver", "EurasianBeaver", "SnowshoeHare", "EuropeanBrownHare", "MountainHare"]
+prefer_beavers = false
+limit = 2
+hunt_range = 28.0
+warning_range = 18.0
+roam_speed = 10.0
+chase_speed = 54.0
+chase_days = 1.2
+rest_days = 0.9
+roam_radius = 36.0
+description = "Favors hares; takes exposed beavers when other prey is absent"
+
+[[predator]]
+species = "EurasianLynx"
+prey = ["NorthAmericanBeaver", "EurasianBeaver", "RoeDeer", "SnowshoeHare", "EuropeanBrownHare", "MountainHare"]
+prefer_beavers = false
+limit = 1
+hunt_range = 12.0
+warning_range = 6.0
+roam_speed = 7.5
+chase_speed = 65.0
+chase_days = 0.8
+rest_days = 1.5
+roam_radius = 14.0
+description = "Makes short, fast attacks on nearby roe deer, hares and exposed beavers"

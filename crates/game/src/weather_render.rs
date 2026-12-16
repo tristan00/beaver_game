@@ -26,8 +26,8 @@ struct PrecipFx {
 
 fn spawn_precip(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     let mat = materials.add(StandardMaterial { base_color: Color::WHITE, unlit: true, alpha_mode: AlphaMode::Blend, cull_mode: None, ..default() });
-    let rain_mesh = meshes.add(Plane3d::default().mesh().size(0.001, 0.001));
-    let snow_mesh = meshes.add(Plane3d::default().mesh().size(0.001, 0.001));
+    let rain_mesh = meshes.add(fx_mesh());
+    let snow_mesh = meshes.add(fx_mesh());
     let rain_entity = commands.spawn((Mesh3d(rain_mesh.clone()), MeshMaterial3d(mat.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, bevy::camera::visibility::NoFrustumCulling)).id();
     let snow_entity = commands.spawn((Mesh3d(snow_mesh.clone()), MeshMaterial3d(mat), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, bevy::camera::visibility::NoFrustumCulling)).id();
     commands.insert_resource(PrecipFx { rain_mesh, snow_mesh, rain_entity, snow_entity, last_sig: None });
@@ -44,6 +44,14 @@ pub fn wind_direction(days: f64) -> Vec2 { Vec2::from_angle(1.1 + 0.6 * (days as
 
 fn wrap(x: f32, centre: f32, width: f32) -> f32 {
     centre + (x - centre + width * 0.5).rem_euclid(width) - width * 0.5
+}
+
+fn fx_mesh() -> Mesh {
+    Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0; 3]; 3])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0; 4]; 3])
+        .with_inserted_indices(bevy::mesh::Indices::U32(vec![0, 1, 2]))
 }
 
 fn write_precip_mesh(meshes: &mut Assets<Mesh>, handle: &Handle<Mesh>, pos: Vec<[f32; 3]>, col: Vec<[f32; 4]>, idx: Vec<u32>) -> bool {
@@ -179,7 +187,7 @@ fn fall(
 struct SurfaceFx { mesh: Handle<Mesh>, entity: Entity, trees: Vec<Vec3>, next_refresh: f32, last_sig: Option<(u32, IVec3)> }
 
 fn spawn_surface_fx(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let mesh = meshes.add(Plane3d::default().mesh().size(0.001, 0.001));
+    let mesh = meshes.add(fx_mesh());
     let mat = materials.add(StandardMaterial { base_color: Color::WHITE, unlit: true, alpha_mode: AlphaMode::Blend, cull_mode: None, ..default() });
     let entity = commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, bevy::camera::visibility::NoFrustumCulling)).id();
     commands.insert_resource(SurfaceFx { mesh, entity, trees: Vec::new(), next_refresh: 0.0, last_sig: None });
@@ -222,14 +230,12 @@ fn surface_fx(
     let origin = orbit.target + Vec3::Y * 3.0;
     if let Ok(mut tr) = transforms.get_mut(fx.entity) { tr.translation = origin; }
     let mut positions = Vec::new();
-    let mut normals = Vec::new();
     let mut colors = Vec::new();
     let mut indices = Vec::new();
     let mut quad = |points: [Vec3; 4], color: [f32; 4]| {
         let base = positions.len() as u32;
         for p in points {
             positions.push((p - origin).to_array());
-            normals.push([0.0, 1.0, 0.0]);
             colors.push(color);
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -270,10 +276,26 @@ fn surface_fx(
         let b = spin * Vec3::Z * 0.13;
         quad([center - a, center - b, center + a, center + b], [0.62 + hash(i as u32, 9) * 0.20, 0.24 + hash(i as u32, 10) * 0.18, 0.05, (1.0 - phase).min(0.3) * 3.0]);
     }
-    if let Some(mut mesh) = meshes.get_mut(&fx.mesh) {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-        mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+    let shown = write_precip_mesh(&mut meshes, &fx.mesh, positions, colors, indices);
+    if let Ok(mut v) = vis.get_mut(fx.entity) { v.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden }); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weather_meshes_keep_matching_attributes_when_particle_counts_change() {
+        let mut meshes = Assets::<Mesh>::default();
+        let handle = meshes.add(fx_mesh());
+        for n in [4, 120, 1088, 12] {
+            let indices = (0..n as u32).step_by(4).flat_map(|i| [i, i + 1, i + 2, i, i + 2, i + 3]).collect();
+            assert!(write_precip_mesh(&mut meshes, &handle, vec![[0.0; 3]; n], vec![[1.0; 4]; n], indices));
+            let mesh = meshes.get(&handle).unwrap();
+            assert_eq!(mesh.attributes().count(), 3);
+            assert!(mesh.attributes().all(|(_, values)| values.len() == n));
+            assert!(mesh.indices().unwrap().iter().all(|i| i < n));
+        }
+        assert!(!write_precip_mesh(&mut meshes, &handle, vec![], vec![], vec![]));
     }
 }

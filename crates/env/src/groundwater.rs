@@ -239,7 +239,7 @@ impl Groundwater {
         borders: [&[BorderCondition]; 4],
         dt_s: f64,
     ) -> f64 {
-        self.step_opts(strata, surface_h, ice_m, rain_m_s, evap_m_s, ground_frozen, borders, dt_s, true, dt_s, 1.0)
+        self.step_opts(strata, surface_h, ice_m, rain_m_s, evap_m_s, ground_frozen, borders, dt_s, true, dt_s)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -255,7 +255,6 @@ impl Groundwater {
         dt_s: f64,
         do_lateral: bool,
         dt_lateral_s: f64,
-        surf_scale: f32,
     ) -> f64 {
         let w = self.width;
         let h = self.height;
@@ -273,9 +272,6 @@ impl Groundwater {
         let mut evap_lost_m3 = 0.0f64;
 
         let frost_mult = if ground_frozen { 0.08 } else { 1.0 };
-        let keep_dry = |h_cur: f32, add: f32| -> f32 {
-            if surf_scale < 0.1 && h_cur <= 1.0e-4 && add < 1.0e-3 { 0.0 } else { add }
-        };
         for i in 0..n {
             let (sy, k, por, k_surf_raw) = strata.column_props(i);
             self.sy_col[i] = sy;
@@ -297,15 +293,11 @@ impl Groundwater {
                 let to_gw = rem_infil.min((cap_gw - self.water_m[i]).max(0.0));
                 self.water_m[i] += to_gw;
                 let runoff = (rain_m - to_vadose - to_gw).max(0.0);
-                let to_surf = keep_dry(surface_h[i], runoff * surf_scale);
-                surface_h[i] += to_surf;
-                self.cum_gw_out_m3 += (runoff - to_surf) as f64 * area;
+                surface_h[i] += runoff;
                 self.cum_infil_m3 += (to_vadose + to_gw) as f64 * area;
             } else if rain_m_s > 0.0 {
                 let rain_m = rain_m_s * dt;
-                let to_surf = keep_dry(surface_h[i], rain_m * surf_scale);
-                surface_h[i] += to_surf;
-                self.cum_gw_out_m3 += (rain_m - to_surf) as f64 * area;
+                surface_h[i] += rain_m;
             }
 
             if self.vadose_m[i] > vadose_cap * 0.55 && self.water_m[i] < cap_gw {
@@ -323,10 +315,8 @@ impl Groundwater {
                 let rem = self.vadose_m[i] - vadose_cap;
                 if rem > 0.0 {
                     self.vadose_m[i] -= rem;
-                    let to_surf = keep_dry(surface_h[i], rem * surf_scale);
-                    surface_h[i] += to_surf;
-                    self.cum_gw_out_m3 += (rem - to_surf) as f64 * area;
-                    self.cum_spring_m3 += to_surf as f64 * area;
+                    surface_h[i] += rem;
+                    self.cum_spring_m3 += rem as f64 * area;
                 }
             }
 
@@ -335,16 +325,14 @@ impl Groundwater {
                 let excess_m = (cur_head - strata.z[i]) * sy;
                 let exfil = excess_m.min(self.water_m[i]);
                 self.water_m[i] -= exfil;
-                let to_surf = keep_dry(surface_h[i], exfil * surf_scale);
-                surface_h[i] += to_surf;
-                self.cum_gw_out_m3 += (exfil - to_surf) as f64 * area;
+                surface_h[i] += exfil;
                 self.spring_rate[i] = exfil / dt.max(1.0e-3);
-                self.cum_spring_m3 += to_surf as f64 * area;
+                self.cum_spring_m3 += exfil as f64 * area;
             } else {
                 self.spring_rate[i] = 0.0;
                 let sh = surface_h[i];
                 if sh > 1.0e-5 && self.water_m[i] < cap_gw {
-                    let eta = strata.z[i] + sh;
+                    let eta = crate::water::pressure_head(strata.z[i], sh, ice_m[i]);
                     let dh = (eta - cur_head).max(0.0);
                     let grad = (1.0 + dh / (strata.z[i] - cur_head + 0.25)).min(4.0);
                     let k_infil = if n > 4096 && sh > 0.02 {
@@ -354,7 +342,7 @@ impl Groundwater {
                     };
                     let rate = k_infil * grad;
                     let max_take = (cap_gw - self.water_m[i]).max(0.0);
-                    let inf = (rate * dt * surf_scale).min(sh * 0.25).min(max_take);
+                    let inf = (rate * dt).min(sh * 0.25).min(max_take);
                     surface_h[i] -= inf;
                     self.water_m[i] += inf;
                     self.cum_infil_m3 += inf as f64 * area;
@@ -365,7 +353,7 @@ impl Groundwater {
                 let ice_damp = 1.0 - 0.88 * (ice_m[i] / 0.08).clamp(0.0, 1.0);
                 let pot = evap_m_s * dt * ice_damp;
                 if surface_h[i] > 1.0e-5 {
-                    let e = (pot * surf_scale).min(surface_h[i]);
+                    let e = pot.min(surface_h[i]);
                     surface_h[i] -= e;
                     evap_lost_m3 += e as f64 * area;
                 } else {
@@ -661,11 +649,9 @@ impl Groundwater {
                 if cur_head > strata.z[i] {
                     let excess = ((cur_head - strata.z[i]) * sy).min(self.water_m[i]);
                     self.water_m[i] -= excess;
-                    let to_surf = keep_dry(surface_h[i], excess * surf_scale);
-                    surface_h[i] += to_surf;
-                    self.cum_gw_out_m3 += (excess - to_surf) as f64 * area;
+                    surface_h[i] += excess;
                     self.spring_rate[i] += excess / dt.max(1.0e-3);
-                    self.cum_spring_m3 += to_surf as f64 * area;
+                    self.cum_spring_m3 += excess as f64 * area;
                 }
                 let sat_h = self.water_m[i] / sy;
                 self.head[i] = strata.bedrock[i] + sat_h;

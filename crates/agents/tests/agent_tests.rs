@@ -44,7 +44,7 @@ fn agents_ai_steps_beavers_wildlife_and_predators() {
 }
 
 #[test]
-fn stockpile_receives_carried_resources_instead_of_loose_drops() {
+fn stores_receive_cargo_and_full_stores_leave_recoverable_piles() {
     use rules::agents::{Dest, Load, Task, NO_STORE};
     let mut s = mini_state();
     s.resources.keep(|_| false);
@@ -59,16 +59,14 @@ fn stockpile_receives_carried_resources_instead_of_loose_drops() {
     for _ in 0..80 { agents::beavers::step(&mut s, STEP_DAYS); }
     assert_eq!(s.buildings.stores.stock_of(store, good), 4.0);
     assert!(s.work.piles.items.is_empty());
-    s.buildings.stores.put_at(store, good, 76.0).unwrap();
+    s.buildings.stores.put_at(store, good, kind.spec().capacity - 4.0).unwrap();
     let ag = s.agents.by_id.get_mut(&who).unwrap();
     ag.load = Some(Load::new(good, 4.0, false));
     ag.task = Task::Move { from: None, to: Dest::Store(store), good, haul: false };
     for _ in 0..20 { agents::beavers::step(&mut s, STEP_DAYS); }
-    assert_eq!(s.agents.get(who).unwrap().load.unwrap().amount, 4.0);
-    assert!(s.work.piles.items.is_empty());
-    let overflow = s.place_site(kind, (5, 14)).unwrap();
-    for _ in 0..80 { agents::beavers::step(&mut s, STEP_DAYS); }
-    assert_eq!(s.buildings.stores.stock_of(overflow, good), 4.0);
+    assert!(s.agents.get(who).unwrap().load.is_none());
+    assert_eq!(s.buildings.stores.stock_of(store, good), kind.spec().capacity);
+    assert_eq!(s.work.piles.items.iter().filter(|p| p.good == good).map(|p| p.amount).sum::<f32>(), 4.0);
 }
 
 #[test]
@@ -88,6 +86,59 @@ fn wildlife_eats_exposed_stock_and_books_the_loss() {
     assert!(eaten > 0.0);
     assert!((s.wildlife.eaten - eaten).abs() < 0.001);
     assert!((s.buildings.stores.consumed_total[good] - eaten).abs() < 0.001);
+}
+
+#[test]
+fn wildlife_notices_distant_food_but_cannot_eat_it_remotely() {
+    use rules::wildlife::{Animal, Doing, Food, Kind};
+    let mut s = mini_state();
+    s.steps = 10;
+    s.resources.keep(|_| false);
+    let store = s.place_site(rules::buildings::BuildingKind::of("Stockpile"), (5, 1)).unwrap();
+    let food = rules::buildings::Good::food();
+    s.buildings.stores.put_at(store, food, 8.0).unwrap();
+    s.wildlife.animals.clear();
+    s.wildlife.animals.push(Animal { id: 1, kind: Kind::WhiteTailedDeer, pos: (6.5, 31.5), heading: 0.0, pace: 0.0,
+        doing: Doing::Wander, leave_by: 100.0, path: Vec::new(), next_look: 100.0, track: Default::default() });
+    let mut noticed = false;
+    for _ in 0..32 {
+        s.wildlife.animals[0].doing = Doing::Wander;
+        s.wildlife.animals[0].path.clear();
+        s.wildlife.animals[0].pos = (6.5, 31.5);
+        s.time_days += 0.25;
+        agents::wildlife::step(&mut s, 0.01, false);
+        if matches!(s.wildlife.animals[0].doing, Doing::Feed { food: Food::Stockpile(id), .. } if id == store) { noticed = true; break; }
+    }
+    assert!(noticed);
+    s.wildlife.animals[0].path.clear();
+    agents::wildlife::step(&mut s, 0.1, false);
+    assert_eq!(s.buildings.stores.stock_of(store, food), 8.0);
+    assert!(matches!(s.wildlife.animals[0].doing, Doing::Wander));
+    assert!(rules::wildlife::AVOID_MAX < rules::wildlife::STORE_SEARCH_RADIUS);
+}
+
+#[test]
+fn every_predator_hunts_beavers_with_its_configured_prey_preference() {
+    use rules::{fauna::Species, predators::{Prey, WolfState}, wildlife::{Animal, Doing}};
+    for kind in [Species::GrayWolf, Species::EasternCoyote, Species::EurasianLynx] {
+        let mut s = mini_state();
+        agents::predators::summon(&mut s);
+        s.predators.wolves[0].kind = kind;
+        s.predators.wolves[0].pos = (10.5, 16.5);
+        s.wildlife.animals.clear();
+        s.wildlife.animals.push(Animal { id: 1, kind: Species::EuropeanBrownHare, pos: (9.5, 16.5), heading: 0.0, pace: 0.0,
+            doing: Doing::Wander, leave_by: 100.0, path: Vec::new(), next_look: 100.0, track: Default::default() });
+        agents::predators::step(&mut s, STEP_DAYS, false);
+        let WolfState::Pursue { prey, .. } = s.predators.wolves[0].state else { panic!("no prey for {kind:?}"); };
+        assert_eq!(matches!(prey, Prey::Beaver(_)), kind.predation().prefer_beavers);
+        s.wildlife.animals.clear();
+        s.predators.wolves[0].state = WolfState::Roam;
+        agents::predators::step(&mut s, STEP_DAYS, false);
+        assert!(matches!(s.predators.wolves[0].state, WolfState::Pursue { prey: Prey::Beaver(_), .. }));
+        s.time_days = kind.predation().chase_days + 0.1;
+        agents::predators::step(&mut s, STEP_DAYS, false);
+        assert_eq!(s.predators.wolves[0].state, WolfState::Roam);
+    }
 }
 
 #[test]

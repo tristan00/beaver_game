@@ -9,6 +9,41 @@ pub enum Diet { Browse, Insects, Fish, StreamPrey, Omnivore, Meat }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Habitat { Woodland, Open, Wetland, Shore, Stream }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PredatorSpec {
+    pub species: Species,
+    pub prey: Vec<Species>,
+    pub prefer_beavers: bool,
+    pub limit: usize,
+    pub hunt_range: f32,
+    pub warning_range: f32,
+    pub roam_speed: f32,
+    pub chase_speed: f32,
+    pub chase_days: f64,
+    pub rest_days: f64,
+    pub roam_radius: f32,
+    pub description: String,
+}
+
+pub fn validate_predators(rows: &[PredatorSpec]) -> Result<(), String> {
+    for species in Species::ALL.into_iter().filter(|s| s.predator()) {
+        if rows.iter().filter(|r| r.species == species).count() != 1 {
+            return Err(format!("predators: exactly one profile required for {}", species.name()));
+        }
+    }
+    for r in rows {
+        if !r.species.predator() || !(1..=crate::tuning::predators::MAX_WOLVES).contains(&r.limit) || r.prey.is_empty()
+            || r.prey.iter().enumerate().any(|(i, p)| p.predator() || r.prey[..i].contains(p))
+            || ![r.hunt_range as f64, r.warning_range as f64, r.roam_speed as f64, r.chase_speed as f64,
+                r.chase_days, r.rest_days, r.roam_radius as f64].into_iter().all(|v| v.is_finite() && v > 0.0)
+            || r.description.is_empty() {
+            return Err(format!("predators: invalid profile for {}", r.species.name()));
+        }
+    }
+    Ok(())
+}
+
 impl Species {
     pub const ALL: [Self; 18] = [Self::NorthAmericanBeaver, Self::EurasianBeaver, Self::WhiteTailedDeer, Self::RoeDeer, Self::RedDeer, Self::Moose, Self::SnowshoeHare, Self::EuropeanBrownHare, Self::MountainHare, Self::AmericanRobin, Self::BeltedKingfisher, Self::CanadaJay, Self::WhiteThroatedDipper, Self::GreyWagtail, Self::CommonSandpiper, Self::GrayWolf, Self::EasternCoyote, Self::EurasianLynx];
     pub fn index(self) -> usize { self as usize }
@@ -61,22 +96,19 @@ impl Species {
     pub fn beaver_fear(self) -> f32 { if self.bird() { 6.0 } else if self.hare() { 9.0 } else { 3.0 } }
     pub fn appetite(self) -> f32 { if self.bird() { 0.6 } else if self.hare() { 1.8 } else if self==Self::Moose { 8.0 } else { 4.0 } }
     pub fn prey(self) -> bool { self.hare() || matches!(self, Self::WhiteTailedDeer | Self::RoeDeer | Self::RedDeer) }
-    pub fn hunts(self, prey: Self) -> bool {
-        match self {
-            Self::GrayWolf => prey.prey(),
-            Self::EasternCoyote => prey.hare(),
-            Self::EurasianLynx => prey.hare() || prey==Self::RoeDeer,
-            _ => false,
-        }
+    pub fn predation(self) -> &'static PredatorSpec {
+        crate::content::content().predators.iter().find(|r| r.species == self).expect("predator profile")
     }
-    pub fn hunt_range(self) -> f32 { if self==Self::EurasianLynx {8.0} else {40.0} }
-    pub fn warning_range(self) -> f32 { if self==Self::EurasianLynx {6.0} else {22.0} }
-    pub fn hunts_beavers(self) -> bool { self==Self::GrayWolf }
+    pub fn hunts(self, prey: Self) -> bool { self.predator() && self.predation().prey.contains(&prey) }
+    pub fn hunt_range(self) -> f32 { self.predation().hunt_range }
+    pub fn warning_range(self) -> f32 { self.predation().warning_range }
+    pub fn hunts_beavers(self) -> bool { self.predator() && self.predation().prey.iter().any(|s| s.beaver()) }
     pub fn predator_speed(self, chase: bool) -> f32 {
-        match (self,chase) { (Self::EurasianLynx,true)=>65.0, (Self::EasternCoyote,true)=>54.0, (_,true)=>58.0, (Self::EurasianLynx,false)=>7.5, _=>10.0 }
+        let p = self.predation();
+        if chase { p.chase_speed } else { p.roam_speed }
     }
     pub fn prey_label(self) -> &'static str {
-        match self { Self::GrayWolf=>"Hunts deer, hares and exposed beavers",Self::EasternCoyote=>"Hunts hares; rests after feeding",_=>"Stalks roe deer and hares; rests after feeding" }
+        &self.predation().description
     }
 }
 
@@ -122,11 +154,29 @@ mod tests {
         assert!(GrayWolf.hunts(WhiteTailedDeer));
         assert!(!EasternCoyote.hunts(WhiteTailedDeer));
         assert!(EurasianLynx.hunts(RoeDeer));
-        assert!(!EurasianLynx.hunts_beavers());
+        for species in [GrayWolf, EasternCoyote, EurasianLynx] {
+            assert!(species.hunts_beavers());
+            assert!(species.hunts(NorthAmericanBeaver));
+            assert!(species.hunts(EurasianBeaver));
+        }
+        assert!(GrayWolf.predation().prefer_beavers);
+        assert!(!EurasianLynx.predation().prefer_beavers);
+        assert!(EurasianLynx.predation().chase_days < GrayWolf.predation().chase_days);
         assert!(AmericanRobin.awake(0.5));
         assert!(!AmericanRobin.awake(0.95));
         assert!(!MountainHare.awake(0.5));
         assert_eq!(BeltedKingfisher.diet(),Diet::Fish);
         assert_eq!(WhiteThroatedDipper.diet(),Diet::StreamPrey);
+    }
+
+    #[test]
+    fn predator_profiles_reject_missing_species_and_invalid_stats() {
+        let mut rows = crate::content::content().predators.clone();
+        assert!(validate_predators(&rows).is_ok());
+        rows[0].chase_speed = -1.0;
+        assert!(validate_predators(&rows).is_err());
+        rows = crate::content::content().predators.clone();
+        rows.pop();
+        assert!(validate_predators(&rows).is_err());
     }
 }

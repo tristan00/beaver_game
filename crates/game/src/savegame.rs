@@ -103,8 +103,8 @@ impl Plugin for SaveGamePlugin {
     }
 }
 
-fn playing(sim: &Sim) -> bool {
-    !sim.0.colony.is_collapsed()
+fn playing(sim: &Sim, menu: &crate::menu::Menu) -> bool {
+    menu.in_game() && !sim.0.colony.is_collapsed()
 }
 
 fn save_keys(keys: Res<ButtonInput<KeyCode>>, mut req: ResMut<SaveRequest>) {
@@ -114,8 +114,8 @@ fn save_keys(keys: Res<ButtonInput<KeyCode>>, mut req: ResMut<SaveRequest>) {
     }
 }
 
-fn autosave(time: Res<Time<Real>>, clock: Res<SimClock>, sim: Res<Sim>, current: Res<CurrentMap>, mut job: ResMut<SaveJob>) {
-    if clock.paused || !playing(&sim) {
+fn autosave(time: Res<Time<Real>>, clock: Res<SimClock>, sim: Res<Sim>, current: Res<CurrentMap>, mut job: ResMut<SaveJob>, menu: Res<crate::menu::Menu>) {
+    if clock.paused || !playing(&sim, &menu) {
         return;
     }
     job.played += time.delta_secs();
@@ -128,14 +128,14 @@ fn autosave(time: Res<Time<Real>>, clock: Res<SimClock>, sim: Res<Sim>, current:
     }
 }
 
-fn start_saves(mut req: ResMut<SaveRequest>, mut job: ResMut<SaveJob>, sim: Res<Sim>, current: Res<CurrentMap>, mut notices: ResMut<crate::hud::Notices>, time: Res<Time>, menu: Option<ResMut<crate::menu::Menu>>) {
+fn start_saves(mut req: ResMut<SaveRequest>, mut job: ResMut<SaveJob>, sim: Res<Sim>, current: Res<CurrentMap>, mut notices: ResMut<crate::hud::Notices>, time: Res<Time>, mut menu: ResMut<crate::menu::Menu>) {
     if !std::mem::take(&mut req.0) {
         return;
     }
-    if !playing(&sim) {
+    if !playing(&sim, &menu) {
         notices.push(vec![(Icon::Cross, BAD)], "Nothing to save yet", time.elapsed_secs());
-        if let Some(mut m) = menu.filter(|m| m.saved.is_some()) {
-            m.saved = Some(crate::menu::SaveNote::Failed("Nothing to save yet".into()));
+        if menu.saved.is_some() {
+            menu.saved = Some(crate::menu::SaveNote::Failed("Nothing to save yet".into()));
         }
         return;
     }
@@ -181,9 +181,56 @@ fn finish_saves(mut job: ResMut<SaveJob>, mut notices: ResMut<crate::hud::Notice
     }
 }
 
-fn save_on_exit(mut exits: MessageReader<AppExit>, sim: Res<Sim>, current: Res<CurrentMap>) {
-    if exits.read().next().is_none() || !playing(&sim) {
+fn save_on_exit(mut exits: MessageReader<AppExit>, sim: Res<Sim>, current: Res<CurrentMap>, menu: Res<crate::menu::Menu>, mut job: ResMut<SaveJob>) {
+    if exits.read().next().is_none() {
         return;
     }
-    let _ = sim::save::save(&sim.0, &map_name(&current.0), &auto_path());
+    if let Some(rx) = job.running.take() {
+        if let Ok(Err(e)) = rx.into_inner().unwrap().recv() { error!("Not saved: {e}"); }
+    }
+    if playing(&sim, &menu) {
+        if let Err(e) = sim::save::save(&sim.0, &map_name(&current.0), &auto_path()) { error!("Not saved on exit: {e}"); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quitting_title_preserves_autosave_and_quitting_play_saves_the_colony() {
+        struct WorkingDirectory(PathBuf);
+        impl Drop for WorkingDirectory {
+            fn drop(&mut self) { std::env::set_current_dir(&self.0).unwrap(); }
+        }
+        let original = WorkingDirectory(std::env::current_dir().unwrap());
+        let root = std::env::temp_dir().join(format!("beaver-save-exit-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(SAVE_DIR)).unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        let sentinel = b"existing player autosave";
+        std::fs::write(auto_path(), sentinel).unwrap();
+        let current = CurrentMap(MapChoice::first());
+        let mut setup = App::new();
+        setup.insert_resource(current.clone()).insert_resource(crate::cli::Cli::parse(Vec::<String>::new()).unwrap())
+            .add_plugins(crate::menu::MenuPlugin);
+        let menu = setup.world_mut().remove_resource::<crate::menu::Menu>().unwrap();
+        let (_, state) = sim::save::decode(include_bytes!("../../sim/tests/fixtures/format-28.sav")).unwrap();
+        let mut app = App::new();
+        app.add_message::<AppExit>().insert_resource(Sim(state)).insert_resource(current).insert_resource(menu)
+            .init_resource::<SaveJob>().add_systems(Update, save_on_exit);
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert_eq!(std::fs::read(auto_path()).unwrap(), sentinel);
+        app.world_mut().resource_mut::<crate::menu::Menu>().screen = None;
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        let (header, restored) = sim::save::load(&auto_path()).unwrap();
+        assert_eq!(header.format, sim::save::FORMAT);
+        assert_eq!(restored.colony.population(), app.world().resource::<Sim>().0.colony.population());
+        std::fs::remove_file(auto_path()).unwrap();
+        drop(app);
+        drop(original);
+        std::fs::remove_dir(root.join(SAVE_DIR)).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 }

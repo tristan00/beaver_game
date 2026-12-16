@@ -23,6 +23,7 @@ function Confirm-Release([string]$Revision) {
     if ($record.profile -ne 'release' -or $record.commit -ne $Revision -or $record.executable -ne $destination) {
         throw 'The release record does not match the final source and launch path.'
     }
+    if ($record.behavior_tests -ne 'passed') { throw 'This release has no passing behavior-test record.' }
     if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { throw 'The launch executable is missing.' }
     $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash
     if ($hash -ne $record.sha256) { throw 'The launch executable does not match the verified release build.' }
@@ -40,6 +41,8 @@ if ($VerifyOnly) {
 $built = $null
 Push-Location $sourceRoot
 try {
+    & python tools/check.py
+    if ($LASTEXITCODE -ne 0) { throw 'Behavior tests failed. The existing launch executable was not replaced.' }
     & cargo build --release --locked -p game --bin beaver_colony --message-format=json-render-diagnostics | ForEach-Object {
         $message = $_ | ConvertFrom-Json
         if ($message.reason -eq 'compiler-artifact' -and $message.target.name -eq 'beaver_colony' -and $message.executable) {
@@ -67,6 +70,7 @@ if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $hash) {
     source = $sourceRoot
     executable = $destination
     sha256 = $hash
+    behavior_tests = 'passed'
     built_utc = [DateTime]::UtcNow.ToString('o')
 } | ConvertTo-Json | Set-Content -LiteralPath $recordPath -Encoding UTF8
 Confirm-Release $revision

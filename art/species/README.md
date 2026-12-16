@@ -1,6 +1,6 @@
 # Species model and animation library
 
-This library is authored on `art/species-models-and-animation`. Its exports are now used by the game through the regional roster in `crates/world/src/fauna.rs`. That roster drives map populations, runtime model selection, and the main-menu animal list.
+This is the editable asset and animation library for the regional roster in `crates/world/src/fauna.rs`. The game currently embeds the two beaver GLBs. Its other 16 species use procedural meshes and animation; their exported GLBs here are production and review assets, not runtime dependencies. `crates/game/src/entities_render/species_assets.rs` is the authoritative embedded-model list.
 
 `source/` contains editable Blender scenes and per-species animation metadata. Exports are in `crates/game/assets/models/species/`. `review/` contains rendered views, motion previews, and exported-asset validation results. `inputs/` preserves the exact four starting mammal scenes used for reproducible builds; their SHA-256 hashes appear in the species metadata.
 
@@ -21,3 +21,9 @@ Beavers include locomotion, swimming, pushing, gnawing, bucking, paw and mouth c
 Validate an exported species with `python tools/species/validate.py SPECIES_ID`. Validation is single-threaded and should run under five seconds per species. It checks finite data, indices, normalized skin weights, required vertex attributes, exact timing, loop closure, and sampled ground contact. Rendering and visual review remain necessary: these checks do not prove anatomical accuracy or visual quality.
 
 Render motion previews with the Blender command above using `tools/species/motion_review.py`. This needs the Python `imageio_ffmpeg` package. Existing previews can be regenerated for selected species using `-- SPECIES_ID`.
+
+## Shared presentation standard
+
+Species must remain recognizable from their silhouette at gameplay zoom. Use smooth body normals, restrained coat markings, and the shared matte dry-fur finish (`DRY_FUR`) for beavers and procedural wildlife. Wet beavers retain their darker, smoother material. Keep feet in contact with terrain and use the same physical ice surface for grounded animals.
+
+Review the runtime result with `beaver_colony --art-capture DIRECTORY`; Blender previews alone do not establish how an asset appears in play. Compare the idle, locomotion, feeding, and rest poses under the same lighting and ground plane. The beavers retain more geometric and texture detail than procedural wildlife; material consistency does not imply equal anatomical detail.

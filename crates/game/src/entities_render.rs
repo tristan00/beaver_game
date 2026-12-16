@@ -46,6 +46,7 @@ const PLANT_FAR_OUT: f32 = 46.0;
 const LOAD_LOOK: f32 = 1.5;
 const TOPPLE_S: f32 = 1.1;
 pub const ENTITY_GAIN: f32 = 0.55;
+const DRY_FUR: (f32, f32) = (0.90, 0.08);
 
 #[derive(Component)]
 pub struct SetDown { pub until: f32 }
@@ -100,6 +101,7 @@ fn canopy_key(keys: Res<ButtonInput<KeyCode>>, menu: Option<Res<crate::hud::Menu
 #[derive(Resource)]
 struct Models {
     white: Handle<StandardMaterial>,
+    animal: Handle<StandardMaterial>,
     fur: [[[[Handle<StandardMaterial>; 5]; 5]; 3]; 2],
     tree_tints: [Handle<StandardMaterial>; 4],
     old_tree: Handle<StandardMaterial>,
@@ -251,12 +253,13 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     };
     let blend = |m: &mut Assets<StandardMaterial>, c: Color| m.add(StandardMaterial { base_color: c, alpha_mode: AlphaMode::Blend, unlit: true, ..default() });
     let white = tint(&mut materials, 1.0, 1.0, 1.0, 0.86, 0.14);
+    let animal = tint(&mut materials, 1.0, 1.0, 1.0, DRY_FUR.0, DRY_FUR.1);
     let fur: [[[[Handle<StandardMaterial>; 5]; 5]; 3]; 2] = std::array::from_fn(|_| {
         std::array::from_fn(|wet| {
             let (gain, rough, refl) = match wet {
                 2 => (0.82, 0.36, 0.28),
                 1 => (0.91, 0.62, 0.17),
-                _ => (1.0, 0.90, 0.08),
+                _ => (1.0, DRY_FUR.0, DRY_FUR.1),
             };
             std::array::from_fn(|si| {
                 let shade = si as f32 * 0.5 - 1.0;
@@ -291,7 +294,7 @@ fn init_models(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     let rot = [[0.84, 0.86, 0.66], [0.56, 0.6, 0.42]].map(|[r, g, b]| tint(&mut materials, r, g, b, 0.92, 0.06));
     let trees = HashMap::new();
     commands.insert_resource(Models {
-        white, fur, tree_tints, old_tree, wake_mat, wear, rot, trees,
+        white, animal, fur, tree_tints, old_tree, wake_mat, wear, rot, trees,
         cutaway_trees: sim::trees::Tree::all().map(|sp| meshes.add(trees::tree_cutaway_mesh(sp))).collect(),
         snags: [[meshes.add(trees::snag_mesh(0, false)), meshes.add(trees::snag_mesh(1, false))], [meshes.add(trees::snag_mesh(0, true)), meshes.add(trees::snag_mesh(1, true))]],
         chips: build_mesh(&mut meshes, models::gnaw_chips),

@@ -35,7 +35,7 @@ fn rules_commands_work_independently_of_agents() {
     assert_eq!(s.buildings.buildings.len(), 0);
     s.apply(Command::PlaceSite {
         kind: BuildingKind::home(),
-        pos: (12, 16),
+        pos: (13, 16),
     })
     .unwrap();
     assert_eq!(s.buildings.buildings.len(), 1);

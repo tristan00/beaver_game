@@ -6,9 +6,20 @@ pub use crate::tuning::water::*;
 
 pub type Cell = (usize, usize);
 
-const DAY_S: f64 = 86_400.0;
+
 const WET_DEPTH: f32 = crate::tuning::buildings::WET_DEPTH;
-const RIVERBED_WET: f32 = 0.005;
+const FLOW_WEAR_DEPTH: f32 = 0.025;
+const FLOW_WEAR_SPEED: f32 = 0.08;
+const FLOW_WEAR_SHEAR: f32 = 0.10;
+
+fn flow_wear_target(h: f32, speed: f32, shear: f32) -> f32 {
+    if h <= FLOW_WEAR_DEPTH {
+        return 0.0;
+    }
+    let flow = ((speed - FLOW_WEAR_SPEED) / 0.35).max((shear - FLOW_WEAR_SHEAR) / 0.65).clamp(0.0, 1.0);
+    let depth_k = ((h - FLOW_WEAR_DEPTH) / 0.08).clamp(0.0, 1.0);
+    flow * depth_k
+}
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Forcing {
@@ -18,10 +29,11 @@ pub struct Forcing {
 }
 
 fn forcing_at(time: f64, sky: &crate::weather::Sky) -> Forcing {
+    let weather = sky.sample(time);
     Forcing {
-        rain: sky.at(time).rain,
-        evaporation: sky.evaporation(time),
-        inflow: sky.inflow(time),
+        rain: weather.rain_m_s * crate::weather::SECONDS_PER_DAY as f32,
+        evaporation: weather.evap_m_s * crate::weather::SECONDS_PER_DAY as f32,
+        inflow: weather.inflow_scale,
     }
 }
 
@@ -45,36 +57,41 @@ struct Told {
     on_request: bool,
 }
 
-const ICE_EVERY_DAYS: f64 = 0.25;
 const FORCING_EVERY_S: f64 = 300.0;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WaterConfig {
-    pub rain: f32,
-    pub evaporation: f32,
+    #[serde(rename = "rain")]
+    legacy_rain: f32,
+    #[serde(rename = "evaporation")]
+    legacy_evaporation: f32,
     pub seepage: f32,
     pub dam_decay_per_day: f32,
     pub overtop_erosion: f32,
     pub overtop_depth: f32,
-    pub ice_growth_per_day: f32,
-    pub ice_melt_per_day: f32,
-    pub open_edges: bool,
-    pub manning: f32,
+    #[serde(rename = "ice_growth_per_day")]
+    legacy_ice_growth_per_day: f32,
+    #[serde(rename = "ice_melt_per_day")]
+    legacy_ice_melt_per_day: f32,
+    #[serde(rename = "open_edges")]
+    legacy_open_edges: bool,
+    #[serde(rename = "manning")]
+    legacy_manning: f32,
 }
 
 impl Default for WaterConfig {
     fn default() -> Self {
         Self {
-            rain: RAIN,
-            evaporation: EVAPORATION,
-            seepage: SEEPAGE,
+            legacy_rain: 0.002,
+            legacy_evaporation: 0.002,
+            seepage: 0.002,
             dam_decay_per_day: DAM_DECAY_PER_DAY,
             overtop_erosion: OVERTOP_EROSION,
             overtop_depth: OVERTOP_DEPTH,
-            ice_growth_per_day: ICE_GROWTH_PER_DAY,
-            ice_melt_per_day: ICE_MELT_PER_DAY,
-            open_edges: true,
-            manning: MANNING_CHANNEL,
+            legacy_ice_growth_per_day: 0.1,
+            legacy_ice_melt_per_day: 0.15,
+            legacy_open_edges: true,
+            legacy_manning: 0.04,
         }
     }
 }
@@ -180,7 +197,7 @@ pub struct Water {
     #[serde(skip)]
     gate_faces: std::collections::BTreeMap<(Cell, Cell), (f32, bool, f32)>,
     pub ice_any: bool,
-    since_ice: f64,
+    ice_synced_at: f64,
     hyd_accum: f32,
     topology_dirty: bool,
     bed_version: Option<(u64, u64)>,
@@ -234,7 +251,7 @@ impl Clone for Water {
             switches: self.switches.clone(),
             gate_faces: self.gate_faces.clone(),
             ice_any: self.ice_any,
-            since_ice: self.since_ice,
+            ice_synced_at: self.ice_synced_at,
             hyd_accum: self.hyd_accum,
             topology_dirty: self.topology_dirty,
             bed_version: self.bed_version,
@@ -282,7 +299,7 @@ impl Clone for Water {
         self.switches.clone_from(&src.switches);
         self.gate_faces.clone_from(&src.gate_faces);
         self.ice_any = src.ice_any;
-        self.since_ice = src.since_ice;
+        self.ice_synced_at = src.ice_synced_at;
         self.hyd_accum = src.hyd_accum;
         self.topology_dirty = src.topology_dirty;
         self.bed_version = src.bed_version;
@@ -294,6 +311,21 @@ impl Clone for Water {
 }
 
 impl Water {
+    pub fn continuation(&self) -> Continuation {
+        Continuation { gate_faces: self.gate_faces.clone(), env_height_dirty: self.env_height_dirty,
+            shore: self.shore.clone(), current_cells: self.current_cells.clone(), current_marked: self.current_marked.clone(),
+            forcing: self.cached_forcing, active_tiles: (Vec::new(), Vec::new(), Vec::new()) }
+    }
+
+    pub fn restore_continuation(&mut self, c: Continuation) {
+        self.gate_faces = c.gate_faces;
+        self.env_height_dirty = c.env_height_dirty;
+        self.shore = c.shore;
+        self.current_cells = c.current_cells;
+        self.current_marked = c.current_marked;
+        self.cached_forcing = c.forcing;
+        let _ = c.active_tiles;
+    }
     fn depth_at(&self, x: i32, y: i32) -> f32 {
         let (w, h) = (self.depth.width() as i32, self.depth.height() as i32);
         self.depth.as_slice()[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize]
@@ -315,7 +347,9 @@ impl Water {
     }
 
     pub fn shown(&self, x: i32, y: i32) -> bool {
-        self.depth_at(x, y) > SHOW_MIN_M && !self.lone_film(x, y) && !self.dam_film(x, y)
+        let (x_ice, y_ice) = (x.clamp(0, self.n as i32 - 1) as usize, y.clamp(0, self.n as i32 - 1) as usize);
+        self.ice.get(x_ice, y_ice).is_some_and(|&ice| ice > SHOW_MIN_M)
+            || (self.depth_at(x, y) > SHOW_MIN_M && !self.lone_film(x, y) && !self.dam_film(x, y))
     }
 
     pub fn new(size: usize) -> Self {
@@ -324,13 +358,12 @@ impl Water {
         cfg.cell_m = 1.0;
         cfg.threads = 1;
         let ew = EnvWorld::from_dem(n, n, &vec![3.0f32; n * n], cfg);
-        Self::from_env_parts(ew, 1.0, crate::weather::Sky::for_seed(1), Vec::new(), Vec::new())
+        Self::from_env_parts(ew, 1.0, Vec::new(), Vec::new())
     }
 
     pub fn from_env_parts(
         ew: EnvWorld,
         cell_m: f32,
-        sky: crate::weather::Sky,
         sources: Vec<Source>,
         base_inflows: Vec<(usize, usize, f32)>,
     ) -> Self {
@@ -355,11 +388,15 @@ impl Water {
                 vs[i] = (vx, vy);
                 qs[i] = d * vx.hypot(vy) * cell_m;
                 sh[i] = shore_step(d);
-                if d > RIVERBED_WET {
-                    rb[i] = (d * 3.0).clamp(0.35, 1.0);
+                let spd = vx.hypot(vy);
+                let sh_v = ew.water.shear.get(i).copied().unwrap_or(0.0);
+                let tgt = flow_wear_target(d, spd, sh_v);
+                if tgt > 0.05 {
+                    rb[i] = tgt.max(0.35);
                 }
             }
         }
+        let sky = crate::weather::Sky::from_climate(&ew.climate);
         Self {
             env: ew,
             depth,
@@ -392,7 +429,7 @@ impl Water {
             switches: std::collections::BTreeMap::new(),
             gate_faces: std::collections::BTreeMap::new(),
             ice_any: false,
-            since_ice: 0.0,
+            ice_synced_at: -1.0,
             hyd_accum: 0.0,
             topology_dirty: false,
             bed_version: None,
@@ -410,13 +447,12 @@ impl Water {
         let n = world.size;
         let cell_m = world.cell_m;
         let cell_area = (cell_m * cell_m).max(0.25);
-        let sky = crate::weather::Sky::for_seed(world.seed);
         let sources = sources_for(world);
         let base_inflows: Vec<(usize, usize, f32)> = world
             .water_inputs
             .iter()
             .filter(|i| i.kind == crate::worldgen::InputKind::Inflow)
-            .map(|i| (i.cell.0, i.cell.1, i.rate * cell_area / DAY_S as f32))
+            .map(|i| (i.cell.0, i.cell.1, i.rate * cell_area / env::climate::DAY_S as f32))
             .collect();
         let ew = match &world.initial_env {
             Some(e) => e.clone(),
@@ -425,7 +461,7 @@ impl Water {
                 cfg.cell_m = cell_m;
                 cfg.climate = world.climate;
                 cfg.seed = world.seed;
-                cfg.start_day = 90.0;
+                cfg.start_day = crate::weather::START_DAY;
                 cfg.morph_scale = 1.0;
                 cfg.threads = std::thread::available_parallelism().map(|t| t.get().clamp(2, 4)).unwrap_or(2);
                 let mut e = EnvWorld::from_dem(n, n, world.height.as_slice(), cfg);
@@ -436,7 +472,12 @@ impl Water {
                 e
             }
         };
-        let mut w = Self::from_env_parts(ew, cell_m, sky, sources, base_inflows);
+        let mut w = Self::from_env_parts(ew, cell_m, sources, base_inflows);
+        for (rb, (&is_river, &d)) in w.riverbed.as_mut_slice().iter_mut().zip(world.river.as_slice().iter().zip(w.depth.as_slice())) {
+            if is_river && d > 0.015 {
+                *rb = rb.max(0.65);
+            }
+        }
         let inflows: Vec<(usize, usize, f32)> = world
             .water_inputs
             .iter()
@@ -458,6 +499,16 @@ impl Water {
 
     pub fn canonical(&mut self) {}
 
+    pub fn migrate_weather_clock(&mut self) {
+        self.env.climate.time_s = crate::weather::seconds((self.time_days - self.hyd_accum as f64).max(0.0));
+        self.sky = crate::weather::Sky::from_climate(&self.env.climate);
+        self.cached_forcing = None;
+    }
+
+    pub fn pending_weather_seconds(&self) -> f64 {
+        (crate::weather::seconds(self.time_days) - self.env.climate.time_s).max(0.0)
+    }
+
     pub fn season(&self) -> Season {
         Season::at(self.time_days)
     }
@@ -467,13 +518,13 @@ impl Water {
     }
 
     pub fn forcing_cached(&mut self) -> Forcing {
-        let bucket = (self.time_days * DAY_S / FORCING_EVERY_S).floor() as u64;
+        let bucket = (crate::weather::seconds(self.time_days) / FORCING_EVERY_S).floor() as u64;
         if let Some((b, f)) = self.cached_forcing {
             if b == bucket {
                 return f;
             }
         }
-        let t = bucket as f64 * FORCING_EVERY_S / DAY_S;
+        let t = bucket as f64 * FORCING_EVERY_S / crate::weather::SECONDS_PER_DAY;
         let f = forcing_at(t, &self.sky);
         self.cached_forcing = Some((bucket, f));
         f
@@ -688,15 +739,10 @@ impl Water {
                 }
                 let keep = (best_surf - new_crest).max(0.0).min(trapped);
                 let push = trapped - keep;
-                if push > 0.0 {
-                    if count > 0 {
-                        let share = push / count as f32;
-                        for &j in &neighbors[..count] {
-                            self.env.water.h[j] += share;
-                        }
-                    } else {
-                        let area = (self.cell_m as f64) * (self.cell_m as f64);
-                        self.env.cum_manual_water_m3 -= push as f64 * area;
+                if push > 0.0 && count > 0 {
+                    let share = push / count as f32;
+                    for &j in &neighbors[..count] {
+                        self.env.water.h[j] += share;
                     }
                     self.env.water.h[i] = keep;
                 }
@@ -953,21 +999,21 @@ impl Water {
             return;
         }
         self.sync_height_to_env(height);
-        let inflow_scale = self.forcing_cached().inflow.clamp(0.45, 2.2);
+        let inflow_scale = self.forcing_cached().inflow;
         for &(ix, iy, q0) in &self.base_inflows {
             self.env.set_border_inflow(ix, iy, q0 * inflow_scale);
         }
-        self.env.water.step(&self.env.strata, &self.env.climate.ice_m, 1.0, seconds);
-        self.physics_seconds += seconds;
-        self.publish();
+        let metrics = self.env.water.step(&self.env.strata, &self.env.climate.ice_m, 1.0, seconds);
+        self.physics_seconds += metrics.advanced_s;
+        self.publish((metrics.advanced_s / crate::weather::SECONDS_PER_DAY) as f32);
     }
 
     pub fn refresh(&mut self, height: &HeightGrid) {
         self.sync_height_to_env(height);
-        self.publish();
+        self.publish(0.0);
     }
 
-    fn publish(&mut self) {
+    fn publish(&mut self, dt_days: f32) {
         let n = self.n;
         let nn = n * n;
         let cell_m = self.cell_m;
@@ -980,9 +1026,12 @@ impl Water {
         if self.current_marked.len() != nn {
             self.current_marked = vec![false; nn];
         }
+        self.sync_ice();
         let h_src = &self.env.water.h;
         let vx_src = &self.env.water.vx;
         let vy_src = &self.env.water.vy;
+        let shear_src = &self.env.water.shear;
+        let canal = self.canal.as_slice();
         let (d_cells, mut d_marks) = self.depth.cells_and_marks();
         let (v_cells, mut v_marks) = self.velocity.cells_and_marks();
         let (sh_cells, mut sh_marks) = self.shore.cells_and_marks();
@@ -1014,15 +1063,34 @@ impl Water {
                         sh_cells[i] = st;
                         sh_marks.at(x, y);
                     }
-                    if h > RIVERBED_WET {
-                        let tgt = (h * 3.0).clamp(0.35, 1.0);
-                        if tgt > rb_cells[i] + 0.05 {
-                            rb_cells[i] = tgt;
+                }
+                let (vx, vy) = (vx_src[i], vy_src[i]);
+                let spd = vx.hypot(vy);
+                if dt_days > 0.0 {
+                    let old_rb = rb_cells[i];
+                    let next_rb = if canal[i] {
+                        old_rb.max(0.9)
+                    } else {
+                        let tgt = flow_wear_target(h, spd, shear_src[i]);
+                        if tgt > old_rb {
+                            (old_rb + (tgt - old_rb).min(0.24 * dt_days)).min(1.0)
+                        } else if tgt > 0.0 {
+                            old_rb
+                        } else if h <= 0.015 {
+                            (old_rb - 0.08 * dt_days).max(0.0)
+                        } else if spd < 0.04 {
+                            (old_rb - 0.035 * dt_days).max(0.0)
+                        } else {
+                            old_rb
+                        }
+                    };
+                    if (next_rb - old_rb).abs() > 1.0e-5 {
+                        rb_cells[i] = next_rb;
+                        if (next_rb * RIVERBED_STEPS).round() != (old_rb * RIVERBED_STEPS).round() {
                             rb_marks.at(x, y);
                         }
                     }
                 }
-                let (vx, vy) = (vx_src[i], vy_src[i]);
                 let ov = v_cells[i];
                 if (vx - ov.0).abs() > SPEED_STEP || (vy - ov.1).abs() > SPEED_STEP {
                     v_cells[i] = (vx, vy);
@@ -1032,7 +1100,7 @@ impl Water {
                         self.current_cells.push(i as u32);
                     }
                 }
-                q_cells[i] = h * vx.hypot(vy) * cell_m;
+                q_cells[i] = h * spd * cell_m;
             }
         }
         if any_depth {
@@ -1050,45 +1118,16 @@ impl Water {
         let cadence = if self.n >= 512 { 0.50 } else if self.n >= 256 { 0.25 } else { 0.10 };
         let dirty_cadence = if self.n >= 256 { 0.25 } else { 0.0 };
         if self.hyd_accum >= cadence || (self.topology_dirty && self.hyd_accum >= dirty_cadence) {
-            let dirty = self.topology_dirty;
-            let step_d = self.hyd_accum.max(dt_days);
+            let dt_s = self.pending_weather_seconds();
             self.hyd_accum = 0.0;
             self.topology_dirty = false;
-            let inflow_scale = self.forcing_cached().inflow.clamp(0.45, 2.2);
             for &(ix, iy, q0) in &self.base_inflows {
-                self.env.set_border_inflow(ix, iy, q0 * inflow_scale);
+                self.env.set_border_inflow(ix, iy, q0);
             }
-            let dt_s = step_d as f64 * (365.0 / crate::calendar::YEAR_DAYS) * env::climate::DAY_S;
-            let steady = !dirty && self.env.water.last_metrics.max_dh_dt < 0.006;
-            let max_hyd = if self.n >= 256 {
-                if dirty {
-                    5.0
-                } else if !self.dam_cells.is_empty() {
-                    if steady { 3.0 } else { 4.5 }
-                } else if steady {
-                    2.5
-                } else {
-                    3.5
-                }
-            } else if dirty {
-                4.0
-            } else {
-                2.0
-            };
-            if max_hyd >= dt_s {
-                self.env.step(dt_s);
-            } else {
-                self.env.step_macro(dt_s, max_hyd);
-            }
+            let metrics = self.env.step(dt_s);
             self.env_height_dirty = true;
-            self.physics_seconds += max_hyd.min(dt_s);
-            self.publish();
-        }
-        self.since_ice += dt_days as f64;
-        if self.since_ice >= ICE_EVERY_DAYS {
-            let idt = self.since_ice as f32;
-            self.since_ice = 0.0;
-            self.update_ice(idt);
+            self.physics_seconds += metrics.advanced_s;
+            self.publish((metrics.advanced_s / crate::weather::SECONDS_PER_DAY) as f32);
         }
         self.update_dams(height, dt_days);
     }
@@ -1106,30 +1145,19 @@ impl Water {
         self.ice.get(x, y).map_or(0.0, |t| (t / ICE_COVER_M).min(1.0))
     }
 
-    fn update_ice(&mut self, dt_days: f32) {
-        let air = self.sky.at(self.time_days).ground_c;
-        if air >= 0.0 && !self.ice_any {
+    pub fn surface_depth(&self, x: usize, y: usize) -> f32 {
+        self.depth.get(x, y).copied().unwrap_or(0.0) + self.ice.get(x, y).copied().unwrap_or(0.0)
+    }
+
+    pub fn sync_ice(&mut self) {
+        if self.ice_synced_at == self.env.climate.time_s {
             return;
         }
+        self.ice_synced_at = self.env.climate.time_s;
         let (mut any, mut changed) = (false, false);
         let mut firm: Vec<usize> = Vec::new();
-        let depth = self.depth.as_slice();
-        let velocity = self.velocity.as_slice();
         let (cells, mut marks) = self.ice.cells_and_marks();
-        for (i, ((ice, &d), v)) in cells.iter_mut().zip(depth).zip(velocity).enumerate() {
-            if d <= WET_EPS && *ice == 0.0 {
-                continue;
-            }
-            let still = (1.0 - v.0.hypot(v.1) / ICE_OPEN_SPEED).clamp(0.0, 1.0);
-            let now = if d <= WET_EPS {
-                0.0
-            } else if air < 0.0 && still > 0.0 {
-                (*ice + ICE_STEFAN * -air / (*ice + ICE_SEED_M) * still * dt_days).min(MAX_ICE)
-            } else {
-                let thaw = ICE_MELT_PER_DEGREE_DAY * air.max(0.0) + ICE_FLOW_MELT * (1.0 - still);
-                (*ice - thaw * dt_days).max(0.0)
-            };
-            let now = if now < 1e-4 { 0.0 } else { now };
+        for (i, (ice, &now)) in cells.iter_mut().zip(&self.env.climate.ice_m).enumerate() {
             if (now >= ICE_WALK_M) != (*ice >= ICE_WALK_M) {
                 firm.push(i);
             }
@@ -1203,6 +1231,108 @@ impl Water {
                 self.apply_dam_z(i, 0.0);
             }
         }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Continuation {
+    gate_faces: std::collections::BTreeMap<(Cell, Cell), (f32, bool, f32)>,
+    env_height_dirty: bool,
+    shore: Grid<u8>,
+    current_cells: Vec<u32>,
+    current_marked: Vec<bool>,
+    forcing: Option<(u64, Forcing)>,
+    active_tiles: (Vec<u8>, Vec<usize>, Vec<usize>),
+}
+
+#[cfg(test)]
+mod ice_tests {
+    use super::*;
+
+    #[test]
+    fn dam_construction_keeps_water_when_displacement_is_blocked() {
+        let mut w = Water::new(16);
+        let i = 8 * 16 + 8;
+        w.env.water.h[i] = 0.2;
+        w.depth[i] = 0.2;
+        w.env.reset_conservation_baseline();
+        let total = w.env.total_water_m3();
+        w.raise_dam(&[((7, 8), 2.0), ((9, 8), 2.0), ((8, 7), 2.0), ((8, 9), 2.0)]).unwrap();
+        w.raise_dam(&[((8, 8), 1.0)]).unwrap();
+        assert_eq!(w.env.water.h[i], 0.2);
+        assert_eq!(w.env.total_water_m3(), total);
+        assert_eq!(w.env.cum_manual_water_m3, 0.0);
+    }
+
+    #[test]
+    fn climate_clock_tracks_elapsed_game_time_and_inflow_is_applied_once() {
+        let mut w = Water::new(16);
+        let height = HeightGrid::new(16, 16, 0.0);
+        w.env.enable_groundwater = false;
+        w.env.enable_erosion = false;
+        w.env.climate.profile.temp_c = [30.0; 12];
+        w.env.climate.profile.precip_mm = [0.0; 12];
+        w.env.climate.profile.evap_mm = [0.0; 12];
+        w.env.climate.profile.runoff_mm = [10.0, 10.0, 20.0, 40.0, 40.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0];
+        w.env.set_all_borders(BorderCondition::Closed);
+        w.base_inflows = vec![(0, 8, 0.1)];
+        w.sky = crate::weather::Sky::from_climate(&w.env.climate);
+        let dt = crate::weather::seconds(0.25);
+        let inflow = w.env.climate.sample_weather_for_dt(0.0, dt).inflow_scale;
+        assert!(inflow > 1.5);
+        w.step(&height, 0.25);
+        assert!((w.physics_seconds - dt).abs() < 1e-6);
+        let expected_inflow = (0.1_f32 * inflow) as f64 * w.physics_seconds;
+        assert!((w.env.water.cum_inflow_m3 - expected_inflow).abs() < 1e-6 * expected_inflow.max(1.0));
+        w.base_inflows.clear();
+        w.env.set_all_borders(BorderCondition::Closed);
+        w.env.climate.weather_enabled = false;
+        for _ in 0..480 {
+            w.step(&height, 1.0 / 96.0);
+            let total = w.env.climate.time_s + w.pending_weather_seconds();
+            assert!((total - crate::weather::seconds(w.time_days)).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn published_ice_and_surface_follow_the_physical_water_inventory() {
+        let mut w = Water::new(16);
+        w.env.water.h.fill(1.0 - env::climate::ICE_DENSITY_RATIO * 0.3);
+        w.env.climate.ice_m.fill(0.3);
+        w.env.climate.time_s += 1.0;
+        w.publish(0.0);
+        assert!(w.ice_any);
+        assert_eq!(w.ice.as_slice(), w.env.climate.ice_m);
+        assert!((w.surface_depth(8, 8) - 1.0249).abs() < 1e-5);
+        assert!(w.nav_cells.contains(&(8 * 16 + 8)));
+        w.env.water.h.fill(0.0);
+        w.publish(0.0);
+        assert!(w.shown(8, 8));
+        assert_eq!(w.surface_depth(8, 8), 0.3);
+        w.env.water.h.fill(1.0);
+        w.env.climate.ice_m.fill(0.0);
+        w.env.climate.time_s += 1.0;
+        w.publish(0.0);
+        assert!(!w.ice_any);
+        assert_eq!(w.surface_depth(8, 8), 1.0);
+    }
+
+    #[test]
+    fn riverbed_wear_requires_sustained_flow_and_decays_when_dry() {
+        let mut w = Water::new(16);
+        let i = 8 * 16 + 8;
+        w.env.water.h[i] = 0.04;
+        w.publish(2.0);
+        assert_eq!(w.riverbed[i], 0.0);
+        w.env.water.h[i] = 0.25;
+        w.env.water.vx[i] = 0.5;
+        w.publish(3.0);
+        let worn = w.riverbed[i];
+        assert!(worn > 0.5, "expected flow wear to accumulate, got {worn}");
+        w.env.water.h[i] = 0.0;
+        w.env.water.vx[i] = 0.0;
+        w.publish(5.0);
+        assert!(w.riverbed[i] < worn - 0.25, "expected dry bed to recover, got {} from {worn}", w.riverbed[i]);
     }
 }
 

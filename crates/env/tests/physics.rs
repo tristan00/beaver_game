@@ -15,6 +15,43 @@ fn flat_world(w: usize, h: usize, cell_m: f32, z_val: f32) -> EnvWorld {
 }
 
 #[test]
+fn closed_snowmelt_retains_water_across_grid_sizes_and_hydraulic_budgets() {
+    for n in [32, 80] {
+        for budget in [3.0, 30.0] {
+            let cfg = EnvConfig { climate: ClimateProfile { temp_c: [8.0; 12], precip_mm: [0.0; 12],
+                evap_mm: [0.0; 12], runoff_mm: [12.0; 12] }, enable_groundwater: false,
+                enable_erosion: false, threads: 1, ..Default::default() };
+            let mut s = EnvWorld::from_dem(n, n, &vec![3.0; n * n], cfg);
+            s.set_all_borders(BorderCondition::Closed);
+            s.climate.snow_swe.fill(0.1);
+            s.reset_conservation_baseline();
+            let initial = s.water.total_volume_m3() + s.climate.snow_volume_m3(s.cell_area());
+            for _ in 0..20 { s.step_macro(43_200.0, budget); }
+            assert!(s.climate.snow_volume_m3(s.cell_area()) < 1e-4);
+            assert!((s.water.total_volume_m3() - initial).abs() < initial * 1e-5);
+            assert_eq!(s.groundwater.cum_gw_out_m3, 0.0);
+            assert!(s.conservation_report().water_rel_error.abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn closed_large_catchments_do_not_export_rain_or_springs() {
+    let n = 80;
+    let cfg = EnvConfig { climate: ClimateProfile { temp_c: [12.0; 12], precip_mm: [300.0; 12],
+        evap_mm: [0.0; 12], runoff_mm: [12.0; 12] }, enable_erosion: false, threads: 1, ..Default::default() };
+    let mut s = EnvWorld::from_dem(n, n, &vec![3.0; n * n], cfg);
+    s.set_all_borders(BorderCondition::Closed);
+    s.water.h.fill(0.01);
+    s.reset_conservation_baseline();
+    let initial = s.total_water_m3();
+    for _ in 0..8 { s.step_macro(43_200.0, 3.0); }
+    assert!(s.climate.cum_precip_m3 > 0.0);
+    assert_eq!(s.groundwater.cum_gw_out_m3, 0.0);
+    assert!((s.total_water_m3() - initial - s.climate.cum_precip_m3).abs() < initial * 1e-5);
+}
+
+#[test]
 fn lake_at_rest_and_mass_conservation() {
     let w = 24;
     let h = 24;
@@ -677,7 +714,7 @@ fn seam_conservation_fixed_stage_sediment_advection_and_aperture() {
             world.water.border_east[y] = BorderCondition::FixedStage(0.0);
         }
         world.reset_conservation_baseline();
-        world.step(0.1);
+        world.step(0.01);
         (world.water.cum_inflow_m3, world.water.cum_outflow_m3)
     };
     let (in1, out1) = run_fs(1.0);

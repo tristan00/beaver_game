@@ -4,7 +4,7 @@ use rules::wildlife::*;
 use rules::SimState;
 
 fn berth(sim: &SimState) -> f32 {
-    AVOID_BASE + AVOID_PER_BUILDING * (sim.buildings.buildings.len() as f32).sqrt() * 2.0
+    (AVOID_BASE + AVOID_PER_BUILDING * (sim.buildings.buildings.len() as f32).sqrt() * 2.0).min(AVOID_MAX)
 }
 
 fn to_colony(sim: &SimState, p: (f32, f32)) -> f32 {
@@ -66,7 +66,7 @@ fn find_food(sim: &SimState, wl: &mut Wildlife, a: &Animal) -> Option<(Cell, Foo
         let loose = sim.work.piles.items.iter().filter(|p| p.good == food && p.amount > 0.05).map(|p| (p.cell, Food::Pile(p.id)));
         let stores = sim.buildings.buildings.iter().filter(|b| b.is_complete() && b.kind.row().exposed && sim.buildings.stores.stock_of(b.id, food) > 0.05)
             .map(|b| ((b.pos.0 + 1, b.pos.1 + 1), Food::Stockpile(b.id)));
-        if let Some(target) = loose.chain(stores).filter(|(c, _)| dist(centre(*c), a.pos) <= r * 2.0 && walkable(sim, *c))
+        if let Some(target) = loose.chain(stores).filter(|(c, _)| dist(centre(*c), a.pos) <= STORE_SEARCH_RADIUS && walkable(sim, *c))
             .min_by(|x, y| dist(centre(x.0), a.pos).total_cmp(&dist(centre(y.0), a.pos))) { return Some(target); }
     }
     let seedlings = !a.kind.bird() && wl.unit() < if rules::calendar::Season::at(sim.time_days)==rules::calendar::Season::Winter {0.45} else {SEEDLING_CHANCE};
@@ -216,6 +216,15 @@ fn food_left(sim: &SimState, food: Food, kind: Kind) -> bool {
     }
 }
 
+fn food_cell(sim: &SimState, food: Food) -> Option<Cell> {
+    match food {
+        Food::Wild(c) => Some(c),
+        Food::Plant(id) | Food::Seedling(id) => sim.resources.get(id).map(|r| r.cell),
+        Food::Pile(id) => sim.work.piles.get(id).map(|p| p.cell),
+        Food::Stockpile(id) => sim.buildings.building(id).map(|b| (b.pos.0 + 1, b.pos.1 + 1)),
+    }
+}
+
 
 pub fn step(sim: &mut SimState, dt: f32, new_day: bool) {
     let now = sim.time_days;
@@ -306,6 +315,10 @@ fn act(sim: &mut SimState, wl: &mut Wildlife, a: &mut Animal, dt: f32, now: f64)
         Doing::Feed { food, until } => {
             if !a.path.is_empty() {
                 a.pace = travel(sim, a, amble, dt) / dt.max(1e-6);
+                return;
+            }
+            if food_cell(sim, food).is_none_or(|c| dist(centre(c), a.pos) > 1.5) {
+                a.doing = Doing::Wander;
                 return;
             }
             let got = eat(sim, wl, food, a.kind.appetite() * dt);

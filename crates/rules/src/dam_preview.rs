@@ -101,7 +101,7 @@ pub fn preview_heights(sim: &crate::SimState, cells: &[Cell], heights: &[f32]) -
     estimate(sim, &cells, &heights, &ground(sim, &cells, &heights)?)
 }
 
-type GroundKey = (u64, u64, (u64, u64), Vec<Cell>, Vec<u32>);
+type GroundKey = (u64, u64, (u64, u64), (u64, u64), Vec<Cell>, Vec<u32>);
 const GROUNDS_KEPT: usize = 12;
 
 thread_local! {
@@ -115,7 +115,7 @@ pub fn preview_heights_kept(sim: &crate::SimState, cells: &[Cell], heights: &[f3
 }
 
 fn kept_ground(sim: &crate::SimState, cells: &[Cell], heights: &[f32]) -> Option<std::rc::Rc<Ground>> {
-    let key: GroundKey = (sim.instance, sim.water.topology_revision, sim.water.dam_height.version(), cells.to_vec(), heights.iter().map(|h| h.to_bits()).collect());
+    let key: GroundKey = (sim.instance, sim.water.topology_revision, sim.height.version(), sim.water.dam_height.version(), cells.to_vec(), heights.iter().map(|h| h.to_bits()).collect());
     let kept = GROUNDS.with(|g| {
         let mut g = g.borrow_mut();
         let at = g.iter().position(|(k, _)| *k == key)?;
@@ -166,7 +166,7 @@ fn estimate(sim: &crate::SimState, cells: &[Cell], heights: &[f32], ground: &Gro
 
     let cfg = &sim.water.config;
     let (fed, ice) = (sim.world.lake.as_slice(), sim.water.ice.as_slice());
-    let loss_at = |i: usize| if fed[i] { 0.0 } else { cfg.evaporation * forcing.evaporation * (1.0 - (ice[i] / crate::tuning::water::ICE_COVER_M).min(1.0)) + cfg.seepage };
+    let loss_at = |i: usize| if fed[i] { 0.0 } else { forcing.evaporation * (1.0 - (ice[i] / crate::tuning::water::ICE_COVER_M).min(1.0)) + cfg.seepage };
     let in_pond: Vec<bool> = {
         let mut v = in_pond;
         cells.iter().for_each(|c| v[idx(c)] = true);

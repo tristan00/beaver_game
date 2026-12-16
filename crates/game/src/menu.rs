@@ -35,6 +35,41 @@ pub struct Menu {
     pub saved: Option<SaveNote>,
 }
 
+impl Menu {
+    pub fn in_game(&self) -> bool {
+        in_game(self.screen, self.back_to)
+    }
+}
+
+fn in_game(screen: Option<Screen>, back_to: Screen) -> bool {
+    match screen {
+        Some(Screen::Start) => false,
+        Some(Screen::Settings | Screen::Load) => back_to == Screen::Pause,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn title_and_title_submenus_cannot_save_preview_colonies() {
+        for screen in [Screen::Start, Screen::Settings, Screen::Load] {
+            assert!(!in_game(Some(screen), Screen::Start));
+        }
+        assert!(!in_game(Some(Screen::Start), Screen::Pause));
+    }
+
+    #[test]
+    fn playing_and_paused_colonies_remain_saveable() {
+        assert!(in_game(None, Screen::Start));
+        for screen in [Screen::Pause, Screen::Settings, Screen::Load] {
+            assert!(in_game(Some(screen), Screen::Pause));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SaveNote { Saving, Saved, Failed(String) }
 
@@ -463,7 +498,9 @@ fn settings_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons, vol
     hud::bold(p, "Advanced", 12.0, MUTED);
     toggle_row(p, "Dev speed", "Off", "On", crate::sim_driver::dev_speed(), MenuAction::DevSpeed);
     hud::bold(p, "About", 12.0, MUTED);
-    hud::text(p, "Elevation: AWS Open Data Terrain Tiles (SRTM, USGS 3DEP, NRCan CDEM, EU-DEM)", 11.0, MUTED);
+    for map in sim::maps::all() {
+        hud::text(p, &format!("{}: {}", map.name, map.source), 11.0, MUTED);
+    }
 }
 
 struct Prefs {

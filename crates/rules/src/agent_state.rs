@@ -708,7 +708,7 @@ pub fn strata_harvest_limit(sim: &SimState, cell: Cell, role: Job) -> f32 {
         return 0.0;
     }
     let z0 = sim.world.height.as_slice()[i];
-    let z = hs[i];
+    let z = hs[i].min(sim.water.env.strata.z[i]);
     let mut floor = z0 - if depth <= 0.01 { crate::resources::MUD_MAX_BANK_CUT } else { crate::resources::MUD_MAX_BANK_CUT * 2.0 };
     if depth <= 0.01 && wet_nb && z0 > adj_wse {
         floor = floor.max(adj_wse + crate::resources::MUD_BANK_FREEBOARD);

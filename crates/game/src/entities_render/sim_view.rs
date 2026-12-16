@@ -23,7 +23,7 @@ pub(super) fn land_lift(sim: &SimState, cx: i32, cy: i32) -> f32 {
     if cx >= 0 && cy >= 0
         && sim.water.ice.get(cx as usize, cy as usize).is_some_and(|&t| t >= sim::tuning::water::ICE_WALK_M)
     {
-        return sim.water.depth.get(cx as usize, cy as usize).copied().unwrap_or(0.0).max(0.0) + 0.02;
+        return sim.water.surface_depth(cx as usize, cy as usize).max(0.0) + 0.02;
     }
     -crate::terrain_render::channel_cut(sim, cx, cy)
 }

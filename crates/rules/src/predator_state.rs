@@ -57,8 +57,8 @@ impl Wolf {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct SafetyCache {
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SafetyCache {
     nav_key: Option<(u64, u64, u64, u64, u64)>,
     refuge_step: u64,
     w: usize,
@@ -80,7 +80,7 @@ pub struct Predators {
     #[serde(skip)] pub alarms: Vec<BuildingId>,
     #[serde(skip)] pub given_up: Vec<(Prey, f64)>,
     #[serde(skip)] pub in_sight: bool,
-    #[serde(skip)] safety: SafetyCache,
+    #[serde(skip)] pub(crate) safety: SafetyCache,
 }
 
 impl Predators {
