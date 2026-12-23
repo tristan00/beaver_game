@@ -72,6 +72,9 @@ pub fn food_access(sim: &SimState) -> FoodAccess {
             access.stores.entry(pond_of_building(sim, b.id)).or_default().push(b.id);
         }
     }
+    for stores in access.stores.values_mut() {
+        stores.sort_by_key(|id| sim.ponds.provisions.contains(id));
+    }
     access.piles = sim.work.piles.items.iter()
         .filter(|p| p.good == food && pile_open(sim, sim.ponds.pile_pond(p), p)).map(|p| p.id).collect();
     access
@@ -148,22 +151,37 @@ fn leaving_of(moving: &[(BuildingId, BuildingId, Good, f32)], id: BuildingId, g:
     moving.iter().filter(|m| m.0 == id && m.2 == g).map(|m| m.3).sum()
 }
 
+pub const PROVISIONS: f32 = 20.0;
+
+pub fn transferable(sim: &SimState, from: BuildingId, to: BuildingId, good: Good) -> f32 {
+    let reserve = if good == Good::food() && sim.ponds.provisions.contains(&to) { 5.0 } else { 0.0 };
+    (sim.buildings.stores.stock_of(from, good) - reserve).max(0.0)
+}
+
+pub fn provision_room(sim: &SimState, to: BuildingId, good: Good) -> f32 {
+    let room = sim.buildings.store_space(to, good);
+    if sim.ponds.provisions.contains(&to) {
+        if good != Good::food() { return room; }
+        room.min((PROVISIONS - sim.buildings.stores.stock_of(to, good)).max(0.0))
+    } else { room }
+}
+
 pub fn fill_move(sim: &SimState, pond: PondId, allow: impl Fn(BuildingId, BuildingId) -> bool) -> Option<(BuildingId, BuildingId, Good)> {
-    if sim.work.fills.is_empty() {
+    if sim.work.fills.is_empty() && sim.ponds.provisions.is_empty() {
         return None;
     }
     let moving = in_flight(sim);
-    for &to in &sim.work.fills {
+    for &to in sim.ponds.provisions.iter().chain(&sim.work.fills) {
         let Some(target) = sim.buildings.building(to).filter(|b| store_accessible(sim, b) && pond_of_building(sim, b.id) == pond) else { continue };
-        for g in Good::all().filter(|&g| accepts(target.kind, g)) {
-            let room = target.kind.spec().capacity - sim.buildings.stores.stock_of(to, g) - incoming_of(&moving, to, g);
+        for g in Good::all().filter(|&g| accepts(target.kind, g) && (!sim.ponds.provisions.contains(&to) || g == Good::food())) {
+            let room = provision_room(sim, to, g) - incoming_of(&moving, to, g);
             if room < 1.0 {
                 continue;
             }
             let from = sim.buildings.buildings.iter()
                 .filter(|b| b.id != to && store_accessible(sim, b) && accepts(b.kind, g) && pond_of_building(sim, b.id) == pond
-                    && !sim.work.fills.contains(&b.id) && allow(b.id, to))
-                .map(|b| (sim.buildings.stores.stock_of(b.id, g) - leaving_of(&moving, b.id, g), b.id))
+                    && !sim.work.fills.contains(&b.id) && (g != Good::food() || !sim.ponds.provisions.contains(&b.id)) && allow(b.id, to))
+                .map(|b| (transferable(sim, b.id, to, g) - leaving_of(&moving, b.id, g), b.id))
                 .filter(|(s, _)| *s >= 1.0)
                 .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
             if let Some((_, from)) = from {
@@ -194,7 +212,7 @@ pub fn balance_move(sim: &SimState, pond: PondId, at: Option<BuildingId>, allow:
     for g in Good::all() {
         let stores: Vec<&Building> = sim.buildings.buildings.iter()
             .filter(|b| !b.kind.docks_rafts() && store_accessible(sim, b) && accepts(b.kind, g)
-                && pond_of_building(sim, b.id) == pond && allow(b.id, b.id))
+                && pond_of_building(sim, b.id) == pond && (g != Good::food() || !sim.ponds.provisions.contains(&b.id)) && allow(b.id, b.id))
             .collect();
         if stores.len() < 2 {
             continue;

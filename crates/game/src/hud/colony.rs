@@ -233,6 +233,14 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
         return;
     }
 
+    u.row(8.0, |r| {
+        r.small_button(Some(Icon::Pond), Some("Draw new pond district"), Some(HudAction::DrawDistrict(None)),
+            Tip::name("Separate a local economy").line("Drag around lodges and stores", "Families follow their lodge"), Small::Idle);
+        if s.ponds.districts.contains_key(&c.hud.selected_pond) {
+            r.small_button(Some(Icon::Area), Some("Redraw"), Some(HudAction::DrawDistrict(Some(c.hud.selected_pond))),
+                Tip::name("Move the boundary").line("Keep the name and founding family", ""), Small::Idle);
+        }
+    });
     let choices: Vec<_> = directive_choices().collect();
     u.row(8.0, |r| {
         for (label, width) in [("Pond", 170.0), ("Pop / Cap", 100.0), ("Leader", 145.0), ("Directive", 125.0)] {
@@ -245,7 +253,7 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
         let leader = p.leader.and_then(|id| s.colony.beaver(id)).map_or("—", |b| b.name.as_str());
         let dir = sim::ponds::directive(s, p.id);
         let label = choices.iter().find(|(d, _, _, _)| *d == dir).map_or("—", |(_, label, _, _)| *label);
-        let name = if p.settled && p.population > 0 { p.name.clone() } else { format!("{} · Unsettled", p.name) };
+        let name = if p.population > 0 { p.name.clone() } else { format!("{} · Empty", p.name) };
         let row = u.row(8.0, |r| {
             pond_column(r, name, 170.0, if on { ACCENT } else { INK });
             pond_column(r, format!("{} / {:.0}", p.population, p.capacity), 100.0,
@@ -274,6 +282,31 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
         r.text(format!("{} water cells", pond.water_cells), 11.0, MUTED);
     });
 
+    if let Some(h) = s.ponds.history.get(&pid) {
+        let mut notes = Vec::new();
+        if let Some(day) = h.founded { notes.push(format!("Founded day {day}")); }
+        if let Some((day, clan)) = h.restorations.last() { notes.push(format!("Resettled by {clan} on day {day}")); }
+        if let Some((family, visits)) = h.earthwork.iter().max_by_key(|(_, n)| **n) {
+            notes.push(format!("{family} led earthworks · {visits} visits"));
+        }
+        if !notes.is_empty() {
+            let mut tip = Tip::name("Pond history");
+            for (day, clan) in &h.restorations { tip = tip.line(format!("Resettled on day {day}"), clan.clone()); }
+            for (clan, visits) in &h.earthwork { tip = tip.line(clan.clone(), format!("{visits} earthwork visits")); }
+            u.text(notes.join("  ·  "), 11.0, INK).tip(tip);
+        }
+        if !h.food_sent.is_empty() {
+            let trade = h.food_sent.iter().map(|(to, amount)| format!("{amount:.1} to {}", sim::ponds::pond_name(s, *to))).collect::<Vec<_>>();
+            u.text(format!("Food delivered by raft · {}", trade.join(", ")), 11.0, INK);
+        }
+    }
+    let food = sim::stock::totals(s, Some(pid), Good::food());
+    if food.inaccessible >= 0.1 {
+        let danger = s.buildings.buildings.iter().filter(|b| sim::ponds::pond_of_building(s, b.id) == pid
+            && sim::predators::building_in_view(s, b.id)).map(|b| s.buildings.stores.stock_of(b.id, Good::food())).sum::<f32>();
+        let cause = if danger > 0.0 { format!(" · {danger:.1} near predators") } else { String::new() };
+        u.bold(format!("{:.1} food out of reach{cause}", food.inaccessible), 11.0, BAD);
+    }
     let dir = sim::ponds::directive(s, pid);
     let active = dir != sim::PondDirective::None;
     u.row(8.0, |r| {

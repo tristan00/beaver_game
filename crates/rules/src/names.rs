@@ -84,7 +84,7 @@ pub struct Names {
 }
 
 pub fn pond_record(sim: &SimState, dam: BuildingId) -> Option<&Pond> {
-    let dam = if sim.buildings.building(dam).is_some_and(|b| b.dam.is_some() || b.kind.is_pond_excavation()) {
+    let dam = if !sim.ponds.claims.contains_key(&crate::ponds::PondId::of_dam(dam)) && sim.buildings.building(dam).is_some_and(|b| b.dam.is_some() || b.kind.is_pond_excavation()) {
         crate::ponds::pond_of_building(sim, dam).dam().unwrap_or(dam)
     } else { dam };
     sim.names.ponds.iter().find(|p| p.dam == Some(dam))
@@ -125,9 +125,10 @@ pub fn step(sim: &mut SimState) {
 
 fn pond_names_dirty(sim: &SimState) -> bool {
     let ponds = &sim.names.ponds;
+    if ponds.iter().filter(|p| p.dam.is_some()).count() != sim.ponds.claims.len() { return true; }
     if ponds.iter().enumerate().any(|(i, a)| {
         let Some(d) = a.dam else { return false };
-        sim.buildings.building(d).is_none() || ponds[i + 1..].iter().any(|b| b.dam.is_some() && a.name == b.name)
+        !sim.ponds.claims.contains_key(&crate::ponds::PondId::of_dam(d)) || ponds[i + 1..].iter().any(|b| b.dam.is_some() && a.name == b.name)
     }) {
         return true;
     }
@@ -341,7 +342,7 @@ fn sample_cells(cells: &[Cell]) -> Vec<Cell> {
     cells.iter().step_by((cells.len() / POND_SAMPLE).max(1)).copied().take(POND_SAMPLE).collect()
 }
 
-fn settling_family(sim: &SimState, id: BuildingId) -> Option<PondFounder> {
+pub(crate) fn settling_family(sim: &SimState, id: BuildingId) -> Option<PondFounder> {
     let pond = crate::ponds::PondId::of_dam(id);
     let fam = sim.buildings.buildings.iter()
         .filter(|b| b.is_home_ready() && crate::ponds::pond_of_building(sim, b.id) == pond)
@@ -353,17 +354,14 @@ fn settling_family(sim: &SimState, id: BuildingId) -> Option<PondFounder> {
 }
 
 pub fn name_ponds(sim: &mut SimState) {
-    let standing: HashSet<BuildingId> = sim.buildings.buildings.iter().map(|b| b.id).collect();
     let held = crate::ponds::standing_water(sim);
     let by_id: BTreeMap<BuildingId, &[Cell]> = held.iter().map(|(id, cs)| (*id, cs.as_slice())).collect();
     for p in &mut sim.names.ponds {
         let Some(d) = p.dam else { continue };
-        if !standing.contains(&d) {
-            p.dam = None;
-            continue;
-        }
         if let Some(cs) = by_id.get(&d) {
             p.cells = sample_cells(cs);
+        } else {
+            p.dam = None;
         }
     }
     let mut taken: BTreeSet<String> = BTreeSet::new();
@@ -383,7 +381,7 @@ pub fn name_ponds(sim: &mut SimState) {
     }
     for (dam, cells) in &held {
         let dam = *dam;
-        if cells.len() < 4 || sim.names.ponds.iter().any(|p| p.dam == Some(dam)) {
+        if sim.names.ponds.iter().any(|p| p.dam == Some(dam)) {
             continue;
         }
         let wet: HashSet<Cell> = cells.iter().copied().collect();
@@ -394,7 +392,8 @@ pub fn name_ponds(sim: &mut SimState) {
             taken.insert(sim.names.ponds[i].name.clone());
             continue;
         }
-        let (name, landform) = wild_pond_name(sim, cells_center(cells), dam.0, &taken);
+        let at = sim.ponds.claims[&crate::ponds::PondId::of_dam(dam)];
+        let (name, landform) = wild_pond_name(sim, if cells.is_empty() { at } else { cells_center(cells) }, dam.0, &taken);
         taken.insert(name.clone());
         sim.names.ponds.push(Pond { dam: Some(dam), name, landform, founder: None, cells: sample });
     }
@@ -418,6 +417,9 @@ pub fn name_ponds(sim: &mut SimState) {
         sim.names.ponds[i].name = settled_name.clone();
         sim.names.ponds[i].landform = lf;
         sim.names.ponds[i].founder = Some(founder);
+        let history = sim.ponds.history.entry(crate::ponds::PondId::of_dam(dam)).or_default();
+        history.founded = Some(sim.time_days as u32);
+        history.occupied = true;
         sim.colony.note(Event::PondSettled { dam, name: settled_name });
     }
 }

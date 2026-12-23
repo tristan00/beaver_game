@@ -300,6 +300,17 @@ fn store_section(s: &sim::SimState, u: &mut Ui, id: BuildingId, kind: BuildingKi
         u.row(10.0, |r| { r.icon(good_icon(g), 18.0, good_color(g)); r.ticks(have / cap, 8, 170.0, 12.0, ACCENT); r.spacer(); r.bold(format!("{}", have.round() as i64), 14.0, INK); })
             .tip(Tip::name(g.name()).with_value(format!("{} / {}", have.round() as i64, cap.round() as i64)).line("Decay rate", super::panels::storage_decay(s, kind, g)));
     }
+    if sim::agents::accepts(kind, Good::food()) && !kind.docks_rafts() {
+        let preparing = s.ponds.provisions.contains(&id);
+        if kind.row().exposed {
+            u.text("Food spoils quickly here. Use a food cache for longer stays.", 11.0, MUTED);
+        }
+        toggle_row(u, Icon::Pond, preparing, Tip::name("Prepare a new pond")
+            .line("Staff a haul mound to bring local food", format!("Up to {:.0}", sim::stock::PROVISIONS.min(cap)))
+            .line("Leaves 5 food per source", "Same pond only")
+            .line("Draw the district once stocked", "Order ends at transfer"),
+            HudAction::Cmd(sim::Command::PreparePond { store: id, on: !preparing }), "Stop preparing", "Prepare pond");
+    }
     let on = s.work.fills.contains(&id);
     toggle_row(u, Icon::Up, on, Tip::name("Fill").line("Haulers bring it from stores in this pond", ""), HudAction::Cmd(sim::Command::FillStore { store: id, on: !on }), "Stop filling", "Fill");
 }

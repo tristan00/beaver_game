@@ -2,6 +2,8 @@
 
 A beaver colony builder and river simulation. Dam streams, flood valleys into ponds, dig canals and locks, manage timber and food through the seasons, and keep your families safe from predators.
 
+[Game design principles](GAME_DESIGN.md)
+
 ## How to Play
 
 Download the latest `beaver_colony-*-windows-x86_64.exe` from [Releases](https://github.com/tristan00/beaver_game/releases/latest) and double-click it to start playing.
@@ -14,9 +16,19 @@ Beaver-themed survival city builder focused on water management.
 
 You are a beaver family that found its spot to start a colony. Water is your safety and your road. Plan out your dams and canals to build up an interconnected network of ponds and you will thrive.
 
+### Earthworks
+
+Builders can reshape ground, dig basins and raise banks from the start. A cut recovers mud and pebbles according to the layers beneath it. Builders can carry that material directly to nearby work. Haulers can take it to storage. Provide space for the recovered material or matching fill work before digging. Ground stockpiles accept both materials.
+
 ### Pond supplies and raft routes
 
-Each pond has its own stores and workers. Pond identities, buildings, and directives persist when water levels change or dam extensions connect and separate water. A new dam joins an existing pond only when most of both water areas overlap; established ponds never automatically merge. Shared water cells count toward only one pond. Buildings can join a newly formed pond at their location. The first pond brings nearby founding supplies and the founding beavers into the same economy. Builders can help establish an unoccupied site using supplies from their home pond.
+The first pond forms automatically. Extra dams and excavations stay in the same economy until you draw a separate territory. Water changes affect capacity. Joining waterways or losing a dam leaves district borders and founding families intact.
+
+To separate a settlement, open **Colony → Ponds → Draw new pond district** and drag a rectangle over explored ground. Include a lodge or four wet cells. The preview counts buildings by their centre and residents by their lodge. Release to apply or cancel with Esc or right-click. The first resident family gives the district its permanent clan name. Select a drawn pond and choose **Redraw** to change the boundary. Districts cannot overlap. Outside the boxes, the original colony continues to operate. Existing saves keep their established pond identities.
+
+Before drawing, select a remote food store and choose **Prepare pond**. Staff the haul mound. Haulers move food within the current territory towards 20 units, leaving five in each source for this order. The district preview shows the food in open stores inside the border. Drawing across the store ends preparation. Check **Colony → Ponds** for founding, resettlement, family earthworks and food delivered by raft.
+
+Stores and their contents move with the building, so include local food or prepare a supply route. Builders can help at empty ponds, including abandoned ones. Each inhabited pond has its own workforce and stores. Settle two ponds to unlock directives.
 
 Raft routes establish automatically between completed landings in different ponds when the water route is navigable. Assign a rafter and enable dispatch at one endpoint, or let a managing leader do both. Rafts compare only the goods currently stored at the two connected landings. The largest difference gets priority, and each trip carries up to half that difference, limited by raft capacity and destination space. Haulers can use **Fill** to stock a landing. Deep, connected water and passable gates or locks keep the route operating. A blocked trip retargets through the same worker logic as other jobs.
 
@@ -84,6 +96,7 @@ Each directive lists building weights, `maximum` (0 means unlimited), and `disab
 | Order selected beavers to move, cut trees, gather food, or work | `RMB`, or `Shift+RMB` to queue |
 | Pan / Rotate / Zoom | `WASD`, Arrows, or screen edge / `Q E` or Middle-drag / Wheel |
 | Place Dam / Canal / Dug pond | `Z` / `V` / `G` |
+| Hill / Reshape | `Y` / `R` |
 | Place Lodge / Seedbed / Field / Lookout | `X` / `F` / `T` / `O` |
 | Place Stick pile / Food cache / Pebble heap | `C` / `B` / `N` |
 | Mark a free Ground stockpile | `U` |
@@ -122,8 +135,10 @@ Each directive lists building weights, `maximum` (0 means unlimited), and `disab
 | Building | Footprint | Cost | Prerequisites | Storage / Capacity | Seats | Function |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Dam** | Freeform line | 4 Sticks / step | None | — | Open to Builders | Holds back water to form ponds and raise water levels; can be raised, widened, extended, pebble-faced, or fitted with gates and locks. |
-| **Canal** | Freeform line | Digging labour | None | — | Open to Builders | Cuts channels to route water or connect ponds for swimming and rafts; can be deepened, widened, extended, or fitted with gates and locks. |
-| **Dug pond** | Freeform box, 25–160 cells | Digging labour | Pebble heap, Raft landing, Canal, 200 beavers | — | Open to Builders | Excavates a canal-fed pond basin; can be pebble-lined to slow silting. |
+| **Canal** | Freeform line | Digging labour | Finished dam, lodge and storage (a ground stockpile counts) | — | Open to Builders | Cuts channels to route water or connect ponds for swimming and rafts; can be deepened, widened, extended, or fitted with gates and locks. |
+| **Earthworks hill** | Box, 9–400 cells | Labour and mud | — | — | Open to Builders | Raises a bank or causeway. |
+| **Reshape pond** | Box, 9–400 cells | Digging labour | — | — | Open to Builders | Cuts a shallow floor, including on wet land. |
+| **Dug pond** | Box, 25–400 cells | Digging labour | — | — | Open to Builders | Excavates a canal-fed pond basin; can be pebble-lined to slow silting. |
 | **Lodge** | 3×3 on water | 18 Sticks, 8 Mud | None | 1 family, up to 12 beavers | — | Family home with a 100-cell work and order radius where beavers rest, shelter from cold, and raise kits; can be pebble-faced or reinforced. |
 | **Ground stockpile** | 3×3 on dry land | Free, instant | None | 25 of each good | — | Mark this square before gathering. Beavers bring resources here and builders take supplies from it. Food rots quickly and wildlife can eat it; sticks weather and mud dries out. Protected stores take priority once built, and haulers move exposed stocks into them. |
 | **Stick pile** | 3×3 on water | 16 Sticks, 5 Mud | Lodge | 300 Sticks, 300 Mud | — | Stores sticks and mud gathered by fellers and mud diggers; can be pebble-faced or reinforced. |
@@ -203,6 +218,10 @@ The four maps have regional rosters totaling 18 species. See [Regional animals](
 | Eurasian lynx | Limit 1 | Prefers roe deer and hares; short, close-range pursuits can also target exposed beavers. |
 
 Wildlife targets scale with map area and available habitat. Only the regional predator species visits a map. Water refuges and staffed lookouts protect exposed workers. Predator profiles are data in `crates/world/content/predators.toml`.
+
+Beavers can explore farther than they can spot a predator. Before a warning, a beaver can spot a lynx at 6 cells, a coyote at 18 and a wolf at 22, adjusted by sight traits. A staffed lookout has a base range of 45 cells. Once spotted, each predator's hunting range determines where beavers flee and avoid work. Paths from refuge and exposed stores use an extra four cells of clearance.
+
+Below 15% food, continuous starvation costs an adult 4% of maximum health per day and a kit 6%. These losses start when the individual gets hungry enough, which can be several days after the pond runs out of accessible food.
 
 ### Diagnostic logs
 

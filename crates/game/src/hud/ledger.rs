@@ -169,6 +169,11 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
         empty_badge(u, Icon::Pond, Some(Tip::name("No ponds yet").line("Build a dam to form a pond", "")));
         return;
     }
+    u.row(6.0, |r| {
+        r.small_button(Some(Icon::Pond), Some("Draw new pond district"), Some(HudAction::DrawDistrict(None)),
+            Tip::name("Separate a local economy").line("Families follow their lodge", "Stores follow their centre"), Small::Idle);
+        r.text("Select a pond name to manage its district", 11.0, MUTED);
+    });
     let goods: Vec<Good> = Good::all().filter(|&g| {
         super::panels::staple(g) || infos.iter().any(|p| {
             let (h, cap) = sim::ponds::pond_stock(s, p.id, g);
@@ -206,11 +211,9 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
                 } else if !p.settled {
                     Tip::name(p.name.clone()).line("Status", "Unsettled")
                 } else {
-                    Tip::name("Open dam details")
+                    Tip::name("Manage pond")
                 };
-                if let Some(dam) = pid.dam() {
-                    name.action(HudAction::OpenWorks(dam)).tip(tip);
-                }
+                name.action(HudAction::ManagePond(pid)).tip(tip);
                 r.text(format!("{}", p.water_cells), 12.0, MUTED).style(|n| n.width = Val::Px(64.0));
                 r.bold(crowd_lbl, 12.0, ccol).style(|n| n.width = Val::Px(104.0));
                 r.node(Node { width: Val::Px(136.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(4.0) }, |x| {

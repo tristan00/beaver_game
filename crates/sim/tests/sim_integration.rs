@@ -323,7 +323,7 @@ fn progression_switches_mega_engineering_and_pond_leader_automation() {
     let rl = BuildingKind::of("RaftLanding").spec();
     assert!(hm.work >= 25.0 && sb.work >= 30.0 && rl.work >= 40.0);
     assert!(BuildingKind::of("Pond").spec().requires_pop == 0);
-    assert!(s.unlocked(BuildingKind::of("Hill")).is_err());
+    assert!(s.unlocked(BuildingKind::of("Hill")).is_ok());
 
     let line: Vec<(usize, usize)> = ((mid - 3)..=(mid + 3)).map(|x| (x, mid + 6)).collect();
     let targets = sim::dams::first_targets(&s, &line);
@@ -363,7 +363,7 @@ fn progression_switches_mega_engineering_and_pond_leader_automation() {
     let stick_pile = finish(&mut s, BuildingKind::of("StickPile"));
     let _haul_mound = finish(&mut s, BuildingKind::of("HaulMound"));
     let _pebble_heap = finish(&mut s, BuildingKind::of("PebbleHeap"));
-    let _earthworks = finish(&mut s, BuildingKind::of("Earthworks"));
+    assert!(s.unlocked(BuildingKind::of("Earthworks")).is_err());
     assert!(s.unlocked(BuildingKind::of("Hill")).is_ok());
     assert!(s.unlocked(BuildingKind::of("Reshape")).is_ok());
     assert!(s.unlocked(BuildingKind::of("Pond")).is_ok());
@@ -608,6 +608,36 @@ fn bench_osterdalen_active_colony_one_year() {
 }
 
 #[test]
+fn predator_warning_is_shorter_than_hunting_range_until_spotted() {
+    use sim::predators::{SafeFilter, centre, sees, summon, wolf_near_beaver};
+    for map in ["ohe_four_forks", "penobscot_forks", "flambeau_bends"] {
+        let mut s = small_valley_sim();
+        s.resources.flora = map.into();
+        assert!(summon(&mut s));
+        let a = s.agents.by_id.values_mut().next().unwrap();
+        a.inside = false;
+        a.sight = sim::fog::BEAVER_SIGHT;
+        a.cell = (1, 10);
+        let a = s.agents.by_id.values().next().unwrap();
+        let w = &mut s.predators.wolves[0];
+        let (x, y) = centre(a.cell);
+        let warning = w.kind.warning_range();
+        let hunt = w.kind.hunt_range();
+        assert!(warning + 1.0 < hunt);
+        w.pos = (x + warning, y);
+        assert!(sees(&s, a, &s.predators.wolves[0]));
+        s.predators.wolves[0].pos.0 += 1.0;
+        assert!(!wolf_near_beaver(&s, a));
+        assert!(SafeFilter::for_beaver(&s, a.id, a.sight, a.cell).is_none());
+        s.predators.wolves[0].seen = true;
+        assert!(wolf_near_beaver(&s, a));
+        assert!(!SafeFilter::for_beaver(&s, a.id, a.sight, a.cell).unwrap().allow(&s, a.cell));
+        s.predators.wolves[0].pos.0 = x + hunt + 1.0;
+        assert!(!wolf_near_beaver(&s, a));
+    }
+}
+
+#[test]
 fn regional_species_survive_save_roundtrip() {
     use sim::wildlife::{Animal,Doing,Kind};
     let mut s=small_valley_sim();
@@ -636,10 +666,10 @@ fn gathering_crosses_pond_boundaries_for_wood_food_and_strata() {
         let mut s = small_valley_sim();
         s.resources.keep(|_| false);
         s.time_days = 130.0;
+        let home_pond = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
+        let other_pond = test_district(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
         s.water.depth.as_mut_slice().fill(0.0);
         s.water.ice.as_mut_slice().fill(0.0);
-        let home_pond = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
-        let other_pond = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
         let home = test_building(&mut s, BuildingKind::home(), (14, 9));
         test_building(&mut s, BuildingKind::of("Stockpile"), (16, 11));
         for b in &mut s.colony.beavers { b.lodge = Some(home); }
@@ -688,6 +718,14 @@ fn test_building(s: &mut SimState, kind: BuildingKind, pos: (usize, usize)) -> s
     id
 }
 
+fn test_district(s: &mut SimState, y: usize, flooded: Vec<(usize, usize)>) -> sim::ponds::PondId {
+    test_pond(s, y, flooded);
+    sim::ponds::step(s);
+    let area = sim::work::Area { min: (0, 25), max: (39, 39) };
+    s.apply(Command::DrawDistrict { pond: None, area }).unwrap();
+    sim::ponds::pond_of_cell(s, (20, y))
+}
+
 fn test_pond(s: &mut SimState, y: usize, flooded: Vec<(usize, usize)>) -> sim::ponds::PondId {
     let id = sim::dams::place(s, &[(20, y)]).unwrap();
     let d = s.buildings.buildings.iter_mut().find(|b| b.id == id).unwrap().dam.as_mut().unwrap();
@@ -697,6 +735,65 @@ fn test_pond(s: &mut SimState, y: usize, flooded: Vec<(usize, usize)>) -> sim::p
         spill: sim::dams::Spill::None, flooded,
     });
     sim::ponds::PondId::of_dam(id)
+}
+
+#[test]
+fn canals_require_finished_works_and_share_all_excavation_labour() {
+    use sim::buildings::{BuildError, Status};
+    let mut s = small_valley_sim();
+    let canal = BuildingKind::canal();
+    let cells: Vec<_> = (20..=24).map(|x| (x, 12)).collect();
+    let place = Command::PlaceLine { kind: canal, cells: cells.clone() };
+    let dam = sim::dams::place(&mut s, &[(20, 20)]).unwrap();
+    assert_eq!(s.unlocked(canal), Err(BuildError::Locked(BuildingKind::dam())));
+    assert!(sim::canals::plan(&s, &cells).is_err());
+    assert!(s.apply(place.clone()).is_err());
+    let target = sim::dams::dam(&s, dam).unwrap().cells[0].target;
+    s.water.raise_dam(&[((20, 20), target)]).unwrap();
+    assert_eq!(s.unlocked(canal), Err(BuildError::Locked(BuildingKind::home())));
+    test_building(&mut s, BuildingKind::home(), (30, 23));
+    assert_eq!(s.unlocked(canal), Err(BuildError::NeedsStorage));
+    test_building(&mut s, BuildingKind::of("FoodCache"), (30, 27));
+    s.buildings.buildings.last_mut().unwrap().status = Status::Site;
+    assert!(s.apply(place.clone()).is_err());
+    s.buildings.buildings.last_mut().unwrap().status = Status::Complete;
+    let plan = sim::canals::plan(&s, &cells).unwrap();
+    for k in BuildingKind::all().filter(|k| k.excavation().is_some()) {
+        assert_eq!(k.spec().work, sim::canals::DIG_WORK);
+        assert_eq!(sim::canals::dig_days(k, plan.visits()), plan.labour_days());
+    }
+    s.apply(place).unwrap();
+}
+
+#[test]
+fn district_outlives_dam_and_empty_district_accepts_helpers() {
+    let mut s = small_valley_sim();
+    let first = test_pond(&mut s, 10, (7..=14).map(|y| (20, y)).collect());
+    let other = test_district(&mut s, 30, (26..=33).map(|y| (20, y)).collect());
+    settle_second_pond(&mut s, other, (14, 29));
+    assert!(!sim::ponds::can_work_site(&s, first, other));
+    let founder = sim::ponds::founder(&s, other).unwrap().clone();
+    let name = sim::ponds::pond_name(&s, other);
+    s.buildings.buildings.retain(|b| b.dam.is_none() && !b.kind.is_home());
+    s.colony.beavers.retain(|b| b.family != founder.family);
+    s.water.depth.as_mut_slice().fill(0.0);
+    sim::ponds::invalidate(&mut s);
+    sim::ponds::step(&mut s);
+    sim::names::name_ponds(&mut s);
+    assert_eq!(sim::ponds::list(&s).len(), 2);
+    assert_eq!(sim::ponds::pond_name(&s, other), name);
+    assert_eq!(sim::ponds::founder(&s, other), Some(&founder));
+    assert_eq!(sim::ponds::pond_water_cells(&s, other).unwrap().len(), 0);
+    assert!(sim::ponds::can_work_site(&s, first, other));
+    s.time_days = 405.0;
+    settle_second_pond(&mut s, other, (14, 29));
+    sim::ponds::invalidate(&mut s);
+    sim::ponds::step(&mut s);
+    assert_eq!(sim::ponds::founder(&s, other), Some(&founder));
+    let h = &s.ponds.history[&other];
+    assert_eq!(h.restorations.len(), 1);
+    assert_eq!(h.restorations[0].0, 405);
+    assert!(h.founded.unwrap() < 405);
 }
 
 #[test]
@@ -719,6 +816,9 @@ fn hydraulic_controls_seal_straight_diagonal_and_widened_canals() {
             let drawn: Vec<_> = if diagonal {
                 std::iter::once(source).chain((1..=12).flat_map(|i| [(3 + i, 8 + i - 1), (3 + i, 8 + i)])).collect()
             } else { (3..=17).map(|x| (x, 8)).collect() };
+            test_building(&mut s, BuildingKind::dam(), (30, 30));
+            test_building(&mut s, BuildingKind::home(), (30, 23));
+            test_building(&mut s, BuildingKind::of("Stockpile"), (30, 27));
             let canal = sim::canals::place(&mut s, &drawn).unwrap();
             let route: Vec<_> = sim::canals::canal(&s, canal).unwrap().route().map(|c| c.cell).collect();
             let anchor = route[route.len() / 2];
@@ -811,6 +911,10 @@ fn gate_level_drop_matches_downstream_water_independent_of_sea_level() {
         assert_eq!(sim::gates::drop_at(&s, id, gate.floor), Some(0.0));
     }
     let route: Vec<_> = (20..=24).map(|x| (x, 12)).collect();
+    let cells: Vec<_> = s.buildings.building(id).unwrap().dam.as_ref().unwrap().cells.iter().map(|c| (c.cell, c.target)).collect();
+    s.water.raise_dam(&cells).unwrap();
+    test_building(&mut s, BuildingKind::home(), (30, 23));
+    test_building(&mut s, BuildingKind::of("Stockpile"), (30, 27));
     let canal = sim::canals::place(&mut s, &route).unwrap();
     *s.water.depth.get_mut(24, 12).unwrap() = 0.5;
     let tail = sim::gates::surface(&s, (24, 12));
@@ -875,7 +979,7 @@ fn auto_assign_moves_from_no_pond_to_only_the_first_pond() {
         std::fs::remove_file(&tmp).unwrap();
         assert_eq!(sim::ponds::auto_assign(&restored, first), enabled);
         assert!(!sim::ponds::auto_assign(&restored, PondId::NONE));
-        let second = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
+        let second = test_district(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
         sim::ponds::step(&mut s);
         assert_eq!(sim::ponds::auto_assign(&s, first), enabled);
         assert!(!sim::ponds::auto_assign(&s, second));
@@ -897,7 +1001,8 @@ fn established_ponds_keep_ownership_when_water_overlaps_and_separates() {
     s.time_days = 130.0;
     s.resources.keep(|_| false);
     let first = test_pond(&mut s, 10, (7..=14).map(|y| (20, y)).collect());
-    let second = test_pond(&mut s, 30, (26..=33).map(|y| (20, y)).collect());
+    let second = test_district(&mut s, 30, (26..=33).map(|y| (20, y)).collect());
+    let second_dam = s.buildings.buildings.last().unwrap().id;
     let home = test_building(&mut s, BuildingKind::home(), (14, 9));
     let other_home = test_building(&mut s, BuildingKind::home(), (14, 29));
     let local = test_building(&mut s, BuildingKind::of("Stockpile"), (22, 9));
@@ -921,17 +1026,20 @@ fn established_ponds_keep_ownership_when_water_overlaps_and_separates() {
     s.buildings.buildings.iter_mut().find(|b| b.id == third.dam().unwrap()).unwrap()
         .dam.as_mut().unwrap().pond.as_mut().unwrap().flooded = (7..=33).map(|y| (20, y)).collect();
     for flooded in [(7..=33).map(|y| (20, y)).collect(), Vec::new(), (26..=33).map(|y| (20, y)).collect()] {
-        s.buildings.buildings.iter_mut().find(|b| b.id == second.dam().unwrap()).unwrap()
+        s.buildings.buildings.iter_mut().find(|b| b.id == second_dam).unwrap()
             .dam.as_mut().unwrap().pond.as_mut().unwrap().flooded = flooded;
         sim::ponds::invalidate(&mut s);
         sim::ponds::step(&mut s);
         sim::names::name_ponds(&mut s);
-        let bytes = postcard::to_stdvec(&s).unwrap();
-        s = postcard::from_bytes(&bytes).unwrap();
+        let path = std::env::temp_dir().join("beaver_district_overlap.sav");
+        save::save(&s, "districts", &path).unwrap();
+        s = save::load(&path).unwrap().1;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(s.ponds.districts[&second].min, (0, 25));
         sim::ponds::step(&mut s);
         sim::names::name_ponds(&mut s);
-        assert_eq!(sim::ponds::list(&s).len(), 3);
-        assert_eq!(sim::ponds::pond_of_building(&s, third.dam().unwrap()), third);
+        assert_eq!(sim::ponds::list(&s).len(), 2);
+        assert_eq!(sim::ponds::pond_of_building(&s, third.dam().unwrap()), first);
         for (pond, name) in [first, second].into_iter().zip(&names) {
             assert_eq!(sim::ponds::pond_name(&s, pond), *name);
             assert_eq!(s.ponds.leaders.get(&pond), leaders.get(&pond));
@@ -939,14 +1047,14 @@ fn established_ponds_keep_ownership_when_water_overlaps_and_separates() {
         assert_eq!(sim::ponds::pond_of_building(&s, home), first);
         assert_eq!(sim::ponds::pond_of_building(&s, other_home), second);
         assert_eq!(sim::ponds::pond_of_building(&s, remote), second);
-        assert_eq!(sim::ponds::pond_of_building(&s, second.dam().unwrap()), second);
+        assert_eq!(sim::ponds::pond_of_building(&s, second_dam), second);
         assert_eq!(sim::ponds::pond_stock(&s, first, food).0, 5.0);
         assert_eq!(sim::ponds::pond_stock(&s, second, food).0, 10.0);
         assert_eq!(sim::ponds::directive(&s, first), sim::PondDirective::Balanced);
         assert_eq!(sim::ponds::directive(&s, second), timber);
         assert!(sim::ponds::auto_assign(&s, second));
-        for a in [first, second, third] {
-            for b in [first, second, third].into_iter().filter(|&b| b != a) {
+        for a in [first, second] {
+            for b in [first, second].into_iter().filter(|&b| b != a) {
                 assert!(sim::ponds::pond_water_cells(&s, a).unwrap().is_disjoint(sim::ponds::pond_water_cells(&s, b).unwrap()));
             }
         }
@@ -979,19 +1087,26 @@ fn additional_dams_keep_one_pond_through_water_changes_and_reload() {
 }
 
 #[test]
-fn new_dam_with_minor_overlap_forms_its_own_pond() {
+fn new_dam_with_minor_overlap_needs_an_explicit_district() {
     let mut s = small_valley_sim();
     let first = test_pond(&mut s, 10, (7..=20).map(|y| (20, y)).collect());
     sim::ponds::step(&mut s);
     let second = test_pond(&mut s, 30, (20..=33).map(|y| (20, y)).collect());
     sim::ponds::step(&mut s);
+    assert_eq!(sim::ponds::list(&s).len(), 1);
+    assert_eq!(sim::ponds::pond_of_building(&s, second.dam().unwrap()), first);
+    assert_eq!(sim::ponds::pond_water_cells(&s, first).unwrap().len(), 27);
+    let area = sim::work::Area { min: (5, 25), max: (35, 38) };
+    s.apply(Command::DrawDistrict { pond: None, area }).unwrap();
+    let district = sim::ponds::pond_of_building(&s, second.dam().unwrap());
+    assert_ne!(district, first);
     assert_eq!(sim::ponds::list(&s).len(), 2);
-    assert_eq!(sim::ponds::pond_of_building(&s, first.dam().unwrap()), first);
-    assert_eq!(sim::ponds::pond_of_building(&s, second.dam().unwrap()), second);
-    let a = sim::ponds::pond_water_cells(&s, first).unwrap();
-    let b = sim::ponds::pond_water_cells(&s, second).unwrap();
-    assert!(a.is_disjoint(b));
-    assert_eq!(a.len() + b.len(), 27);
+    assert!(s.apply(Command::DrawDistrict { pond: None, area }).is_err());
+    let new_area = sim::work::Area { min: (8, 26), max: (33, 37) };
+    s.apply(Command::DrawDistrict { pond: Some(district), area: new_area }).unwrap();
+    assert_eq!(sim::ponds::pond_of_cell(&s, (20, 25)), first);
+    assert_eq!(sim::ponds::pond_of_cell(&s, (20, 28)), district);
+    assert!(sim::ponds::pond_water_cells(&s, first).unwrap().is_disjoint(sim::ponds::pond_water_cells(&s, district).unwrap()));
 }
 
 #[test]
@@ -999,7 +1114,7 @@ fn economy_separate_ponds_keep_separate_stock_and_account_for_unusable_food() {
     let mut s = small_valley_sim();
     s.resources.keep(|_| false);
     let a = test_pond(&mut s, 10, (7..=19).map(|y| (20, y)).collect());
-    let b = test_pond(&mut s, 30, (20..=33).map(|y| (20, y)).collect());
+    let b = test_district(&mut s, 30, (20..=33).map(|y| (20, y)).collect());
     let home = test_building(&mut s, BuildingKind::home(), (14, 9));
     let local = test_building(&mut s, BuildingKind::of("Stockpile"), (22, 9));
     let remote = test_building(&mut s, BuildingKind::of("Stockpile"), (22, 30));
@@ -1010,7 +1125,7 @@ fn economy_separate_ponds_keep_separate_stock_and_account_for_unusable_food() {
     s.buildings.stores.put_at(remote, food, 10.0).unwrap();
     let water = |p| sim::ponds::pond_water_cells(&s, p).unwrap();
     assert!(water(a).is_disjoint(water(b)));
-    assert_eq!(water(a).len() + water(b).len(), 27);
+    assert!(water(a).contains(&(20, 10)) && water(b).contains(&(20, 30)));
     assert_eq!(sim::ponds::pond_of_building(&s, local), a);
     assert_eq!(sim::ponds::pond_of_building(&s, remote), b);
     assert!(!sim::stock::open_stores_in_pond(&s, a, food).any(|store| store.id == remote));
@@ -1039,7 +1154,7 @@ fn economy_raft_route_establishes_automatically_and_survives_save_and_interrupti
     s.resources.keep(|_| false);
     s.time_days = 130.0;
     let source = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
-    let destination = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
+    let destination = test_district(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
     let landing = BuildingKind::of("RaftLanding");
     let a = test_building(&mut s, landing, (21, 8));
     let b = test_building(&mut s, landing, (21, 29));
@@ -1168,7 +1283,7 @@ fn migrating_family_unlocks_directives_without_advancing_time() {
     sim::names::step(&mut s);
     assert!(sim::ponds::is_settled(&s, first));
     assert_eq!(sim::ponds::pond_of_building(&s, destination), first);
-    let second = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
+    let second = test_district(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
     sim::ponds::step(&mut s);
     sim::names::name_ponds(&mut s);
     assert_eq!(sim::ponds::pond_of_building(&s, destination), second);
@@ -1195,7 +1310,7 @@ fn no_directive_fills_lowest_staffed_role_without_moving_workers() {
     let mut s = small_valley_sim();
     s.time_days = 130.0;
     let pond = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
-    let _empty_pond = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
+    let _empty_pond = test_district(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
     let home = test_building(&mut s, BuildingKind::home(), (14, 8));
     for b in &mut s.colony.beavers { b.lodge = Some(home); }
     sim::ponds::step(&mut s);
@@ -1225,7 +1340,7 @@ fn directive_rotation_sim(workers: usize) -> (SimState, sim::ponds::PondId) {
     s.time_days = 130.0;
     s.resources.keep(|_| false);
     let pond = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
-    let second = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
+    let second = test_district(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
     let home = test_building(&mut s, BuildingKind::home(), (14, 9));
     for b in &mut s.colony.beavers { b.lodge = Some(home); }
     settle_second_pond(&mut s, second, (14, 29));
@@ -1998,7 +2113,7 @@ fn directive_weights_respect_workplace_slots_and_ignore_full_food_reserves() {
     let seedbed = test_building(&mut s, BuildingKind::of("Seedbed"), (21, 16));
     for _ in 0..4 { s.colony.spawn_founders(&[(15, 18)]); }
     for b in &mut s.colony.beavers { b.lodge = Some(home); }
-    let second = test_pond(&mut s, 32, (28..=36).map(|y| (20, y)).collect());
+    let second = test_district(&mut s, 32, (28..=36).map(|y| (20, y)).collect());
     settle_second_pond(&mut s, second, (14, 31));
     assert!(sim::ponds::directives_unlocked(&s));
     s.buildings.stores.put_at(cache, Good::food(), 100.0).unwrap();
@@ -2025,7 +2140,7 @@ fn balanced_spreads_jobs_evenly_despite_material_shortages_and_stock_levels() {
     let mut s = small_valley_sim();
     s.time_days = 130.0;
     let pond = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
-    let second = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
+    let second = test_district(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
     let home = test_building(&mut s, BuildingKind::home(), (14, 9));
     let cache = test_building(&mut s, BuildingKind::of("FoodCache"), (14, 13));
     test_building(&mut s, BuildingKind::of("StickPile"), (22, 9));
@@ -2105,7 +2220,7 @@ fn directive_building_needs_use_shared_priorities_limits_and_crowding() {
     s.water.depth.as_mut_slice().fill(0.2);
     s.water.ice.as_mut_slice().fill(0.0);
     let pond = test_pond(&mut s, 20, (4..=20).flat_map(|y| (8..=30).map(move |x| (x, y))).collect());
-    let second = test_pond(&mut s, 36, (27..=36).flat_map(|y| (8..=30).map(move |x| (x, y))).collect());
+    let second = test_district(&mut s, 36, (27..=36).flat_map(|y| (8..=30).map(move |x| (x, y))).collect());
     let cells: Vec<_> = s.buildings.buildings.iter().filter_map(|b| b.dam.as_ref())
         .flat_map(|d| d.cells.iter().map(|c| (c.cell, c.target))).collect();
     s.water.raise_dam(&cells).unwrap();
@@ -2158,7 +2273,7 @@ fn haulers_fill_landings_only_when_requested() {
     s.resources.keep(|_| false);
     s.time_days = 130.0;
     let source = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
-    let destination = test_pond(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
+    let destination = test_district(&mut s, 30, (26..=34).map(|y| (20, y)).collect());
     let a = test_building(&mut s, BuildingKind::of("RaftLanding"), (21, 8));
     let b = test_building(&mut s, BuildingKind::of("RaftLanding"), (21, 29));
     let home = test_building(&mut s, BuildingKind::home(), (14, 9));
@@ -2232,7 +2347,7 @@ fn active_directives_move_manual_assignments_and_none_stops_reassignment() {
     for _ in 0..9 { s.colony.spawn_founders(&[(15, 18)]); }
     for b in &mut s.colony.beavers { b.lodge = Some(home); }
     sim::agents::place_beavers(&mut s);
-    let second = test_pond(&mut s, 32, (28..=36).map(|y| (20, y)).collect());
+    let second = test_district(&mut s, 32, (28..=36).map(|y| (20, y)).collect());
     settle_second_pond(&mut s, second, (14, 31));
     assert!(sim::ponds::directives_unlocked(&s));
 
@@ -2576,7 +2691,7 @@ fn pending_facing_keeps_excavation_desilting_available() {
     s.time_days = 130.0;
     s.resources.keep(|_| false);
     s.water.ice.as_mut_slice().fill(0.0);
-    test_building(&mut s, BuildingKind::of("Earthworks"), (31, 30));
+    test_building(&mut s, BuildingKind::of("Stockpile"), (31, 30));
     let id = sim::canals::place_area(&mut s, BuildingKind::of("Pond"), sim::work::Area { min: (25, 12), max: (29, 16) }).unwrap();
     let cells: Vec<_> = {
         let canal = sim::canals::canal_mut(&mut s, id).unwrap();
@@ -2746,4 +2861,58 @@ fn failed_gathering_retargets_without_globally_blocking_the_resource() {
     let restored = save::load(&tmp).unwrap().1;
     std::fs::remove_file(tmp).unwrap();
     assert_eq!(restored.agents.get(who).unwrap().excluded_target, Some((25, 13)));
+}
+
+#[test]
+fn provision_order_follows_physical_food_until_the_border_moves() {
+    let mut s = small_valley_sim();
+    let pid = test_pond(&mut s, 10, (6..=14).map(|y| (20, y)).collect());
+    let source = test_building(&mut s, BuildingKind::of("Stockpile"), (5, 8));
+    let dest = test_building(&mut s, BuildingKind::of("Stockpile"), (5, 30));
+    test_building(&mut s, BuildingKind::home(), (9, 30));
+    sim::ponds::step(&mut s);
+    let food = sim::buildings::Good::food();
+    s.buildings.stores.put_at(source, food, 15.0).unwrap();
+    s.apply(Command::PreparePond { store: dest, on: true }).unwrap();
+    assert_eq!(sim::stock::transferable(&s, source, dest, food), 10.0);
+    assert_eq!(sim::stock::fill_move(&s, pid, |_, _| true), Some((source, dest, food)));
+    let area = sim::work::Area { min: (0, 25), max: (18, 38) };
+    assert_eq!(sim::ponds::district_food(&s, area), 0.0);
+    s.buildings.stores.put_at(dest, food, 20.0).unwrap();
+    assert!(sim::stock::fill_move(&s, pid, |_, _| true).is_none());
+    let path = std::env::temp_dir().join("beaver_provision_order.sav");
+    save::save(&s, "pending", &path).unwrap();
+    let mut s = save::load(&path).unwrap().1;
+    std::fs::remove_file(path).unwrap();
+    assert!(s.ponds.provisions.contains(&dest));
+    assert_eq!(sim::ponds::district_food(&s, area), 20.0);
+    s.apply(Command::DrawDistrict { pond: None, area }).unwrap();
+    assert!(!s.ponds.provisions.contains(&dest));
+    assert_ne!(sim::ponds::pond_of_building(&s, dest), pid);
+    assert_eq!(s.buildings.stores.stock_of(dest, food), 20.0);
+    assert_eq!(s.buildings.stores.stock_of(source, food), 15.0);
+}
+
+#[test]
+fn wet_cut_preserves_its_materials_and_waits_for_room() {
+    let mut s = small_valley_sim();
+    let area = sim::work::Area { min: (19, 14), max: (21, 16) };
+    let kind = BuildingKind::of("Reshape");
+    let plan = sim::canals::plan_area(&s, kind, area).unwrap();
+    let quote = plan.materials(&s);
+    let id = sim::canals::place_area(&mut s, kind, area).unwrap();
+    let c = area.min;
+    let before = s.height.get(c.0, c.1).copied();
+    assert!(sim::canals::dig(&mut s, id, c).is_err());
+    assert_eq!(before, s.height.get(c.0, c.1).copied());
+    for x in [3, 7, 11] { test_building(&mut s, BuildingKind::of("Stockpile"), (x, 10)); }
+    s.water.depth.as_mut_slice().chunks_mut(40).skip(13).take(5).for_each(|row| row[18..23].fill(1.0));
+    for x in plan.cells {
+        for _ in 0..4 { sim::canals::dig(&mut s, id, x.cell).unwrap(); }
+    }
+    s.work.piles.spoil(5000.0);
+    for (key, amount) in [("Mud", quote.mud), ("Pebbles", quote.pebbles)] {
+        let actual = s.work.piles.items.iter().filter(|p| p.good.key() == key).map(|p| p.amount).sum::<f32>();
+        assert!((amount - actual).abs() < 0.01, "{key} {amount} vs {actual}");
+    }
 }

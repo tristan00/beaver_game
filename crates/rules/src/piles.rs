@@ -64,6 +64,6 @@ impl Piles {
     }
 
     pub fn spoil(&mut self, now: f64) {
-        self.items.retain(|p| p.days_left(now) > 0.0);
+        self.items.retain(|p| matches!(p.good.key(), "Mud" | "Pebbles") || p.days_left(now) > 0.0);
     }
 }

@@ -39,13 +39,13 @@ fn step_move(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, from: Opt
             }
             Dest::Store(dest) => {
                 let ok = if haul {
-                    let room = sim.buildings.store_space(dest, good) > WORK_EPS;
+                    let room = rules::stock::provision_room(sim, dest, good) > WORK_EPS;
                     let pond = match duty { Duty::Haul(b) => Some(rules::ponds::pond_of_building(sim, *b)), _ => None };
-                    pond.is_some_and(|p| room && (sim.work.fills.contains(&dest) || rules::stock::balancing_pond(sim, p)))
+                    pond.is_some_and(|p| room && rules::ponds::pond_of_building(sim, dest) == p && (matches!(src, Source::Pile(_)) || sim.ponds.provisions.contains(&dest) || sim.work.fills.contains(&dest) || rules::stock::balancing_pond(sim, p)))
                 } else {
                     matches!(duty, Duty::Collect(_))
                 };
-                (ok, cap.min(sim.buildings.store_space(dest, good)))
+                (ok, cap.min(if haul { rules::stock::provision_room(sim, dest, good) } else { sim.buildings.store_space(dest, good) }))
             }
         };
         if !ok || want <= WORK_EPS { return abandon(ag); }
@@ -67,7 +67,11 @@ fn step_move(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, from: Opt
         let got = match src {
             Source::Pile(pid) => sim.work.piles.take(pid, want),
             Source::Store(id) => {
-                let avail = want.min(sim.buildings.stores.stock_of(id, good));
+                let stock = match to {
+                    Dest::Store(dest) if haul => rules::stock::transferable(sim, id, dest, good),
+                    _ => sim.buildings.stores.stock_of(id, good),
+                };
+                let avail = want.min(stock);
                 if avail > WORK_EPS { sim.buildings.stores.take_from(id, good, avail) } else { 0.0 }
             }
         };
@@ -139,7 +143,7 @@ fn step_move(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, from: Opt
                 Some(true) => {}
             }
             let who = producer(sim, ag);
-            let res = if haul {
+            let res = if haul && load.booked {
                 let amt = load.amount.min(sim.buildings.store_space(target, load.good));
                 sim.buildings.stores.put_at(target, load.good, amt)
             } else {
@@ -246,6 +250,18 @@ fn haul_choice(sim: &SimState, mound: BuildingId, ag: &Agent) -> Option<Task> {
     };
     let store_source = |(from, to, good)| (Source::Store(from), to, good);
     let (from, to, good) = rules::stock::fill_move(sim, pond, ok_pair).map(store_source)
+        .or_else(|| {
+            sim.work.piles.items.iter().filter(|p| matches!(p.good.key(), "Mud" | "Pebbles") && !p.booked && p.amount > WORK_EPS)
+                .filter(|p| in_lodge_range(sim, ag.id, p.cell) && rules::stock::pile_open(sim, pond, p)
+                    && can_reach_beside(sim, Some(ag.id), ag.cell, &[p.cell]))
+                .filter(|p| !sim.agents.by_id.values().any(|a| matches!(a.task, Task::Move { from: Some(Source::Pile(i)), .. } if i == p.id)))
+                .filter_map(|p| {
+                    let dest = open_stores_in_pond(sim, pond, p.good)
+                        .filter(|b| !b.kind.docks_rafts() && rules::stock::provision_room(sim, b.id, p.good) > WORK_EPS && ok_pair(b.id, b.id))
+                        .min_by_key(|b| (rules::stock::dist(p.cell, b), b.id))?;
+                    Some((rules::agents::dist2(ag.cell, p.cell), p.id, dest.id, p.good))
+                }).min_by_key(|x| (x.0, x.1)).map(|(_, id, to, good)| (Source::Pile(id), to, good))
+        })
         .or_else(|| rules::stock::balance_move(sim, pond, Some(mound).filter(|b| sim.work.balanced.contains(b)), ok_pair).map(store_source))?;
     Some(Task::Move { from: Some(from), to: Dest::Store(to), good, haul: true })
 }
@@ -606,6 +622,9 @@ fn step_raft(sim: &mut SimState, ag: &mut Agent, dt: f32, duty: &Duty, raft: u32
                 if from_pond != to_pond && taken > 0.0 {
                     sim.buildings.stores.book_pond_out(from_pond, load.good, taken);
                     sim.buildings.stores.book_pond_in(to_pond, load.good, taken);
+                    if load.good == Good::food() {
+                        *sim.ponds.history.entry(from_pond).or_default().food_sent.entry(to_pond).or_default() += taken;
+                    }
                     sim.fleet.record_flow(sim.time_days, from, to, from_pond, to_pond, load.good, taken);
                 }
                 sim.run.raft_delivered(load.good, taken);

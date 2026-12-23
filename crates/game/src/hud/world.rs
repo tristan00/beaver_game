@@ -707,10 +707,14 @@ fn cell_outline(g: &mut Gizmos, h: &sim::grid::HeightGrid, c: Cell, y: Option<f3
     for i in 0..4 { g.line(pts[i], pts[(i + 1) % 4], colour); }
 }
 
-fn area_outline(g: &mut Gizmos, h: &sim::grid::HeightGrid, a: sim::work::Area, colour: Color) {
+fn area_outline(g: &mut Gizmos, h: &sim::grid::HeightGrid, a: sim::work::Area, colour: Color, surface: Option<&sim::SimState>) {
     let (x0, y0, x1, y1) = (a.min.0 as f32, a.min.1 as f32, a.max.0 as f32 + 1.0, a.max.1 as f32 + 1.0);
     for (from, to) in [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))] {
-        let p = |t: f32| { let q = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t); cell_world(h, q).with_y(height_at(h, q.0, q.1) + 0.15) };
+        let p = |t: f32| {
+            let q = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            let y = surface.and_then(|s| surface_y(s, (q.0 as usize, q.1 as usize))).unwrap_or(f32::NEG_INFINITY);
+            cell_world(h, q).with_y(height_at(h, q.0, q.1).max(y) + 0.15)
+        };
         for i in (0..24).step_by(2) { g.line(p(i as f32 / 24.0), p((i + 1) as f32 / 24.0), colour); }
     }
 }
@@ -730,7 +734,7 @@ fn draw_work_area(g: &mut Gizmos, h: &sim::grid::HeightGrid, a: sim::work::Area,
         let (rx, ry) = ((a.max.0 - a.min.0) as f32 / 2.0 + 0.5, (a.max.1 - a.min.1) as f32 / 2.0 + 0.5);
         dashed_ellipse(g, h, ((a.min.0 + a.max.0) as f32 / 2.0 + 0.5, (a.min.1 + a.max.1) as f32 / 2.0 + 0.5), rx, ry, 96, 0.15, colour);
     } else {
-        area_outline(g, h, a, colour);
+        area_outline(g, h, a, colour, None);
     }
 }
 
@@ -1118,6 +1122,21 @@ pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Re
     }
     match hud.tool {
         Tool::None | Tool::Opening(_, _) => {}
+        Tool::District(id) => {
+            for (&pid, &a) in &s.ponds.districts {
+                area_outline(&mut g, h, a, if Some(pid) == id { ACCENT } else { WATER }, Some(s));
+            }
+            if let Some(a) = hover.cell().and_then(|c| hud.district_area(c)) {
+                let colour = if sim::ponds::district_preview(s, id, a).is_ok() { GOOD } else { BAD };
+                area_outline(&mut g, h, a, colour, Some(s));
+                for b in &s.buildings.buildings {
+                    let (x, y) = b.centre();
+                    if a.contains((x as usize, y as usize)) {
+                        for c in b.cells() { cell_outline(&mut g, h, c, surface_y(s, c), colour); }
+                    }
+                }
+            }
+        }
         Tool::Place(kind) => match kind.placement() {
             sim::content::Placement::Site => if let Some(c) = hover.cell() {
                 let pv = build_logic::site_preview(s, kind, c);

@@ -65,7 +65,7 @@ const UI_FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/FiraSans-Bold.ttf");
 const SETTLE_AFTER_S: f32 = 0.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Tool { #[default] None, Place(BuildingKind), Opening(BuildingId, Opening), Field(sim::fields::Species) }
+pub enum Tool { #[default] None, District(Option<sim::ponds::PondId>), Place(BuildingKind), Opening(BuildingId, Opening), Field(sim::fields::Species) }
 
 impl Tool {
     pub fn of(kind: BuildingKind) -> Tool { Tool::Place(kind) }
@@ -289,6 +289,7 @@ pub enum HudAction {
     ExileBeaver(BeaverId),
     BeaverFilter(BeaverFilter),
     LedgerPond(Option<sim::ponds::PondId>),
+    DrawDistrict(Option<sim::ponds::PondId>),
     ToggleEmptyLodges,
     WorksTab(WorksTab),
     LodgeTab(LodgeTab),
@@ -335,6 +336,9 @@ impl HudState {
         self.set_tool(next);
         if next != Tool::None { self.build_cat = kind.category(); }
         self.select(sel, Selection::None);
+    }
+    fn district_area(&self, c: Cell) -> Option<sim::work::Area> {
+        self.drag_from.map(|a| sim::work::Area { min: (a.0.min(c.0), a.1.min(c.1)), max: (a.0.max(c.0), a.1.max(c.1)) })
     }
     fn finish_placement(&mut self) { self.set_tool(Tool::None); }
     pub fn colony(&self) -> Option<ColonyTab> { match self.overlay { Some(Overlay::Colony(t)) => Some(t), _ => None } }

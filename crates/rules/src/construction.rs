@@ -3,10 +3,14 @@ use crate::{SimError, SimState, agents, buildings, maintenance, water};
 impl SimState {
     pub fn unlocked(&self, kind: buildings::BuildingKind) -> Result<(), buildings::BuildError> {
         let spec = kind.spec();
+        if kind.key() == "Earthworks" { return Err(buildings::BuildError::Blocked); }
         for &need in spec.requires.iter().chain(&spec.requires_all) {
             if !self.buildings.buildings.iter().any(|b| b.kind == need && self.finished(b)) {
                 return Err(buildings::BuildError::Locked(need));
             }
+        }
+        if spec.requires_storage && !self.buildings.buildings.iter().any(|b| crate::agents::is_store(b.kind) && self.finished(b)) {
+            return Err(buildings::BuildError::NeedsStorage);
         }
         if spec.requires_pop > 0 && self.colony.population() < spec.requires_pop {
             return Err(buildings::BuildError::LockedPop(spec.requires_pop));
@@ -144,6 +148,7 @@ impl SimState {
         self.work.places.retain(|p| p.building != id);
         self.work.balanced.remove(&id);
         self.work.fills.remove(&id);
+        self.ponds.provisions.remove(&id);
         self.maintenance.mending.remove(&id);
         self.buildings.buildings.retain(|b| b.id != id);
         crate::gates::sync(self);

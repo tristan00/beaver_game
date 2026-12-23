@@ -686,7 +686,7 @@ fn item_tip(kind: BuildingKind) -> Tip {
             if kind.excavation().is_some_and(|e| e.raise) {
                 t.push(TipLine::new(g.name(), format!("{} / step", num(sim::canals::FILL_MUD_PER_STEP))).icon(good_icon(g), good_color(g)).sub());
             } else {
-                t.push(TipLine::new(g.name(), "+").icon(good_icon(g), good_color(g)).color(GOOD).sub());
+                t.push(TipLine::new("Recovered from soil", "Mud and pebbles").color(GOOD).sub());
             }
         }
     }
@@ -719,6 +719,13 @@ pub fn bottom(c: &Ctx) -> Vec<VNode> {
             u.icon(icon, 18.0, ACCENT);
             u.bold(label, 13.0, INK);
             u.text("Click a lit cell · Shift for more", 11.0, MUTED);
+            u.pebble(Icon::Cross, 12.0, HudAction::CancelTool, Peb::Idle).tip(Tip::name("Cancel").key("Esc"));
+        }));
+    } else if let Tool::District(id) = c.hud.tool {
+        out.push(bar(76.0, |u| {
+            u.icon(Icon::Pond, 18.0, WATER);
+            u.bold(id.map_or_else(|| "New pond district".into(), |p| sim::ponds::pond_name(c.s, p)), 13.0, INK);
+            u.text("Drag to set the border · Include building centres · Esc cancels", 11.0, MUTED);
             u.pebble(Icon::Cross, 12.0, HudAction::CancelTool, Peb::Idle).tip(Tip::name("Cancel").key("Esc"));
         }));
     } else if let Tool::Field(sp) = c.hud.tool {
@@ -790,6 +797,7 @@ pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
                         v.skin(Skin::Plate);
                         ui.icon(building_icon(kind), 14.0, GOOD);
                         ui.bold(format!("{} cells · {}d", p.cells.len(), p.labour_days().ceil().max(1.0) as i64), 12.0, INK);
+                        ui.text(material_quote(c.s, &p), 11.0, INK);
                     }
                     Err(why) => {
                         v.skin(Skin::PlateBad);
@@ -802,6 +810,20 @@ pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
                 ui.icon(building_icon(kind), 14.0, WATER);
                 ui.bold(format!("Drag {}", kind.name().to_lowercase()), 12.0, INK);
             }
+        }
+        (Tool::District(id), Some(cell)) => {
+            v.skin(Skin::Plate);
+            if let Some(a) = c.hud.district_area(cell) {
+                match sim::ponds::district_preview(c.s, id, a) {
+                    Ok((homes, stores, residents)) => {
+                        ui.bold(format!("{homes} lodges · {stores} stores · {residents} residents"), 12.0, INK);
+                        let food = sim::ponds::district_food(c.s, a);
+                        ui.bold(format!("{food:.1} food ready"), 12.0, if food < 1.0 { BAD } else { GOOD });
+                        if residents > 0 && stores == 0 { ui.bold("No local storage", 12.0, BAD); }
+                    }
+                    Err(why) => { v.skin(Skin::PlateBad); ui.bold(why, 12.0, INK); }
+                }
+            } else { ui.bold("Drag around a lodge or water", 12.0, INK); }
         }
         (Tool::Field(sp), Some(cell)) => {
             use sim::fields::CellFit;
@@ -902,6 +924,12 @@ fn line_tag_shell(at: Vec2, pinned: bool, win: Vec2, width: (f32, f32), confirm_
     vec![v]
 }
 
+fn material_quote(s: &sim::SimState, p: &sim::canals::Plan) -> String {
+    let m = p.materials(s);
+    if m.fill > 0.0 { format!("Needs {:.1} mud", m.fill) }
+    else { format!("~{:.1} mud · {:.1} pebbles", m.mud, m.pebbles) }
+}
+
 pub fn canal_tag(c: &Ctx, at: Vec2, pinned: bool, win: Vec2) -> Vec<VNode> {
     let plan = c.hud.canal_plan.as_ref().filter(|p| p.0 == c.hud.line).map(|p| &p.1);
     if plan.is_none() && c.hud.extending.is_none() { return Vec::new(); }
@@ -915,10 +943,7 @@ pub fn canal_tag(c: &Ctx, at: Vec2, pinned: bool, win: Vec2) -> Vec<VNode> {
         (None, Some(Ok(p))) => {
             r.row(4.0, |x| { x.icon(Icon::Beaver, 17.0, FUR); x.bold(format!("{}d", p.labour_days().ceil().max(1.0) as i64), 14.0, INK); })
                 .tip(Tip::titled(Some((Icon::Beaver, INK)), "Digging").line("Beaver-days", num(p.labour_days())));
-            if let Some(g) = sim::canals::spoil_good() {
-                r.row(4.0, |x| { x.icon(good_icon(g), 17.0, good_color(g)); x.bold(format!("+{}", p.mud().round() as i64), 14.0, INK); })
-                    .tip(Tip::titled(Some((good_icon(g), good_color(g))), format!("{} from the spoil", g.name())));
-            }
+            r.text(material_quote(c.s, p), 11.0, INK);
             r.row(4.0, |x| { x.icon(Icon::Logs, 17.0, WATER); x.bold(format!("{:.0}%", p.floatable_share() * 100.0), 14.0, INK); })
                 .tip(Tip::titled(Some((Icon::Logs, WATER)), "Floats a load").line(if p.through { "Runs into other water" } else { "Ends on land" }, ""));
         }

@@ -130,6 +130,11 @@ pub(super) fn world_input(
             }
         }
     }
+    if matches!(hud.tool, Tool::District(_)) && mouse.just_released(MouseButton::Left)
+        && (over.0 || on_pin.0 || hover.cell().is_none()) {
+        hud.drag_from = None;
+        return;
+    }
     if over.0 {
         return;
     }
@@ -223,6 +228,23 @@ pub(super) fn world_input(
             }
         }
         Tool::Opening(_, _) => {}
+        Tool::District(pond) => {
+            if mouse.just_pressed(MouseButton::Left) {
+                hud.drag_from = Some(cell);
+            } else if mouse.just_released(MouseButton::Left) && let Some(area) = hud.district_area(cell) {
+                hud.drag_from = None;
+                match sim.0.apply(sim::Command::DrawDistrict { pond, area }) {
+                    Ok(()) => {
+                        if let Some(&id) = sim.0.ponds.districts.iter().find_map(|(id, a)| (*a == area).then_some(id)) {
+                            hud.selected_pond = id;
+                        }
+                        hud.finish_placement();
+                        hud.set_overlay(Some(Overlay::Colony(ColonyTab::Ponds)));
+                    }
+                    Err(e) => hud.refuse(sim_error(&e.to_string())),
+                }
+            }
+        }
         Tool::Place(_) | Tool::Field(_) if mouse.just_pressed(MouseButton::Left) && !sim.0.fog.explored(cell) => {
             hud.refuse("Unexplored");
         }

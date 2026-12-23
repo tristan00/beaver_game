@@ -28,6 +28,16 @@ Send one JSON object per line on standard input. Read one JSON response per line
 
 `command` accepts the existing `sim::Command` JSON representation from `crates/rules/src/command.rs`. Content IDs use their TOML keys, such as `Stockpile`, `Food`, and `Builder`. Entity IDs are integers from `inspect`. Placement and work commands retain ordinary resource, progression, and accessibility rules. There is no free construction or resource injection.
 
+Canal planning and placement require a finished dam, lodge and store. The starting ground stockpile qualifies. All excavation shapes use the same work per 0.25 m visit for construction and upkeep. The preview is labour time and excludes travel and material deliveries.
+
+After the first pond forms, use the following command to create a separate district. Set `pond` to the ID of a drawn district to replace its rectangle. Both corners are inclusive. Inspect returns the district bounds and founder with each pond.
+
+```json
+{"op":"command","command":{"DrawDistrict":{"pond":null,"area":{"min":[205,226],"max":[219,235]}}}}
+```
+
+Format 37 stores player-drawn boundaries after the continuation state. Existing pond identities load without requiring new drawings. Older builds cannot open new saves.
+
 For example, after finding a legal stockpile position:
 
 ```json
@@ -68,3 +78,9 @@ Inactive rain, evaporation, ice-rate, open-edge and roughness entries in the old
 Build `cargo build -p env --example routing_reference --release --locked` for controlled surface-water references. Run `routing_reference CASE SIZE DURATION_SECONDS MAX_STEP_SECONDS [CELL_METRES]` with `pulse`, `gate`, `closed_gate`, `basin`, `channel`, `ice` or `reservoir`. `basin_line` uses two identical rows for an efficient planar-wave reference; divide its inventories by the strip width (two cell widths) when comparing different resolutions. It reports actual integrated time, volume, inflow/outflow, the right-half inventory, depths and elapsed wall time. Each invocation must have an external five-second deadline. Halve `MAX_STEP_SECONDS` to assess temporal convergence. To refine the mesh while preserving domain size, double `SIZE` and halve `CELL_METRES`; the fixtures retain the physical gate and channel widths.
 
 Momentum smoothing now scales with the fraction of a CFL step actually taken. A shortened step no longer applies a full step's smoothing. The full-CFL coefficient is unchanged. The surface-water driver still uses the existing short hydraulic budget: the investigated implicit replacement did not pass accuracy and large-grid performance gates and is not part of the game build.
+
+## Settlement preparation and earthworks
+
+Send {"op":"command","command":{"PreparePond":{"store":8,"on":true}}} for an existing food store. A staffed haul mound brings food from stores in the same district. The transfer order stops at a change of ownership. Use false to cancel. Transport lists provisions and store inventories.
+
+Area and canal plans report materials.mud and materials.pebbles recovered and materials.fill required. These are estimates based on current strata. Inspect lists history per pond with the founding day, restorations, construction visits by family and inter-pond food delivered by raft. Format 38 saves both preparation and history.

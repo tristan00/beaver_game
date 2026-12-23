@@ -306,8 +306,8 @@ impl Strata {
         taken
     }
 
-    pub fn excavate(&mut self, i: usize, dz: f32) -> [f32; 4] {
-        let mut out = [0.0f32; 4];
+    fn cut(&self, i: usize, dz: f32) -> [[f32; 4]; 2] {
+        let mut out = [[0.0f32; 4]; 2];
         if dz <= 0.0 {
             return out;
         }
@@ -318,8 +318,7 @@ impl Strata {
             let frac = take / act;
             for k in 0..4 {
                 let d = (self.active[k][i] * frac).min(self.active[k][i]);
-                self.active[k][i] -= d;
-                out[k] += d;
+                out[0][k] = d;
             }
             rem -= take;
         }
@@ -330,11 +329,26 @@ impl Strata {
                 let frac = take / sub_tot;
                 for k in 0..4 {
                     let d = (self.sub[k][i] * frac).min(self.sub[k][i]);
-                    self.sub[k][i] -= d;
-                    out[k] += d;
+                    out[1][k] = d;
                 }
             }
         }
+        out
+    }
+
+    pub fn preview_cut(&self, i: usize, dz: f32) -> [f32; 4] {
+        let [a, b] = self.cut(i, dz);
+        std::array::from_fn(|k| a[k] + b[k])
+    }
+
+    pub fn excavate(&mut self, i: usize, dz: f32) -> [f32; 4] {
+        if dz <= 0.0 { return [0.0; 4]; }
+        let [a, b] = self.cut(i, dz);
+        let out = std::array::from_fn(|k| {
+            self.active[k][i] -= a[k];
+            self.sub[k][i] -= b[k];
+            a[k] + b[k]
+        });
         self.replenish_active(i);
         self.recompute_z(i);
         out

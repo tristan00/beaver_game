@@ -26,10 +26,12 @@ pub enum Command {
     SetPaused { building: buildings::BuildingId, paused: bool },
     AdjustRole { #[serde(default)] pond: ponds::PondId, role: jobs::Job, delta: i32 },
     SetBalance { building: buildings::BuildingId, on: bool },
+    PreparePond { store: buildings::BuildingId, on: bool },
     FillStore { store: buildings::BuildingId, on: bool },
     AnswerJoin { id: society::RequestId, answer: society::Answer, #[serde(default)] pond: Option<ponds::PondId> },
     CancelSite { building: buildings::BuildingId },
     SetAutoAssign { #[serde(default)] pond: ponds::PondId, on: bool },
+    DrawDistrict { pond: Option<ponds::PondId>, area: crate::work::Area },
     SetPondLeader { pond: ponds::PondId, beaver: Option<colony::BeaverId> },
     SetPondDirective { pond: ponds::PondId, directive: ponds::PondDirective },
     PairBeavers { a: colony::BeaverId, b: colony::BeaverId, lodge: buildings::BuildingId },
@@ -123,12 +125,23 @@ impl SimState {
                 if on { self.work.balanced.insert(building); } else { self.work.balanced.remove(&building); }
                 Ok(())
             }
+            Command::PreparePond { store, on } => {
+                let g = buildings::Good::food();
+                if on && !self.buildings.building(store).is_some_and(|b| b.is_complete() && agents::accepts(b.kind, g) && !b.kind.docks_rafts()) {
+                    return Err(SimError::InvalidCommand("Select a finished food store".into()));
+                }
+                if on {
+                    self.work.fills.remove(&store);
+                    self.ponds.provisions.insert(store);
+                } else { self.ponds.provisions.remove(&store); }
+                Ok(())
+            }
             Command::FillStore { store, on } => {
                 let ok = self.buildings.building(store).is_some_and(|b| b.is_complete() && agents::is_store(b.kind));
                 if !ok {
                     return Err(SimError::InvalidCommand(format!("building {} is not a finished store", store.0)));
                 }
-                if on { self.work.fills.insert(store); } else { self.work.fills.remove(&store); }
+                if on { self.ponds.provisions.remove(&store); self.work.fills.insert(store); } else { self.work.fills.remove(&store); }
                 Ok(())
             }
             Command::AnswerJoin { id, answer, pond } => {
@@ -142,6 +155,7 @@ impl SimState {
                 if r.is_ok() { ponds::invalidate(self); ponds::step(self); }
                 r
             }
+            Command::DrawDistrict { pond, area } => ponds::draw_district(self, pond, area),
             Command::SetPondLeader { pond, beaver } => ponds::set_leader(self, pond, beaver),
             Command::SetPondDirective { pond, directive } => {
                 ponds::set_directive(self, pond, directive)?;

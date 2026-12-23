@@ -49,6 +49,9 @@ pub struct Wolf {
 }
 
 impl Wolf {
+    fn detected_from(&self, cell: Cell, sight: f32) -> bool {
+        dist(centre(cell), self.pos) <= self.kind.warning_range() * (sight / crate::fog::BEAVER_SIGHT)
+    }
     pub fn rest_until(&self) -> f64 { self.rest_until }
     pub fn cell(&self) -> Cell { (self.pos.0.max(0.0) as usize, self.pos.1.max(0.0) as usize) }
     pub fn face(&mut self, to: (f32, f32)) {
@@ -270,7 +273,7 @@ pub fn refresh_safety(sim: &mut SimState) {
         || sim.predators.safety.wolves.iter().zip(&seen_pos).any(|(a, b)| dist(*a, *b) >= 2.0);
     if need_region {
         let mut blocked = vec![false; len];
-        let r = WOLF_SIGHT + THREAT_MARGIN - 2.0;
+        let r = crate::fauna::predator(&sim.resources.flora).hunt_range() + THREAT_MARGIN - 2.0;
         let r2 = r * r;
         let ri = r.ceil() as i32;
         let refuge = &sim.predators.safety.refuge;
@@ -309,23 +312,13 @@ impl<'a> SafeFilter<'a> {
         if sim.predators.wolves.is_empty() { return None; }
         let sight = if sight > 0.0 { sight } else { beaver_sight(sim, who) };
         let margin = if is_refuge_fast(sim, from) { THREAT_MARGIN } else { 0.0 };
-        let seen_r = WOLF_SIGHT.max(sight) + margin;
-        let self_r = sight + margin;
-        let self_trigger = sight + THREAT_MARGIN;
-        let (fx, fy) = centre(from);
         let mut wolves = [((0.0, 0.0), 0.0); MAX_WOLVES];
         let mut len = 0usize;
         for w in &sim.predators.wolves {
             if len >= MAX_WOLVES { break; }
-            if w.seen {
-                wolves[len] = (w.pos, seen_r * seen_r);
+            if w.seen || w.detected_from(from, sight) {
+                wolves[len] = (w.pos, (w.kind.hunt_range() + margin).powi(2));
                 len += 1;
-            } else {
-                let (dx, dy) = (w.pos.0 - fx, w.pos.1 - fy);
-                if dx * dx + dy * dy <= self_trigger * self_trigger {
-                    wolves[len] = (w.pos, self_r * self_r);
-                    len += 1;
-                }
             }
         }
         if len == 0 { return None; }
@@ -350,15 +343,8 @@ impl<'a> SafeFilter<'a> {
 
 pub fn has_threat(sim: &SimState, who: Option<BeaverId>, from: Cell) -> bool {
     if sim.predators.wolves.is_empty() { return false; }
-    sim.predators.wolves.iter().any(|w| w.seen)
-        || who.is_some_and(|id| {
-            let r = beaver_sight(sim, id) + THREAT_MARGIN;
-            let (fx, fy) = centre(from);
-            sim.predators.wolves.iter().any(|w| {
-                let (dx, dy) = (w.pos.0 - fx, w.pos.1 - fy);
-                dx * dx + dy * dy <= r * r
-            })
-        })
+    let sight = who.map(|id| beaver_sight(sim, id));
+    sim.predators.wolves.iter().any(|w| w.seen || sight.is_some_and(|s| w.detected_from(from, s)))
 }
 
 pub fn may_reach_safe(sim: &SimState, from: Cell, targets: &[Cell]) -> bool {
@@ -397,30 +383,12 @@ pub fn is_refuge_fast(sim: &SimState, c: Cell) -> bool {
 }
 
 fn wolf_near_seen(sim: &SimState, c: Cell, margin: f32) -> bool {
-    let r = WOLF_SIGHT + margin;
-    let r2 = r * r;
-    let (x, y) = centre(c);
-    sim.predators.wolves.iter().any(|w| {
-        if !w.seen { return false; }
-        let (dx, dy) = (w.pos.0 - x, w.pos.1 - y);
-        dx * dx + dy * dy <= r2
-    })
+    seen(sim).any(|w| dist(centre(c), w.pos) <= w.kind.hunt_range() + margin)
 }
 
 pub fn wolf_near_beaver(sim: &SimState, ag: &Agent) -> bool {
-    if sim.predators.wolves.is_empty() { return false; }
-    let (x, y) = centre(ag.cell);
-    let max_r2 = 64.0 * 64.0;
-    if !sim.predators.wolves.iter().any(|w| { let (dx, dy) = (w.pos.0 - x, w.pos.1 - y); dx * dx + dy * dy <= max_r2 }) {
-        return false;
-    }
-    let sight = if ag.sight > 0.0 { ag.sight } else { beaver_sight(sim, ag.id) };
-    let seen_r2 = WOLF_SIGHT.max(sight).powi(2);
-    let self_r2 = sight * sight;
     sim.predators.wolves.iter().any(|w| {
-        let (dx, dy) = (w.pos.0 - x, w.pos.1 - y);
-        let d2 = dx * dx + dy * dy;
-        (w.seen && d2 <= seen_r2) || d2 <= self_r2
+        if w.seen { dist(centre(ag.cell), w.pos) <= w.kind.hunt_range() } else { sees(sim, ag, w) }
     })
 }
 
@@ -547,7 +515,6 @@ pub fn nearest_water(sim: &SimState, from: Cell) -> Option<Cell> {
 pub fn sees(sim: &SimState, a: &Agent, wolf: &Wolf) -> bool {
     if a.inside { return false; }
     let s = if a.sight > 0.0 { a.sight } else { beaver_sight(sim, a.id) };
-    let (dx, dy) = (a.cell.0 as f32 + 0.5 - wolf.pos.0, a.cell.1 as f32 + 0.5 - wolf.pos.1);
-    dx * dx + dy * dy <= s * s
+    wolf.detected_from(a.cell, s)
 }
 

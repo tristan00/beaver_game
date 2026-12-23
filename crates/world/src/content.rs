@@ -285,6 +285,7 @@ pub struct PlantRow {
 }
 
 fn one() -> f32 { 1.0 }
+fn missing_work() -> f32 { f32::NAN }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -294,12 +295,13 @@ pub struct Spec {
     #[serde(default)] pub summary: String,
     pub footprint: (usize, usize),
     #[serde(default)] pub cost: Vec<Amount>,
-    pub work: f32,
+    #[serde(default = "missing_work")] pub work: f32,
     #[serde(default)] pub slots: Vec<Job>,
     #[serde(default)] pub area: Option<(usize, usize)>,
     #[serde(default)] pub capacity: f32,
     #[serde(default)] pub requires: Option<BuildingKind>,
     #[serde(default)] pub requires_all: Vec<BuildingKind>,
+    #[serde(default)] pub requires_storage: bool,
     #[serde(default)] pub requires_pop: usize,
     #[serde(default)] pub stores: Vec<Good>,
     #[serde(default)] pub stores_all: bool,
@@ -685,8 +687,13 @@ impl Content {
             check(c.building.iter().filter(|b| b.built_as == w).count() == 1, || format!("building: exactly one must be built as a {w:?}"))?;
         }
         check(c.building.iter().any(|b| b.excavation.as_ref().is_some_and(|e| e.shape == DigShape::Line)), || "building: needs a line excavation".into())?;
-        for b in &c.building {
+        for b in &mut c.building {
             check((b.built_as == BuiltAs::Canal) == b.excavation.is_some(), || format!("building {}: excavation config must match built_as = Canal", b.key))?;
+            if b.excavation.is_some() {
+                check(b.work.is_nan(), || format!("building {}: excavations use DIG_WORK", b.key))?;
+                b.work = crate::tuning::canals::DIG_WORK;
+            }
+            check(b.work.is_finite() && b.work >= 0.0, || format!("building {}: missing or invalid work", b.key))?;
         }
         check(c.building.iter().any(|b| b.home), || "building: some building must be a home".into())?;
         for b in &mut c.building {

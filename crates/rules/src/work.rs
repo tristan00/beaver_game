@@ -511,6 +511,10 @@ pub fn apply_labour(sim: &mut SimState, ag: &mut Agent, site: BuildingId, cell: 
             if ok {
                 credit(sim, Some(k), need);
                 if spend == Spend::Build {
+                    let pid = crate::ponds::pond_of_building(sim, site);
+                    if let Some(f) = sim.colony.beaver(ag.id).and_then(|b| sim.colony.family(b.family)) {
+                        *sim.ponds.history.entry(pid).or_default().earthwork.entry(f.name.clone()).or_default() += 1;
+                    }
                     let r = sim.deeds.of(ag.id);
                     if k.is_pond_excavation() { r.basin_cells += 1; } else { r.canal_cells += 1; }
                     r.work(site, Some(k)).loads += 1;

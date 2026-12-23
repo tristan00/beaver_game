@@ -80,9 +80,21 @@ pub struct Plan {
     pub too_deep: Vec<Cell>, pub expected: Vec<f32>, pub gate: Cell,
 }
 impl Plan {
-    pub fn visits(&self) -> usize { self.cells.iter().map(|c| visits_for(c.ground, c.target)).sum() }
+    pub fn visits(&self) -> usize { self.cells.iter().filter(|c| !c.done).map(|c| visits_for(c.ground, c.target)).sum() }
     pub fn labour_days(&self) -> f32 { dig_days(self.kind, self.visits()) }
-    pub fn mud(&self) -> f32 { self.visits() as f32 * MUD_PER_STEP }
+    pub fn materials(&self, sim: &SimState) -> Materials {
+        let mut out = Materials::default();
+        for c in self.cells.iter().filter(|c| !c.done) {
+            let dz = c.ground - c.target;
+            if dz < -EPS { out.fill += -dz * FILL_MUD_PER_STEP / DIG_STEP; }
+            if dz > EPS {
+                let [mud, pebbles] = yield_at(sim, c.cell, dz);
+                out.mud += mud;
+                out.pebbles += pebbles;
+            }
+        }
+        out
+    }
     pub fn floatable_share(&self) -> f32 {
         if self.expected.is_empty() { 0.0 } else { self.expected.iter().filter(|&&d| d >= FLOAT_DEPTH).count() as f32 / self.expected.len() as f32 }
     }
@@ -96,7 +108,7 @@ fn water_building(sim: &SimState, c: Cell, except: Option<BuildingId>) -> Option
 }
 
 pub fn plan_area(sim: &SimState, kind: BuildingKind, area: Area) -> Result<Plan, String> {
-    let exc = kind.excavation().ok_or("Not an excavation")?;
+    let exc = kind.excavation().filter(|e| e.shape == DigShape::Rect).ok_or("Select an area excavation")?;
     let min = (area.min.0.min(area.max.0), area.min.1.min(area.max.1));
     let max = (area.min.0.max(area.max.0), area.min.1.max(area.max.1));
     let (w, h) = (max.0 - min.0 + 1, max.1 - min.1 + 1);
@@ -187,6 +199,7 @@ fn profile(sim: &SimState, route: &[Cell], bed0: f32) -> Vec<f32> {
 pub fn plan(sim: &SimState, drawn: &[Cell]) -> Result<Plan, String> { plan_from(sim, drawn, None) }
 
 pub fn plan_from(sim: &SimState, drawn: &[Cell], extending: Option<BuildingId>) -> Result<Plan, String> {
+    if extending.is_none() { sim.unlocked(BuildingKind::canal()).map_err(|e| e.to_string())?; }
     if drawn.len() < if extending.is_some() { 1 } else { 2 } { return Err("Draw from water onto land".into()); }
     if !drawn.windows(2).all(|w| w[0].0.abs_diff(w[1].0) + w[0].1.abs_diff(w[1].1) == 1) { return Err("A canal can't turn on a corner".into()); }
     let n = sim.height.width();
@@ -295,15 +308,10 @@ pub fn check(plan: &Plan) -> Result<(), String> {
 }
 
 pub fn place(sim: &mut SimState, drawn: &[Cell]) -> Result<BuildingId, SimError> {
-    place_line(sim, BuildingKind::canal(), drawn)
-}
-
-pub fn place_line(sim: &mut SimState, kind: BuildingKind, drawn: &[Cell]) -> Result<BuildingId, SimError> {
-    sim.unlocked(kind).map_err(|e| invalid(e.to_string()))?;
     let p = plan(sim, drawn).map_err(invalid)?;
     check(&p).map_err(invalid)?;
     let first = *p.cells.iter().find(|c| c.cell == p.gate).expect("gate on route");
-    insert_excavation(sim, kind, first.cell, p)
+    insert_excavation(sim, p.kind, first.cell, p)
 }
 
 pub fn place_area(sim: &mut SimState, kind: BuildingKind, area: Area) -> Result<BuildingId, SimError> {
@@ -384,7 +392,8 @@ pub fn next_job(sim: &SimState, id: BuildingId, from: Cell, taken: &[Cell], upke
     if exc.gates && !upkeep && let Some(g) = k.gates.iter().find(|g| crate::gates::visit_ready(sim, id, g) && !taken.contains(&g.cell) && !crate::predators::in_view(sim, g.cell)) {
         return Some((g.cell, true));
     }
-    let open: Vec<&CanalCell> = k.cells.iter().filter(|c| !taken.contains(&c.cell) && cell_task(sim, b, k, c, upkeep) && !crate::predators::in_view(sim, c.cell)).collect();
+    let room = free_space(sim, id);
+    let open: Vec<&CanalCell> = k.cells.iter().filter(|c| !taken.contains(&c.cell) && cell_task(sim, b, k, c, upkeep) && blocked(sim, c, room).is_none() && !crate::predators::in_view(sim, c.cell)).collect();
     if exc.shape == DigShape::Rect {
         return open.into_iter()
             .min_by_key(|c| (c.cell.0.abs_diff(from.0) + c.cell.1.abs_diff(from.1), c.cell))
@@ -403,6 +412,7 @@ pub fn dig(sim: &mut SimState, id: BuildingId, cell: Cell) -> Result<(), SimErro
     let c = *b.canal.as_deref().ok_or_else(|| invalid("no such excavation"))?.cells.iter().find(|c| c.cell == cell).ok_or_else(|| invalid("not a cell of this excavation"))?;
     let step = (ground(sim, cell) - c.target).min(DIG_STEP);
     if step <= EPS { mark_done(sim, id, cell); return Ok(()); }
+    if blocked(sim, &c, free_space(sim, id)).is_some() { return Err(invalid("No room for excavated material")); }
     for t in sim.resources.at(cell).filter(|r| r.kind.is_tree()).map(|r| r.id).collect::<Vec<_>>() {
         if sim.resources.fell(t, f32::MAX / 4.0).is_err() {
             sim.resources.keep(|r| r.id != t);
@@ -520,23 +530,63 @@ pub fn drop_gate(sim: &mut SimState, id: BuildingId, cell: Cell) -> Result<(), S
     Ok(())
 }
 
+#[derive(Default, serde::Serialize)]
+pub struct Materials {
+    pub mud: f32,
+    pub pebbles: f32,
+    pub fill: f32,
+}
+
+fn recovered(dug: [f32; 4]) -> [f32; 2] {
+    use world::env::Material;
+    [Material::Mud, Material::Gravel].map(|m| dug[m.idx()] * FILL_MUD_PER_STEP / DIG_STEP)
+}
+
+fn yield_at(sim: &SimState, cell: Cell, step: f32) -> [f32; 2] {
+    let strata = &sim.water.env.strata;
+    let i = cell.1 * strata.width + cell.0;
+    recovered(strata.preview_cut(i, strata.z[i] - ground(sim, cell) + step))
+}
+
+fn goods() -> [crate::buildings::Good; 2] {
+    ["Mud", "Pebbles"].map(crate::buildings::Good::of)
+}
+
+fn free_space(sim: &SimState, id: BuildingId) -> [f32; 2] {
+    let pond = crate::ponds::pond_of_building(sim, id);
+    let mut room = goods().map(|g| {
+        let stock = sim.work.piles.items.iter().filter(|p| p.good == g && sim.ponds.pile_pond(p) == pond).map(|p| p.amount).sum::<f32>();
+        crate::ponds::pond_store_space(sim, pond, g) - stock
+    });
+    room[0] += sim.buildings.buildings.iter().filter(|b| b.canal.is_some() && crate::ponds::pond_of_building(sim, b.id) == pond)
+        .map(|b| fill_left(sim, b.id)).sum::<f32>();
+    room
+}
+
+fn blocked(sim: &SimState, c: &CanalCell, room: [f32; 2]) -> Option<crate::buildings::Good> {
+    let step = (ground(sim, c.cell) - c.target).min(DIG_STEP);
+    if step <= EPS { return None; }
+    let amounts = yield_at(sim, c.cell, step);
+    (0..2).find(|&i| amounts[i] > 0.0 && amounts[i] > room[i] + EPS).map(|i| goods()[i])
+}
+
+pub fn blocked_material(sim: &SimState, b: &Building) -> Option<crate::buildings::Good> {
+    let k = b.canal.as_deref()?;
+    let room = free_space(sim, b.id);
+    let mut reason = None;
+    for c in k.cells.iter().filter(|c| cell_work(sim, b, k, c)) {
+        reason = Some(blocked(sim, c, room)?);
+    }
+    reason
+}
+
 fn spoil(sim: &mut SimState, cell: Cell, dug: [f32; 4]) {
-    let n = sim.height.width() as i64;
-    let best = (-1i64..=1).flat_map(|dy| (-1i64..=1).map(move |dx| (dx, dy)))
-        .filter(|&d| d != (0, 0))
-        .filter_map(|(dx, dy)| {
-            let (x, y) = (cell.0 as i64 + dx, cell.1 as i64 + dy);
-            (x >= 0 && y >= 0 && x < n && y < n).then_some((x as usize, y as usize))
-        })
-        .filter(|&c| !is_water(sim, c) && !sim.water.canal.get(c.0, c.1).copied().unwrap_or(false) && !owned(sim, c, None))
-        .max_by(|&a, &b| ground(sim, a).total_cmp(&ground(sim, b)));
-    let Some(bank) = best else { return };
-    let area = sim.water.cell_m * sim.water.cell_m;
-    for role in crate::jobs::Job::all() {
-        let Some(st) = role.strata() else { continue };
-        let units = dug[st.material.idx()] * area * 10.0;
-        if units > 0.05 {
-            sim.work.piles.drop_load(bank, st.good, units, sim.time_days, false);
+    for (good, amount) in goods().into_iter().zip(recovered(dug)) {
+        if amount <= 0.0 { continue; }
+        if let Some(p) = sim.work.piles.items.iter_mut().find(|p| !p.booked && p.cell == cell && p.good == good) {
+            p.amount += amount;
+        } else {
+            sim.work.piles.drop_load(cell, good, amount, sim.time_days, false);
         }
     }
 }
@@ -637,7 +687,7 @@ pub fn plan_growth(sim: &SimState, id: BuildingId, growth: CanalGrowth, cells: &
 pub fn dig_days(kind: BuildingKind, visits: usize) -> f32 { visits as f32 * kind.spec().work / crate::work::LABOUR_PER_DAY }
 pub fn growth_labour(sim: &SimState, id: BuildingId, growth: CanalGrowth, cells: &[Cell]) -> Result<f32, String> {
     let b = sim.buildings.building(id).ok_or("no such excavation")?;
-    let total = |v: &[CanalCell]| -> usize { v.iter().filter(|c| !occupied(sim, b, c.cell)).map(|c| visits_for(ground(sim, c.cell), c.target)).sum() };
+    let total = |v: &[CanalCell]| -> usize { v.iter().filter(|c| !c.done && !occupied(sim, b, c.cell)).map(|c| visits_for(ground(sim, c.cell), c.target)).sum() };
     let before = b.canal.as_deref().map_or(0, |k| total(&k.cells));
     let (after, _) = plan_growth(sim, id, growth, cells)?;
     Ok(dig_days(b.kind, total(&after).saturating_sub(before)))

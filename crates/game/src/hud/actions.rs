@@ -321,6 +321,13 @@ pub(super) fn button_actions(
                 hud.works_tab = WorksTab::Rafts;
                 hud.set_overlay(Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Works))));
             }
+            HudAction::DrawDistrict(id) => {
+                hud.set_overlay(None);
+                hud.build_cat = None;
+                hud.clear_selection(&mut sel);
+                hud.set_tool(Tool::District(id));
+                hud.swallow_click();
+            }
             HudAction::StartField(species) => {
                 hud.set_overlay(None);
                 hud.build_cat = BuildingKind::field().category();

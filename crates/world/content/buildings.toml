@@ -82,7 +82,8 @@ key = "Canal"
 name = "Canal"
 summary = "Digs a waterway"
 footprint = [1, 1]
-work = 0.15
+requires_all = ["Dam", "Lodge"]
+requires_storage = true
 built_as = "Canal"
 excavation = { shape = "Line", default_depth = 0.4, mark_canal = true, gates = true, grow = ["Deepen", "Raftable", "Widen", "Extend"] }
 wear = 0.00065
@@ -95,7 +96,7 @@ category = "Waterworks"
 [[building]]
 key = "Earthworks"
 name = "Earthworks yard"
-summary = "Unlocks hills, dug ponds, and pond reshaping"
+summary = "Former earthworks yard. Earthwork orders are now available directly."
 footprint = [3, 3]
 work = 50.0
 requires_all = ["HaulMound", "PebbleHeap"]
@@ -105,19 +106,15 @@ model = "stone_cache"
 footing = "mound"
 footing_size = [2.8, 2.5]
 icon = "Hammer"
-hotkey = "K"
-menu = 2
-category = "Waterworks"
+
 
 [[building]]
 key = "Pond"
 name = "Dug pond"
 summary = "Excavates a canal-fed pond basin"
 footprint = [1, 1]
-work = 0.3
 built_as = "Canal"
 excavation = { shape = "Rect", min_cells = 25, min_side = 3, default_depth = 1.0, max_cut = 6.0, max_cells = 400, pond = true, allow_buildings = true, grow = ["Deepen", "Raise"] }
-requires = "Earthworks"
 wear = 0.00065
 model = "canal"
 icon = "Pond"
@@ -131,10 +128,8 @@ key = "Hill"
 name = "Earthworks hill"
 summary = "Raises mud into hills, berms, or causeways"
 footprint = [1, 1]
-work = 0.3
 built_as = "Canal"
 excavation = { shape = "Rect", min_cells = 9, min_side = 3, default_depth = 0.75, max_cut = 6.0, max_cells = 400, raise = true, allow_water = true, allow_buildings = true, grow = ["Raise", "Deepen"] }
-requires = "Earthworks"
 wear = 0.00065
 model = "canal"
 icon = "Rise"
@@ -148,10 +143,8 @@ key = "Reshape"
 name = "Reshape pond"
 summary = "Deepens or raises existing ponds and shorelines"
 footprint = [1, 1]
-work = 0.3
 built_as = "Canal"
 excavation = { shape = "Rect", min_cells = 9, min_side = 3, default_depth = 0.5, max_cut = 6.0, max_cells = 400, allow_water = true, allow_buildings = true, grow = ["Deepen", "Raise"] }
-requires = "Earthworks"
 wear = 0.00065
 model = "canal"
 icon = "Area"

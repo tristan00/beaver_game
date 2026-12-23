@@ -2,7 +2,7 @@ use crate::SimState;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const FORMAT: u32 = 36;
+pub const FORMAT: u32 = 38;
 const LEGACY_FORMAT: u32 = 28;
 const MAGIC: [u8; 8] = *b"BEAVSAVE";
 
@@ -41,6 +41,12 @@ fn encode_with_header(sim: &SimState, header: &Header) -> Result<Vec<u8>, String
     let excluded: std::collections::BTreeMap<_, _> = sim.agents.by_id.values().filter_map(|a| a.excluded_target.map(|c| (a.id, c))).collect();
     out.extend(postcard::to_stdvec(&excluded).map_err(|e| format!("could not write retarget exclusions: {e}"))?);
     out.extend(postcard::to_stdvec(&sim.continuation()).map_err(|e| format!("could not write continuation state: {e}"))?);
+    if header.format >= 37 {
+        out.extend(postcard::to_stdvec(&sim.ponds.districts).map_err(|e| format!("could not write pond districts: {e}"))?);
+    }
+    if header.format >= 38 {
+        out.extend(postcard::to_stdvec(&(&sim.ponds.provisions, &sim.ponds.history)).map_err(|e| e.to_string())?);
+    }
     Ok(out)
 }
 
@@ -90,10 +96,31 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
         let (c, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
         (Some(c), rest)
     } else { (None, rest) };
+    let rest = if header.format >= 37 {
+        let (districts, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
+        sim.ponds.districts = districts;
+        rest
+    } else { rest };
+    let rest = if header.format >= 38 {
+        let (records, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
+        (sim.ponds.provisions, sim.ponds.history) = records;
+        rest
+    } else { rest };
     if !rest.is_empty() { return Err("Unexpected data after the saved world".into()); }
     sim.resources.rebuild_index();
     let restored = continuation.is_some();
     if let Some(c) = continuation { sim.restore_continuation(c); }
+    if header.format < 38 {
+        for e in &sim.colony.events {
+            if let crate::colony::Event::PondSettled { dam, .. } = e.event {
+                let pid = crate::ponds::PondId::of_dam(dam);
+                let occupied = sim.ponds.has_residents(pid);
+                let h = sim.ponds.history.entry(pid).or_default();
+                h.founded = Some(e.day as u32);
+                h.occupied = occupied;
+            }
+        }
+    }
     if header.format < 36 { sim.water.migrate_weather_clock(); }
     sim.water.sky = crate::weather::Sky::from_climate(&sim.water.env.climate);
     sim.colony.sky = sim.water.sky;

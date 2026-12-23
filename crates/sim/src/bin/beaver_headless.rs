@@ -153,12 +153,12 @@ impl Session {
                 s.unlocked(kind).map_err(|e| e.to_string())?;
                 let plan = sim::canals::plan_area(s, kind, area)?;
                 sim::canals::check(&plan)?;
-                Ok(json!({"labour_days": plan.labour_days(), "visits": plan.visits(), "plan": plan}))
+                Ok(json!({"labour_days": plan.labour_days(), "visits": plan.visits(), "materials": plan.materials(s), "plan": plan}))
             }
             Request::PlanCanal { cells } => {
                 let plan = sim::canals::plan(s, &cells)?;
                 sim::canals::check(&plan)?;
-                Ok(json!({"labour_days": plan.labour_days(), "visits": plan.visits(), "plan": plan}))
+                Ok(json!({"labour_days": plan.labour_days(), "visits": plan.visits(), "materials": plan.materials(s), "plan": plan}))
             }
             Request::Inspect => {
                 let beavers: Vec<_> = s.colony.beavers.iter().map(|b| json!({"beaver": b,

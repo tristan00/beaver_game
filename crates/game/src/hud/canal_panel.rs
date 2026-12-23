@@ -265,6 +265,9 @@ pub fn canal_panel(c: &Ctx, id: BuildingId, b: &Building, k: &Canal) -> VNode {
     let silted = k.status.as_ref().map_or(0, |st| st.silted);
     let cond_tip = Tip::name("Condition").with_value(format!("{:.0}%", health * 100.0)).line("Silted cells", format!("{silted}"));
     works::works_panel(c, id, title, c.sel == Selection::Site(id), health, cond_tip, |p| portrait(p, rect, dry), |u| {
+        if let Some(g) = sim::canals::blocked_material(s, b) {
+            u.bold(format!("No room for excavated {}", g.name()), 12.0, BAD);
+        }
         if c.hud.dam_tab == DamTab::History {
             history(u, rect, k);
             return;
