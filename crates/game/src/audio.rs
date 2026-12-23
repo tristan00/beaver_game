@@ -21,7 +21,7 @@ static FLOOD: &[u8] = include_bytes!("../audio/flood.ogg");
 static GROWL: &[u8] = include_bytes!("../audio/growl.ogg");
 static HOWL: &[u8] = include_bytes!("../audio/howl.ogg");
 
-#[derive(Resource, Clone, Copy, Debug)]
+#[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct AudioVolumes(VolumeSettings);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +70,7 @@ impl AudioVolumes {
         Channel::ALL.iter().map(|&c| format!("{} {:.2}\n", c.key(), self.level(c))).collect()
     }
     fn from_text(text: &str) -> Self {
-        let mut v = Self(VolumeSettings::default());
+        let mut v = Self::default();
         for line in text.lines() {
             let mut words = line.split_whitespace();
             let (Some(key), Some(Ok(level))) = (words.next(), words.next().map(str::parse::<f32>)) else { continue };
@@ -204,7 +204,7 @@ pub struct AudioPlugin;
 
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
-        let kept = std::fs::read_to_string(sound_path()).map(|t| AudioVolumes::from_text(&t)).unwrap_or(AudioVolumes(VolumeSettings::default()));
+        let kept = std::fs::read_to_string(sound_path()).map(|t| AudioVolumes::from_text(&t)).unwrap_or_default();
         app.insert_resource(kept).add_systems(Update, keep_volumes);
         if app.world().get_resource::<Assets<AudioSource>>().is_none() {
             return;

@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 pub mod review;
+use crate::audio::{AudioVolumes, Channel};
 use crate::camera::OrbitCamera;
 use crate::cli::Cli;
 use crate::flow::{Flow, Selection};
@@ -9,12 +10,15 @@ use crate::sim_driver::SimClock;
 use crate::state::{CurrentMap, MapChoice, Sim};
 use bevy::app::AppExit;
 use bevy::prelude::*;
-use bevy::ui::FocusPolicy;
+use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, WindowMode};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Screen { Start, Pause, Settings, Load }
+pub enum Screen { Start, Pause, Settings(Tab), Load }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab { Gameplay, Display, Audio, Camera, Shortcuts, Credits }
 
 #[derive(Resource)]
 pub struct Menu {
@@ -44,7 +48,7 @@ impl Menu {
 fn in_game(screen: Option<Screen>, back_to: Screen) -> bool {
     match screen {
         Some(Screen::Start) => false,
-        Some(Screen::Settings | Screen::Load) => back_to == Screen::Pause,
+        Some(Screen::Settings(_) | Screen::Load) => back_to == Screen::Pause,
         _ => true,
     }
 }
@@ -54,8 +58,28 @@ mod session_tests {
     use super::*;
 
     #[test]
+    fn volume_drag_updates_only_the_selected_channel() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<AudioVolumes>();
+        world.commands().spawn(Node::default()).with_children(|p| volume_slider(p, Channel::Effects));
+        world.flush();
+        let (track, slider) = world.query::<(Entity, &VolumeSlider)>().single(&world).unwrap();
+        let (fill, label) = (slider.fill, slider.label);
+        for (x, percent) in [(-0.7, 0.0), (-0.13, 37.0), (0.8, 100.0)] {
+            world.entity_mut(track).insert((Interaction::Pressed, RelativeCursorPosition { normalized: Some(Vec2::new(x, 0.0)), ..default() }));
+            world.run_system_once(volume_sliders).unwrap();
+            let audio = world.resource::<AudioVolumes>();
+            assert_eq!(audio.level(Channel::Effects), percent / 100.0);
+            assert_eq!(audio.level(Channel::Master), 0.8);
+            assert_eq!(world.get::<Node>(fill).unwrap().width, Val::Percent(percent));
+            assert_eq!(world.get::<Text>(label).unwrap().0, format!("{percent}%"));
+        }
+    }
+
+    #[test]
     fn title_and_title_submenus_cannot_save_preview_colonies() {
-        for screen in [Screen::Start, Screen::Settings, Screen::Load] {
+        for screen in [Screen::Start, Screen::Settings(Tab::Gameplay), Screen::Load] {
             assert!(!in_game(Some(screen), Screen::Start));
         }
         assert!(!in_game(Some(Screen::Start), Screen::Pause));
@@ -64,7 +88,7 @@ mod session_tests {
     #[test]
     fn playing_and_paused_colonies_remain_saveable() {
         assert!(in_game(None, Screen::Start));
-        for screen in [Screen::Pause, Screen::Settings, Screen::Load] {
+        for screen in [Screen::Pause, Screen::Settings(Tab::Gameplay), Screen::Load] {
             assert!(in_game(Some(screen), Screen::Pause));
         }
     }
@@ -84,10 +108,10 @@ struct PendingValley {
 
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 enum MenuAction {
-    NewGame, OpenLoad, LoadSave(usize), Save, MapPrev, MapNext, OpenSettings, Back,
+    NewGame, OpenLoad, LoadSave(usize), Save, MapPrev, MapNext, Settings(Tab), Back,
     Resume, Restart, ToTitle, Quit, Scale(f32),
     Fahrenheit(bool), DevSpeed(bool), Fullscreen(bool), Vsync(bool), FogOfWar(bool), EdgePan(bool), PanSpeed(f32),
-    Volume(crate::audio::Channel, f32), Ask(Ask), Confirm(bool),
+    Ask(Ask), Confirm(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +124,6 @@ pub struct MenuPlugin;
 
 const SCALES: [f32; 4] = [0.85, 1.0, 1.15, 1.3];
 const PAN_SPEEDS: [f32; 3] = [0.6, 1.0, 1.5];
-const LEVELS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
@@ -111,14 +134,14 @@ impl Plugin for MenuPlugin {
         let map = app.world().resource::<CurrentMap>().0.clone();
         app.insert_resource(crate::input::CameraSettings { edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed })
             .insert_resource(Menu {
-                screen: first, back_to: if first == Some(Screen::Pause) { Screen::Pause } else { Screen::Start }, was_paused: true,
+                screen: first, back_to: Screen::Start, was_paused: true,
                 map, ui_scale: prefs.ui_scale,
                 fullscreen: prefs.fullscreen, vsync: prefs.vsync, fog_of_war: prefs.fog_of_war, edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed,
                 confirm: None, loading: false, load_error: None, saves: Vec::new(), saved: None,
             })
             .init_resource::<MenuOpen>()
             .add_systems(Startup, (spawn_root, apply_window_prefs))
-            .add_systems(Update, (menu_keys, load_keys, menu_actions, finish_loading, hold_still, pause_on_collapse, title_orbit, rebuild_menu).chain().before(hud::HudSet));
+            .add_systems(Update, (menu_keys, load_keys, menu_actions, finish_loading, hold_still, pause_on_collapse, title_orbit, rebuild_menu, volume_sliders).chain().before(hud::HudSet));
     }
 }
 
@@ -145,7 +168,7 @@ fn menu_keys(
     if menu.loading || !keys.just_pressed(KeyCode::Escape) { return; }
     match menu.screen {
         Some(Screen::Pause) => { menu.screen = None; clock.paused = menu.was_paused; }
-        Some(Screen::Settings | Screen::Load) => menu.screen = Some(menu.back_to),
+        Some(Screen::Settings(_) | Screen::Load) => menu.screen = Some(menu.back_to),
         Some(Screen::Start) => {}
         None => if !hud.as_ref().is_some_and(|h| h.is_busy(*sel, lens.as_deref().copied().unwrap_or(hud::MapLens::World), flow.welcome)) {
             menu.saved = None;
@@ -201,14 +224,17 @@ fn menu_actions(
                 menu.map = options[if a == MenuAction::MapNext { (i + 1) % n } else { (i + n - 1) % n }].clone();
                 if menu.screen == Some(Screen::Start) && menu.map != current.0 { spawn_valley_build(&mut commands, menu.map.clone(), true); }
             }
-            MenuAction::OpenSettings => { menu.back_to = menu.screen.unwrap_or(Screen::Pause); menu.screen = Some(Screen::Settings); }
+            MenuAction::Settings(tab) => {
+                if let Some(origin @ (Screen::Start | Screen::Pause)) = menu.screen { menu.back_to = origin; }
+                menu.screen = Some(Screen::Settings(tab));
+            }
             MenuAction::Back => menu.screen = Some(menu.back_to),
             MenuAction::Resume => { menu.screen = None; clock.paused = menu.was_paused; }
             MenuAction::ToTitle => { menu.map = current.0.clone(); menu.screen = Some(Screen::Start); }
             MenuAction::Quit => { exit.write(AppExit::Success); }
             MenuAction::Scale(s) => { menu.ui_scale = s; save_prefs(&menu); }
-            MenuAction::Fahrenheit(on) => set_fahrenheit(on),
-            MenuAction::DevSpeed(on) => crate::sim_driver::set_dev_speed(on),
+            MenuAction::Fahrenheit(on) => { set_fahrenheit(on); menu.set_changed(); }
+            MenuAction::DevSpeed(on) => { crate::sim_driver::set_dev_speed(on); menu.set_changed(); }
             MenuAction::Fullscreen(on) => {
                 menu.fullscreen = on;
                 if let Ok(mut w) = windows.single_mut() { w.mode = if on { WindowMode::BorderlessFullscreen(MonitorSelection::Current) } else { WindowMode::Windowed }; }
@@ -226,7 +252,6 @@ fn menu_actions(
             }
             MenuAction::EdgePan(on) => { menu.edge_pan = on; cam_cfg.edge_pan = on; save_prefs(&menu); }
             MenuAction::PanSpeed(s) => { menu.pan_speed = s; cam_cfg.pan_speed = s; save_prefs(&menu); }
-            MenuAction::Volume(ch, v) => commands.queue(move |w: &mut World| { if let Some(mut vols) = w.get_resource_mut::<crate::audio::AudioVolumes>() { vols.set(ch, v); } }),
             MenuAction::Ask(_) => menu.confirm = Some(a),
             MenuAction::Confirm(_) => {}
         }
@@ -328,6 +353,7 @@ fn btn_box(p: &mut ChildSpawnerCommands, action: MenuAction, node: Node, fill: C
 fn btn_ink(fill: Color) -> Color { if fill == ACCENT { Color::srgb(0.13, 0.09, 0.05) } else { INK } }
 
 fn button(p: &mut ChildSpawnerCommands, label: &str, action: MenuAction, fill: Color, on: bool) {
+    let fill = if on { ACCENT } else { fill };
     btn_box(p, action, Node { padding: UiRect::axes(Val::Px(14.0), Val::Px(8.0)), ..default() }, fill, on, |b| hud::bold(b, label, 14.0, btn_ink(fill)));
 }
 
@@ -339,33 +365,34 @@ fn wide(p: &mut ChildSpawnerCommands, label: &str, action: MenuAction, fill: Col
     p.spawn(Node { flex_direction: FlexDirection::Column, ..default() }).with_children(|c| button(c, label, action, fill, false));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rebuild_menu(
-    mut commands: Commands, menu: Res<Menu>, sim: Res<Sim>, icons: Res<Icons>, vols: Option<Res<crate::audio::AudioVolumes>>,
+    mut commands: Commands, menu: Res<Menu>, sim: Res<Sim>, icons: Res<Icons>,
     mut root: Query<(Entity, &mut Visibility, &mut BackgroundColor), With<MenuRoot>>,
 ) {
-    if !menu.is_changed() && !(menu.screen == Some(Screen::Settings) && vols.as_ref().is_some_and(|v| v.is_changed())) { return; }
+    if !menu.is_changed() { return; }
     let Ok((e, mut vis, mut bg)) = root.single_mut() else { return };
     vis.set_if_neq(if menu.screen.is_some() { Visibility::Inherited } else { Visibility::Hidden });
     commands.entity(e).despawn_related::<Children>();
     let Some(screen) = menu.screen else { return };
     bg.0 = Color::srgba(0.05, 0.04, 0.03, if screen == Screen::Start { 0.25 } else { 0.55 });
-    let shell = Node { width: Val::Px(440.0), max_height: Val::Percent(92.0), overflow: Overflow::clip(), flex_direction: FlexDirection::Column, border: UiRect { top: Val::Px(3.0), ..UiRect::all(Val::Px(1.0)) }, border_radius: BorderRadius::all(Val::Px(9.0)), ..default() };
+    let settings = match screen { Screen::Settings(tab) if !menu.loading => Some(tab), _ => None };
+    let shell = Node { width: Val::Px(if settings.is_some() { 660.0 } else { 440.0 }), height: if settings.is_some() { Val::Px(420.0) } else { Val::Auto }, max_width: Val::Percent(96.0), max_height: Val::Percent(92.0), overflow: Overflow::clip(), flex_direction: FlexDirection::Column, border: UiRect { top: Val::Px(3.0), ..UiRect::all(Val::Px(1.0)) }, border_radius: BorderRadius::all(Val::Px(9.0)), ..default() };
     let viewport = Node { width: Val::Percent(100.0), flex_grow: 1.0, min_height: Val::Px(0.0), overflow: Overflow::scroll_y(), flex_direction: FlexDirection::Column, row_gap: Val::Px(10.0), padding: UiRect { right: Val::Px(26.0), ..UiRect::all(Val::Px(22.0)) }, ..default() };
     let border = BorderColor { top: BARK, ..BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.08)) };
     commands.entity(e).with_children(|r| {
         r.spawn((shell, Interaction::default(), hud::Blocks, FocusPolicy::Block, BackgroundColor(PANEL), border)).with_children(|card| {
-            let vp = card.spawn((viewport, hud::scrollbar::ScrollViewport::Y, ScrollPosition::default(), bevy::ui::RelativeCursorPosition::default())).with_children(|p| {
+            if let Some(tab) = settings { settings_header(card, tab); }
+            let vp = card.spawn((viewport, hud::scrollbar::ScrollViewport::Y, ScrollPosition::default(), RelativeCursorPosition::default())).with_children(|p| {
                 if menu.loading { hud::bold(p, "Preparing your valley...", 20.0, INK); hud::text(p, menu.map.label(), 13.0, MUTED); return; }
                 if let Some(error) = &menu.load_error { hud::text(p, error, 13.0, BAD); }
                 match screen {
                     Screen::Start => start_screen(p, &menu, &icons),
                     Screen::Pause => pause_screen(p, &menu, &icons, &sim.0),
-                    Screen::Settings => settings_screen(p, &menu, &icons, vols.as_deref()),
+                    Screen::Settings(tab) => settings_screen(p, &menu, tab),
                     Screen::Load => load_screen(p, &menu),
                 }
             }).id();
-            hud::scrollbar::spawn_scrollbar(card, vp, hud::scrollbar::Axis::Y, 12.0, 12.0, 6.0);
+            hud::scrollbar::spawn_scrollbar(card, vp, hud::scrollbar::Axis::Y, if settings.is_some() { 116.0 } else { 12.0 }, 12.0, 6.0);
         });
     });
 }
@@ -399,7 +426,7 @@ fn start_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons) {
         });
     }
     if crate::savegame::latest_save().is_some() { wide(p, "Load", MenuAction::OpenLoad, FAINT); }
-    wide(p, "Settings", MenuAction::OpenSettings, FAINT);
+    wide(p, "Settings", MenuAction::Settings(Tab::Gameplay), FAINT);
     wide(p, "Quit", MenuAction::Quit, FAINT);
 }
 
@@ -437,69 +464,140 @@ fn pause_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons, s: &si
         if let Some(SaveNote::Failed(e)) = &menu.saved { hud::text(p, e.clone(), 12.0, BAD); }
     }
     if crate::savegame::latest_save().is_some() { wide(p, "Load", MenuAction::OpenLoad, FAINT); }
-    wide(p, "Settings", MenuAction::OpenSettings, FAINT);
+    wide(p, "Settings", MenuAction::Settings(Tab::Gameplay), FAINT);
     wide(p, "Restart", MenuAction::Ask(Ask::Restart), FAINT);
     wide(p, "Menu", MenuAction::Ask(Ask::ToTitle), FAINT);
     wide(p, "Quit", MenuAction::Ask(Ask::Quit), FAINT);
 }
 
-fn setting_row(p: &mut ChildSpawnerCommands, label: &str, gap: f32, body: impl FnOnce(&mut ChildSpawnerCommands)) {
-    p.spawn(Node { justify_content: JustifyContent::SpaceBetween, ..hud::row(6.0) }).with_children(|r| {
-        hud::text(r, label, 12.0, INK);
-        r.spawn(hud::row(gap)).with_children(body);
-    });
-}
-
-fn toggle_row(p: &mut ChildSpawnerCommands, label: &str, off: &str, on_label: &str, on: bool, mk: fn(bool) -> MenuAction) {
-    setting_row(p, label, 6.0, |b| {
-        button(b, off, mk(false), FAINT, !on);
-        button(b, on_label, mk(true), FAINT, on);
-    });
-}
-
-fn settings_screen(p: &mut ChildSpawnerCommands, menu: &Menu, icons: &Icons, vols: Option<&crate::audio::AudioVolumes>) {
-    p.spawn(Node { justify_content: JustifyContent::SpaceBetween, ..hud::row(8.0) }).with_children(|r| {
-        hud::bold(r, "Settings", 20.0, INK);
-        icon_button(r, icons, Icon::Back, MenuAction::Back, FAINT);
-    });
-    if let Some(vols) = vols {
-        hud::bold(p, "Sound", 12.0, MUTED);
-        for (ch, name) in [(crate::audio::Channel::Master, "Master"), (crate::audio::Channel::Effects, "Sound effects"), (crate::audio::Channel::Ambience, "Ambience")] {
-            let now = vols.level(ch);
-            let nearest = LEVELS.iter().copied().fold(LEVELS[0], |a, l| if (l - now).abs() < (a - now).abs() { l } else { a });
-            setting_row(p, name, 4.0, |b| {
-                for l in LEVELS {
-                    let label = if l == 0.0 { "Off".into() } else { format!("{:.0}", l * 100.0) };
-                    btn_box(b, MenuAction::Volume(ch, l), Node { width: Val::Px(44.0), padding: UiRect::vertical(Val::Px(5.0)), ..default() }, FAINT, l == nearest, |x| hud::bold(x, label, 12.0, INK));
+fn settings_header(p: &mut ChildSpawnerCommands, active: Tab) {
+    p.spawn(Node { flex_direction: FlexDirection::Column, flex_shrink: 0.0, row_gap: Val::Px(12.0), padding: UiRect::all(Val::Px(16.0)), ..default() })
+        .insert(BackgroundColor(FAINT)).with_children(|h| {
+            h.spawn(Node { justify_content: JustifyContent::SpaceBetween, ..hud::row(10.0) }).with_children(|r| {
+                hud::bold(r, "Settings", 22.0, INK);
+                hud::text(r, "Changes apply automatically", 13.0, MUTED);
+                button(r, "Done", MenuAction::Back, FAINT, false);
+            });
+            h.spawn(Node { flex_wrap: FlexWrap::Wrap, row_gap: Val::Px(4.0), ..hud::row(5.0) }).with_children(|r| {
+                for (tab, label) in [
+                    (Tab::Gameplay, "Gameplay"), (Tab::Display, "Display"), (Tab::Audio, "Audio"),
+                    (Tab::Camera, "Camera"), (Tab::Shortcuts, "Shortcuts"), (Tab::Credits, "Map credits"),
+                ] {
+                    button(r, label, MenuAction::Settings(tab), FAINT, tab == active);
                 }
             });
+        });
+}
+
+fn setting_row(p: &mut ChildSpawnerCommands, label: &str, body: impl FnOnce(&mut ChildSpawnerCommands)) {
+    p.spawn(Node { justify_content: JustifyContent::SpaceBetween, flex_wrap: FlexWrap::Wrap, flex_shrink: 0.0, row_gap: Val::Px(4.0), ..hud::row(8.0) }).with_children(|r| {
+        hud::text(r, label, 15.0, INK);
+        r.spawn(hud::row(5.0)).with_children(body);
+    });
+}
+
+fn toggle(p: &mut ChildSpawnerCommands, label: &str, on: bool, action: fn(bool) -> MenuAction) {
+    setting_row(p, label, |b| {
+        button(b, "Off", action(false), FAINT, !on);
+        button(b, "On", action(true), FAINT, on);
+    });
+}
+
+fn settings_screen(p: &mut ChildSpawnerCommands, menu: &Menu, tab: Tab) {
+    match tab {
+        Tab::Gameplay => {
+            setting_row(p, "Temperature", |b| {
+                button(b, "Celsius", MenuAction::Fahrenheit(false), FAINT, !fahrenheit());
+                button(b, "Fahrenheit", MenuAction::Fahrenheit(true), FAINT, fahrenheit());
+            });
+            toggle(p, "Fog of war", menu.fog_of_war, MenuAction::FogOfWar);
+            hud::text(p, "Turn off fog to reveal unexplored terrain.", 13.0, MUTED);
+            hud::bold(p, "Advanced", 14.0, ACCENT);
+            toggle(p, "Developer speed", crate::sim_driver::dev_speed(), MenuAction::DevSpeed);
+            hud::text(p, "Unlock a fourth simulation speed (30x) with the 4 key.", 13.0, MUTED);
+        }
+        Tab::Display => {
+            setting_row(p, "Window mode", |b| {
+                button(b, "Windowed", MenuAction::Fullscreen(false), FAINT, !menu.fullscreen);
+                button(b, "Borderless", MenuAction::Fullscreen(true), FAINT, menu.fullscreen);
+            });
+            toggle(p, "Vertical sync", menu.vsync, MenuAction::Vsync);
+            setting_row(p, "Interface scale", |b| for s in SCALES {
+                button(b, &format!("{:.0}%", s * 100.0), MenuAction::Scale(s), FAINT, (menu.ui_scale - s).abs() < 0.02);
+            });
+            hud::text(p, "Larger settings increase the size of text, menus and the colony interface.", 13.0, MUTED);
+        }
+        Tab::Camera => {
+            toggle(p, "Edge scrolling", menu.edge_pan, MenuAction::EdgePan);
+            hud::text(p, "Move the pointer to the edge of the screen to pan.", 13.0, MUTED);
+            setting_row(p, "Pan speed", |b| for (s, label) in PAN_SPEEDS.into_iter().zip(["Slow", "Normal", "Fast"]) {
+                button(b, label, MenuAction::PanSpeed(s), FAINT, (menu.pan_speed - s).abs() < 0.05);
+            });
+            hud::text(p, "Pan speed affects both edge scrolling and keyboard movement.", 13.0, MUTED);
+        }
+        Tab::Audio => {
+            for (ch, name) in [(Channel::Master, "Master volume"), (Channel::Effects, "Sound effects"), (Channel::Ambience, "Ambience")] {
+                setting_row(p, name, |b| volume_slider(b, ch));
+            }
+            hud::text(p, "Drag a slider to adjust volume. Press M during play to mute or unmute.", 13.0, MUTED);
+        }
+        Tab::Shortcuts => shortcuts(p),
+        Tab::Credits => for map in sim::maps::all() {
+            hud::bold(p, map.name, 14.0, INK);
+            hud::text(p, map.source, 13.0, MUTED);
+        },
+    }
+}
+
+#[derive(Component)]
+struct VolumeSlider { channel: Channel, fill: Entity, label: Entity }
+
+fn volume_slider(p: &mut ChildSpawnerCommands, channel: Channel) {
+    let fill = p.spawn((Node { height: Val::Px(8.0), align_items: AlignItems::Center, justify_content: JustifyContent::FlexEnd, border_radius: BorderRadius::MAX, ..default() }, BackgroundColor(ACCENT), FocusPolicy::Pass))
+        .with_children(|c| {
+            c.spawn((Node { width: Val::Px(10.0), height: Val::Px(20.0), flex_shrink: 0.0, margin: UiRect::right(Val::Px(-5.0)), border_radius: BorderRadius::all(Val::Px(3.0)), ..default() }, BackgroundColor(INK), FocusPolicy::Pass));
+        }).id();
+    let track = p.spawn((Node { width: Val::Px(280.0), height: Val::Px(26.0), align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Px(5.0)), ..default() },
+        BackgroundColor(FAINT), Interaction::default(), RelativeCursorPosition::default(), FocusPolicy::Block)).id();
+    let label = p.spawn((Text::default(), hud::font(14.0, true), TextColor(INK), Node { width: Val::Px(48.0), ..default() })).id();
+    p.commands().entity(track).add_child(fill).insert(VolumeSlider { channel, fill, label });
+}
+
+fn volume_sliders(
+    sliders: Query<(&VolumeSlider, &Interaction, &RelativeCursorPosition)>, volumes: Option<ResMut<AudioVolumes>>,
+    mut fills: Query<&mut Node>, mut labels: Query<&mut Text>,
+) {
+    let Some(mut volumes) = volumes else { return };
+    for (slider, interaction, cursor) in &sliders {
+        let ch = slider.channel;
+        if *interaction == Interaction::Pressed && let Some(pos) = cursor.normalized {
+            let value = ((pos.x + 0.5).clamp(0.0, 1.0) * 100.0).round() / 100.0;
+            if volumes.level(ch) != value { volumes.set(ch, value); }
+        }
+        let percent = (volumes.level(ch) * 100.0).round();
+        let mut fill = fills.get_mut(slider.fill).unwrap();
+        if fill.width != Val::Percent(percent) {
+            fill.width = Val::Percent(percent);
+            labels.get_mut(slider.label).unwrap().0 = format!("{percent:.0}%");
         }
     }
-    hud::bold(p, "Display", 12.0, MUTED);
-    toggle_row(p, "Window", "Windowed", "Borderless", menu.fullscreen, MenuAction::Fullscreen);
-    toggle_row(p, "VSync", "Off", "On", menu.vsync, MenuAction::Vsync);
-    toggle_row(p, "Fog of war", "Off", "On", menu.fog_of_war, MenuAction::FogOfWar);
-    setting_row(p, "UI size", 4.0, |b| for s in SCALES { button(b, &format!("{:.0}%", s * 100.0), MenuAction::Scale(s), FAINT, (menu.ui_scale - s).abs() < 0.01); });
-    hud::bold(p, "Camera & Units", 12.0, MUTED);
-    toggle_row(p, "Edge pan", "Off", "On", menu.edge_pan, MenuAction::EdgePan);
-    setting_row(p, "Pan speed", 6.0, |b| for (s, label) in [(PAN_SPEEDS[0], "Slow"), (PAN_SPEEDS[1], "Normal"), (PAN_SPEEDS[2], "Fast")] { button(b, label, MenuAction::PanSpeed(s), FAINT, (menu.pan_speed - s).abs() < 0.05); });
-    toggle_row(p, "Temperature", "°C", "°F", fahrenheit(), MenuAction::Fahrenheit);
-    hud::bold(p, "Keys", 12.0, MUTED);
+}
+
+fn shortcuts(p: &mut ChildSpawnerCommands) {
+    let mut key = |k: &str, v: &str| setting_row(p, k, |b| hud::bold(b, v, 14.0, INK));
     for (k, v) in [
         ("Select / multi-select", "LMB / Shift+LMB"), ("Order selected beavers", "RMB (Shift queues)"), ("Step back", "RMB / Esc"), ("Pan", "WASD / arrows"),
-        ("Rotate", "Q E / middle drag"), ("Zoom", "Wheel"), ("Dam, canal, pond, lodge", "Z V G X"), ("Build the dam", "Enter"),
+        ("Rotate", "Q E / middle drag"), ("Zoom", "Wheel"), ("Confirm line placement", "Enter"),
         ("Undo site", "Ctrl+Z"), ("Quick save / load", "Ctrl+S / Ctrl+L"), ("Map views", "F1–F7, F9–F10"), ("Peek water", "Alt"),
         ("Tree canopies", "F8"), ("Colony / Ledger / Journal", "Tab / L / J"), ("Next free beaver", "I"),
         ("Pause, speed", if crate::sim_driver::dev_speed() { "Space, 1 2 3 4" } else { "Space, 1 2 3" }),
         ("Volume: master, effects, ambience", "- =  ; '  , ."), ("Mute", "M"), ("Menu", "Esc"),
     ] {
-        p.spawn(Node { justify_content: JustifyContent::SpaceBetween, ..hud::row(8.0) }).with_children(|r| { hud::text(r, k, 12.0, MUTED); hud::bold(r, v, 12.0, INK); });
+        key(k, v);
     }
-    hud::bold(p, "Advanced", 12.0, MUTED);
-    toggle_row(p, "Dev speed", "Off", "On", crate::sim_driver::dev_speed(), MenuAction::DevSpeed);
-    hud::bold(p, "About", 12.0, MUTED);
-    for map in sim::maps::all() {
-        hud::text(p, &format!("{}: {}", map.name, map.source), 11.0, MUTED);
+    for kind in sim::buildings::BuildingKind::all() {
+        let building = kind.row();
+        if let Some(hotkey) = &building.hotkey { key(&building.name, hotkey); }
     }
 }
 
