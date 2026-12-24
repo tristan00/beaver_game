@@ -37,6 +37,7 @@ def checkpoint(label, answer):
 
 def implement(label, task):
     answer = dispatch(run, label, repo, task + """
+Implementation is complete after source changes, build and focused checks. Explicitly defer video-dependent acceptance (including mature colony performance) to the next recording and independent review. Pending video evidence does not block the COMPLETE marker.
 Read docs/IDENTITY.md as binding. Review the diff, remove redundant paths, verify build and focused tests within project rules. Include every changed repo-relative file path verbatim with forward slashes in final response, including new files. Do not edit unrelated files.""")
     checkpoint(label, answer)
     return answer
@@ -90,8 +91,7 @@ def cycle():
 {issues}
 Verification feedback
 {feedback}""")
-                if prefix == "P":
-                    boundary += "\n" + answer
+                boundary += "\n" + answer
         movie = record(index, boundary)
         feedback = audit(f"verification-{index}", movie, f"""Assess all original G1–G5 and P1–P2 acceptance criteria against the new video, independently of implementer claims. Original report below is the checklist only. Mark each passed, partial, failed, regressed or insufficiently demonstrated with evidence and specific corrective feedback. Recheck previous passes. End report with a line RETRY followed by space-separated IDs of unresolved issues or NONE, then the required completion marker on its own line.
 {issues}""")
