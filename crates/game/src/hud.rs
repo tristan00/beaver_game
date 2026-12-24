@@ -134,6 +134,12 @@ pub enum PondOptions { Directive, Leader }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Msg { pub icon: Option<(Icon, Color)>, pub icon2: Option<(Icon, Color)>, pub text: String }
 
+struct DamGhost {
+    key: (u64, BuildingId, i64, Cell),
+    cells: Vec<Cell>,
+    cost: Result<f32, String>,
+}
+
 #[derive(Resource, Default)]
 pub struct HudState {
     probe: Option<world::Probe>,
@@ -161,7 +167,7 @@ pub struct HudState {
     pub pair_pick: Option<BeaverId>,
     pub migrate_pick: Option<sim::colony::FamilyId>,
     pub migrate_lodge: Option<BuildingId>,
-    pub dam_ghost: Option<(BuildingId, f64, Vec<Cell>)>,
+    dam_ghost: Option<DamGhost>,
     pub msg: Option<Msg>,
     idle_cursor: usize,
     pub overlay: Option<Overlay>,
@@ -269,7 +275,7 @@ pub enum HudAction {
     ToggleLenses,
     SetLens(MapLens),
     TraceRaft(BuildingId, Option<BuildingId>),
-    TraceSpill(Cell),
+    TraceSpill(BuildingId),
     Capacity(sim::ponds::PondId, usize),
     PathsOnly(Option<Job>),
     EcologyOnly(sim::fields::Species),
@@ -686,14 +692,19 @@ fn refresh_panels(
         hud.canal_plan = Some((line, plan));
     }
     if hud.opening().is_some_and(|(id, _)| !opening_alive(s, *sel, id)) { hud.set_tool(Tool::None); }
-    if let Selection::Site(id) = *sel {
-        if let Some(d) = sim::dams::dam(s, id) {
-            let day = s.time_days.floor();
-            if hud.dam_ghost.as_ref().is_none_or(|g| g.0 != id || g.1 != day) {
-                let cells = if d.pond.as_ref().is_some_and(|p| matches!(p.spill, sim::dams::Spill::Around(_))) { sim::dams::plan_extend(s, id).map(|p| p.added(d)).unwrap_or_default() } else { Vec::new() };
-                hud.dam_ghost = Some((id, day, cells));
-            }
+    if let Selection::Site(id) = *sel
+        && let Some(d) = sim::dams::dam(s, id)
+        && let Some(sim::dams::Spill::Around(cell)) = d.pond.as_ref().map(|p| p.spill)
+    {
+        let key = (s.instance, id, s.time_days.floor() as i64, cell);
+        if hud.dam_ghost.as_ref().is_none_or(|g| g.key != key) {
+            let plan = sim::dams::plan_extend(s, id);
+            let cells = plan.as_ref().map(|p| p.added(d)).unwrap_or_default();
+            let cost = plan.map(|p| sim::dams::plan_cost(s, d, &p));
+            hud.dam_ghost = Some(DamGhost { key, cells, cost });
         }
+    } else if hud.dam_ghost.is_some() {
+        hud.dam_ghost = None;
     }
     if sel.is_changed() {
         match *sel {

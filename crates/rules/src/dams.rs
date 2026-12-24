@@ -382,7 +382,7 @@ pub fn plan_extend(sim: &SimState, id: BuildingId) -> Result<Plan, String> {
         if line.contains(&at) || !near || h <= EPS || check_cell_open(sim, at, Some(id), false).is_err() { break; }
         cells.push(DamCell { cell: at, target: h, row: 0 });
     }
-    if cells.len() == d.cells.len() { return Err("water is not getting around the ends".into()); }
+    if cells.len() == d.cells.len() { return Err("no adjacent open spill cell below the planned crest".into()); }
     Ok(Plan { cells, rows: d.rows })
 }
 

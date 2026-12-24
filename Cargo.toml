@@ -12,6 +12,10 @@ opt-level = 0
 [profile.dev.package."*"]
 opt-level = 3
 
+[profile.dev.package.game]
+opt-level = 2
+debug = false
+
 [profile.dev.package.env]
 opt-level = 2
 

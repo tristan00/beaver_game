@@ -79,8 +79,7 @@ fn orbit_input(
     let forward = (held(KeyCode::KeyW, KeyCode::ArrowUp) - held(KeyCode::KeyS, KeyCode::ArrowDown) + edge_fwd).clamp(-1.0, 1.0);
     let right = (held(KeyCode::KeyD, KeyCode::ArrowRight) - held(KeyCode::KeyA, KeyCode::ArrowLeft) + edge_right).clamp(-1.0, 1.0);
     let pan = pan_vector(next.yaw, forward, right) * PAN_PER_DISTANCE * cam_cfg.pan_speed * next.distance * time.delta_secs();
-    let turned = next.yaw != orbit.yaw || next.pitch != orbit.pitch;
-    if pan != Vec2::ZERO || turned {
+    if pan != Vec2::ZERO {
         if let Some(mut flow) = flow {
             if flow.focus.is_some() {
                 flow.focus = None;
@@ -91,8 +90,6 @@ fn orbit_input(
                 hud.follow = None;
             }
         }
-    }
-    if pan != Vec2::ZERO {
         let h = &sim.0.height;
         let half = h.width() as f32 / 2.0;
         next.target.x = (next.target.x + pan.x).clamp(-half, half);

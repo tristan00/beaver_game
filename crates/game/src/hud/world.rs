@@ -249,7 +249,10 @@ pub fn world_hover(
         let g = pick(&sim.0, drawn.as_deref(), c, p);
         if matches!(active.0, MapLens::Ecology | MapLens::Groundwater | MapLens::Soil | MapLens::Erosion) && matches!(g, Selection::Tree(_)) { Selection::Cell(c) } else { g }
     });
-    let t = if model != Selection::None { model } else { ground };
+    let t = match (model, ground) {
+        (Selection::None, _) | (Selection::Tree(_), Selection::Beaver(_)) => ground,
+        _ => model,
+    };
     let order = if matches!(model, Selection::Animal(_)) { ground } else { t };
     let next = Hover { point: p, thing: t, order, works_cell: on_works_cell };
     if *hover != next { *hover = next; }
@@ -453,6 +456,7 @@ pub(super) struct Probe {
     pub cell: Cell,
     label: &'static str,
     initial: String,
+    dam: Option<(BuildingId, Option<f32>)>,
 }
 
 fn depth_at(s: &sim::SimState, (x, y): Cell) -> f32 {
@@ -477,14 +481,25 @@ fn reading(s: &sim::SimState, cell: Cell, lens: MapLens) -> String {
 impl Probe {
     pub fn new(s: &sim::SimState, action: super::HudAction) -> Option<Self> {
         use sim::raft_landing as raft;
-        let (lens, cell, label) = match action {
-            super::HudAction::TraceSpill(c) => (MapLens::Water, c, "Spill site"),
+        let (cell, label) = match action {
+            super::HudAction::TraceSpill(id) => {
+                let d = sim::dams::dam(s, id)?;
+                let (c, label) = match d.pond.as_ref()?.spill {
+                    sim::dams::Spill::Around(c) => (c, "Bank gap"),
+                    sim::dams::Spill::Over(c) => (c, "Crest spill"),
+                    _ => return None,
+                };
+                return Some(Self {
+                    instance: s.instance, lens: MapLens::Water, cell: c, label,
+                    initial: reading(s, c, MapLens::Water), dam: Some((id, sim::dams::drop(s, d))),
+                });
+            }
             super::HudAction::TraceRaft(id, other) => {
                 let b = s.buildings.building(id)?;
                 let approach = |b| raft::approaches(s, b).filter(|&c| s.fog.explored(c))
                     .max_by(|&a, &b| raft::raft_water(s, a).cmp(&raft::raft_water(s, b))
                         .then_with(|| depth_at(s, a).total_cmp(&depth_at(s, b))));
-                let (cell, label) = if other.is_none() && raft::docks(s, b).is_empty() {
+                if other.is_none() && raft::docks(s, b).is_empty() {
                     (approach(b)?, "Landing approach")
                 } else {
                     let peer = |o: &sim::buildings::Building| o.id != id && o.kind.docks_rafts() && o.is_complete()
@@ -496,13 +511,15 @@ impl Probe {
                         if r.from != id && r.to != id { return None; }
                         if other.is_some_and(|to| to != r.from && to != r.to) { return None; }
                         let dest = s.buildings.building(if r.from == id { r.to } else { r.from })?;
-                        let blocked = |c: &Cell| !raft::raft_water(s, *c) && !b.cells().chain(dest.cells()).any(|p| p == *c);
+                        let ends: HashSet<_> = b.cells().chain(dest.cells()).chain(raft::approaches(s, b)).chain(raft::approaches(s, dest)).collect();
+                        let blocked = |c: &Cell| s.fog.explored(*c) && !raft::raft_water(s, *c) && !ends.contains(c);
                         let mut cells = r.cells.iter().copied();
                         if r.from == id { cells.find(blocked) } else { cells.rfind(blocked) }
                     }) {
                         (c, "Route obstacle")
                     } else if let Some(o) = peers.next() {
-                        if raft::docks(s, o).is_empty() { (approach(o)?, "Far landing approach") }
+                        if raft::docks(s, b).is_empty() { (approach(b)?, "Landing approach") }
+                        else if raft::docks(s, o).is_empty() { (approach(o)?, "Far landing approach") }
                         else if !sim::stock::open_store(s, b) { (approach(b)?, "Landing closed") }
                         else if !sim::stock::open_store(s, o) { (approach(o)?, "Far landing closed") }
                         else if s.weather_now().ground_frozen() { (approach(b)?, "Frozen season") }
@@ -510,12 +527,11 @@ impl Probe {
                     } else {
                         (approach(b)?, "Need another pond’s landing")
                     }
-                };
-                (MapLens::Rafts, cell, label)
+                }
             }
             _ => return None,
         };
-        Some(Self { instance: s.instance, lens, cell, label, initial: reading(s, cell, lens) })
+        Some(Self { instance: s.instance, lens: MapLens::Rafts, cell, label, initial: reading(s, cell, MapLens::Rafts), dam: None })
     }
 
     pub fn draw(&self, s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale: f32, lens: MapLens, out: &mut Vec<VNode>) {
@@ -528,14 +544,27 @@ impl Probe {
             u.bold(format!("{} · {x}, {y}", self.label), 13.0, WARN);
             let now = reading(s, self.cell, lens);
             u.text(format!("Was {} → {now}", self.initial), 12.0, INK);
-            if lens == MapLens::Rafts {
-                u.text(format!("Rafts need {:.2} m · {} trips", sim::raft_landing::RAFT_DEPTH, s.run.raft_trips), 12.0, WATER);
+            if let Some((id, before)) = self.dam {
+                if let Some(d) = sim::dams::dam(s, id) {
+                    let drop = |v: Option<f32>| v.map_or_else(|| "—".into(), |m| format!("{m:.2} m"));
+                    u.text(format!("Drop {} → {}", drop(before), drop(sim::dams::drop(s, d))), 12.0, WATER);
+                    use sim::dams::Spill;
+                    let state = match d.pond.as_ref().map(|p| p.spill) {
+                        Some(Spill::Around((x, y))) => format!("Going round at {x}, {y}"),
+                        Some(Spill::Over(_)) => "Spilling over crest".into(),
+                        Some(_) => "No bank escape detected".into(),
+                        None => "No pond reading".into(),
+                    };
+                    u.text(state, 12.0, INK);
+                }
+            } else {
+                u.text(format!("Required depth {:.2} m", sim::raft_landing::RAFT_DEPTH), 12.0, WATER);
             }
             u.bold("▼", 13.0, WARN);
         });
         card.node.position_type = PositionType::Absolute;
         card.node.left = Val::Px(at.x - 132.0);
-        card.node.top = Val::Px(at.y - if lens == MapLens::Rafts { 81.0 } else { 64.0 });
+        card.node.top = Val::Px(at.y - if self.dam.is_some() { 99.0 } else { 81.0 });
         card.node.width = Val::Px(264.0);
         card.node.align_items = AlignItems::Center;
         card.node.padding = UiRect::all(Val::Px(4.0));
@@ -548,16 +577,45 @@ impl Probe {
 #[test]
 fn diagnostic_tracks_original_cell() {
     let mut s = crate::terrain_render::test_flat_sim(32);
+    use sim::buildings::{Building, BuildingKind, Status};
+    s.fog.set_disabled(true);
+    s.water.depth.as_mut_slice().fill(0.0);
+    s.water.ice.as_mut_slice().fill(0.0);
+    let id = BuildingId(s.buildings.fresh_id());
+    s.buildings.buildings.push(Building::new(id, BuildingKind::of("RaftLanding"), (5, 16), Status::Complete));
     let cell = (4, 16);
     let i = 16 * 32 + 4;
-    s.water.depth[i] = 0.0;
-    let pin = Probe::new(&s, super::HudAction::TraceSpill(cell)).unwrap();
-    assert_eq!(pin.cell, cell);
     assert_eq!(reading(&s, cell, MapLens::Rafts), "Land 0.00 m");
     s.water.depth[i] = sim::raft_landing::RAFT_DEPTH * 0.75;
-    assert_eq!(pin.initial, "0.00 m deep");
-    assert_ne!(reading(&s, cell, pin.lens), pin.initial);
-    assert!(reading(&s, cell, MapLens::Rafts).starts_with("Shallow"));
+    let pin = Probe::new(&s, super::HudAction::TraceRaft(id, None)).unwrap();
+    assert_eq!(pin.cell, cell);
+    assert_eq!(pin.label, "Landing approach");
+    s.water.depth[i] = 0.5;
+    s.nav.surface[i] = sim::nav::Surface::Water;
+    assert!(pin.initial.starts_with("Shallow"));
+    assert!(reading(&s, pin.cell, pin.lens).starts_with("Passable"));
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_tracks_bank_after_crest_change() {
+    use sim::dams::{Pond, Spill};
+    let mut s = crate::terrain_render::test_flat_sim(32);
+    s.fog.set_disabled(true);
+    s.water.depth[16 * 32 + 15] = 0.5;
+    let id = sim::dams::place(&mut s, &[(15, 16)]).unwrap();
+    let bank = (14, 16);
+    s.buildings.buildings.last_mut().unwrap().dam.as_mut().unwrap().pond = Some(Pond {
+        level: 4.0, full_level: 4.0, bottom: 3.0, area: 1, volume: 1.0,
+        max_depth: 1.0, inflow: 1.0, outflow: 1.0, days_to_full: 0.0,
+        spill: Spill::Around(bank), flooded: vec![(15, 15)],
+    });
+    let pin = Probe::new(&s, super::HudAction::TraceSpill(id)).unwrap();
+    s.buildings.buildings.last_mut().unwrap().dam.as_mut().unwrap().pond.as_mut().unwrap().spill = Spill::Over((15, 16));
+    let crest = Probe::new(&s, super::HudAction::TraceSpill(id)).unwrap();
+    assert_eq!(pin.cell, bank);
+    assert_eq!(crest.cell, (15, 16));
+    assert_ne!(pin.label, crest.label);
 }
 
 pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale: f32, hover: Option<Cell>, orbit: &crate::camera::OrbitCamera, active_lens: MapLens, cache: &mut RaftRouteCache) -> Vec<VNode> {
@@ -648,6 +706,24 @@ pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale
         out.push(wrap);
     }
     if in_rafts {
+        let mut service = Ui::default();
+        let card = service.col(2.0, |u| {
+            u.bold(format!("{} trips completed", s.run.raft_trips), 13.0, WATER);
+            for raft in s.fleet.rafts.iter().filter(|r| r.hauler.is_some()).take(3) {
+                let Some(sim::agents::Task::Raft { good, leg, .. }) = raft.hauler.and_then(|id| s.agents.get(id)).map(|a| &a.task) else { continue };
+                let phase = match leg { 0..=1 => "Fetching", 2 => "Loading", 3 => "Sailing", 4 => "Unloading", _ => "Returning" };
+                u.text(format!("Raft #{} · {phase} · {}", raft.id + 1, good.name()), 12.0, INK);
+            }
+            if let Some(f) = s.fleet.flows.last() {
+                u.text(format!("Last unload · {:.0} {} at #{}", f.amount, f.good.name(), f.to.0), 12.0, GOOD);
+            }
+        });
+        card.node.position_type = PositionType::Absolute;
+        card.node.top = Val::Px(86.0);
+        card.node.left = Val::Percent(40.0);
+        card.node.padding = UiRect::all(Val::Px(6.0));
+        card.skin(Skin::Plate).click_through();
+        out.extend(service.nodes);
         let key = (s.instance, s.water.revision / 8, s.buildings.buildings.len(), s.fleet.rafts.len());
         if cache.key != Some(key) {
             cache.routes = sim::raft_landing::potential_routes(s);
@@ -1471,9 +1547,12 @@ fn draw_dam(g: &mut Gizmos, s: &sim::SimState, hud: &HudState, id: BuildingId, d
         let at = cell_y(h, end, works_top(s, end) + 0.08);
         for r in [0.34, 0.28, 0.12] { ring(g, at, r, ACCENT); }
     }
+    if let Some(sim::dams::Spill::Around(cell)) = d.pond.as_ref().map(|p| p.spill) {
+        cell_outline(g, h, cell, Some(works_top(s, cell)), WARN);
+    }
     if let Some(p) = &d.pond { shoreline(g, h, &p.flooded, p.full_level + 0.05, WATER.with_alpha(0.8)); }
-    if let Some((_, _, ghost)) = hud.dam_ghost.as_ref().filter(|gh| gh.0 == id) {
-        for &c in ghost { cell_outline(g, h, c, Some(s.height.get(c.0, c.1).copied().unwrap_or(0.0) + 0.6), WOOD_LINE.with_alpha(0.8)); }
+    if let Some(ghost) = hud.dam_ghost.as_ref().filter(|g| g.key.1 == id) {
+        for &c in &ghost.cells { cell_outline(g, h, c, Some(works_top(s, c) + 0.08), WOOD_LINE); }
     }
 }
 

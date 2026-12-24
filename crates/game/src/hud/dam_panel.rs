@@ -39,11 +39,10 @@ fn offers(c: &Ctx, id: BuildingId, d: &Dam) -> Offers {
     let s = c.s;
     let picks: Vec<Cell> = c.hud.dam_cells.iter().copied().filter(|p| d.cells.iter().any(|x| x.cell == *p)).collect();
     let cost = |plan: Result<sim::dams::Plan, String>| plan.map(|p| sim::dams::plan_cost(s, d, &p)).map_err(|e| cap(&e));
-    let around = d.pond.as_ref().is_some_and(|p| matches!(p.spill, Spill::Around(_)));
     Offers {
         raise: cost(sim::dams::plan_raise(s, id, &picks)),
         widen: cost(sim::dams::plan_widen(s, id)),
-        extend: if around { cost(sim::dams::plan_extend(s, id)) } else { Err("Water isn't getting round the ends".into()) },
+        extend: c.hud.dam_ghost.as_ref().filter(|g| g.key.1 == id).map_or_else(|| Err("No bank escape detected".into()), |g| g.cost.clone().map_err(|e| cap(&e))),
         picks,
     }
 }
@@ -226,8 +225,8 @@ fn side_cut(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, state: (&str, Color, &
         v.node(Node { position_type: PositionType::Absolute, left: Val::Px(8.0), top: Val::Px(6.0), flex_direction: FlexDirection::Row, column_gap: Val::Px(6.0), align_items: AlignItems::Center, ..default() }, |r| {
             let badge = r.bold(state.0, 13.0, state.1);
             badge.tip(Tip::name(state.0).line(state.2, ""));
-            if let Some(Spill::Around(cell) | Spill::Over(cell)) = pond.map(|p| p.spill) {
-                badge.action(HudAction::TraceSpill(cell));
+            if let Some(Spill::Around(_) | Spill::Over(_)) = pond.map(|p| p.spill) {
+                badge.action(HudAction::TraceSpill(id));
             }
             if picks > 0 {
                 let word = format!("{picks} picked");
@@ -297,15 +296,15 @@ pub fn dam_panel(c: &Ctx, id: BuildingId, d: &Dam) -> VNode {
             match p.spill {
                 Spill::Around(cell) => {
                     let advice = match &o.extend {
-                        Ok(_) => "Extend may close the bank gap".to_string(),
+                        Ok(_) => "Extend may close the gap. Raise only lifts the crest".to_string(),
                         Err(e) => format!("Cannot extend · {e}"),
                     };
-                    u.text(format!("Bank escape ↗ · {advice}"), 12.0, WARN).action(HudAction::TraceSpill(cell));
+                    u.text(format!("Going round ↗ at {}, {} · {advice}", cell.0, cell.1), 12.0, WARN).action(HudAction::TraceSpill(id));
                 }
-                Spill::Over(cell) => {
-                    u.text("Crest spill ↗ · raising may hold more water", 12.0, WARN).action(HudAction::TraceSpill(cell));
+                Spill::Over(_) => {
+                    u.text("Crest spill ↗ · raising may hold more water", 12.0, WARN).action(HudAction::TraceSpill(id));
                 }
-                _ => {}
+                _ => { u.text("No bank escape detected", 12.0, MUTED); }
             }
         }
         build(c, u, id, &o, fix);

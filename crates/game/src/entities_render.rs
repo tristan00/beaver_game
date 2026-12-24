@@ -377,6 +377,29 @@ fn season_at_pos(pos: Vec3, phase: f32) -> Season {
     Season::at(phase + offset / Season::COUNT as f32)
 }
 
+fn masks_subject(eye: Vec3, subject: Vec3, tree: &Transform) -> bool {
+    let ray = eye - subject;
+    let offset = tree.translation - subject;
+    let radius = 3.0 * tree.scale.x.max(tree.scale.z) + 2.5;
+    let k = (offset.xz().dot(ray.xz()) / ray.xz().length_squared().max(0.001)).clamp(0.0, 1.0);
+    if (offset - ray * k).xz().length_squared() > radius * radius { return false; }
+    let top = offset.y + 7.0 * tree.scale.y;
+    let height = (k * ray.y).clamp(offset.y, top);
+    let point = offset.with_y(height);
+    let at = (point.dot(ray) / ray.length_squared().max(0.001)).clamp(0.0, 1.0);
+    (point - ray * at).length_squared() <= radius * radius
+}
+
+#[cfg(test)]
+#[test]
+fn foreground_cutaway_rotates_with_view() {
+    for axis in [Vec3::X, Vec3::Z, Vec3::NEG_X, Vec3::NEG_Z] {
+        let eye = axis * 14.0 + Vec3::Y * 12.0;
+        assert!(masks_subject(eye, Vec3::ZERO, &Transform::from_translation(axis * 8.0)));
+        assert!(!masks_subject(eye, Vec3::ZERO, &Transform::from_translation(axis * -8.0)));
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_tree_lod(
     mut commands: Commands, season: Res<crate::terrain_render::Season>, canopy: Res<CanopyView>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
@@ -396,7 +419,7 @@ fn update_tree_lod(
         Some(Selection::Beaver(id)) => drawn.as_ref().and_then(|d| d.at(*id)),
         _ => None,
     };
-    let sig = ((c * 0.5).floor().as_ivec3(), (season.phase * 120.0) as u32, cut_all, subject.map(|p| (p * 2.0).as_ivec3()));
+    let sig = ((c * if subject.is_some() { 4.0 } else { 0.5 }).floor().as_ivec3(), (season.phase * 120.0) as u32, cut_all, subject.map(|p| (p * 2.0).as_ivec3()));
     if *last == Some(sig) && trees.p0().is_empty() {
         return;
     }
@@ -410,12 +433,7 @@ fn update_tree_lod(
             _ => if d2 < l0_in { 0 } else if d2 < l1_in { 1 } else { 2 },
         };
         let tree_season = season_at_pos(t.translation, season.phase);
-        let cutaway = cut_all || subject.is_some_and(|p| {
-            let crown = t.translation + Vec3::Y * 3.0 * t.scale.y;
-            let ray = c - p;
-            let k = ((crown - p).dot(ray) / ray.length_squared().max(0.01)).clamp(0.0, 1.0);
-            crown.distance_squared(p + ray * k) < (2.0 * t.scale.x.max(t.scale.z) + 2.2).powi(2)
-        });
+        let cutaway = cut_all || subject.is_some_and(|p| masks_subject(c, p, t));
         if cutaway && lod.cutaway { continue; }
         if (want, tree_season, cutaway) != (lod.lod, lod.season, lod.cutaway) {
             if cutaway == lod.cutaway {

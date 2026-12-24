@@ -42,7 +42,6 @@ impl Plugin for TerrainRenderPlugin {
         app.insert_resource(Season { phase: start })
             .init_resource::<TerrainChunks>()
             .init_resource::<GroundTextures>()
-            .init_resource::<EcologyField>()
             .init_resource::<LensOverlay>()
             .init_resource::<MeshBacklog>()
             .add_systems(Startup, spawn_terrain)
@@ -418,10 +417,9 @@ pub const ECOLOGY_LENS: u8 = 3;
 pub const ELEVATION_LENS: u8 = 4;
 pub const ECOLOGY_RADIUS: usize = 3;
 
-#[derive(Resource, Default)]
-pub struct EcologyField {
+#[derive(Default)]
+struct EcologyField {
     key: Option<(u64, i64, usize, u64, Option<sim::fields::Species>)>,
-    pub revision: u64,
     size: usize,
     dominant: Vec<Option<sim::fields::Species>>,
     cover: Vec<f32>,
@@ -488,7 +486,6 @@ impl EcologyField {
         self.dominant = best_sp;
         self.cover = best_val.into_iter().map(|v| if v >= 80 { ((v - 80) as f32 / 600.0).clamp(0.0, 1.0) } else { 0.0 }).collect();
         self.key = Some(key);
-        self.revision = self.revision.wrapping_add(1);
     }
 
     fn at(&self, x: i32, y: i32) -> (Option<sim::fields::Species>, f32) {
@@ -728,6 +725,9 @@ pub struct LensOverlay {
     last_only: Option<sim::fields::Species>,
     last_stamp: u64,
     next_paint: f32,
+    painting: Option<bevy::tasks::Task<(Image, EcologyField)>>,
+    ecology: EcologyField,
+    ready: bool,
 }
 
 fn make_lens_image(w: usize, d: usize) -> Image {
@@ -984,7 +984,7 @@ fn update_terrain_chunks(
     backlog.terrain = budget < REBUILD_BUDGET;
 }
 
-fn lens_stamp(s: &SimState, lens: u8, ecology: &EcologyField) -> u64 {
+fn lens_stamp(s: &SimState, lens: u8) -> u64 {
     let mut h = fold(s.instance, lens as u64);
     let hs = s.height.stamp();
     h = fold(h, hs.0 ^ hs.1);
@@ -1000,7 +1000,7 @@ fn lens_stamp(s: &SimState, lens: u8, ecology: &EcologyField) -> u64 {
         }
         ECOLOGY_LENS => {
             let ds = s.water.depth.marked_stamp();
-            fold(fold(h, ds.0 ^ ds.1), ecology.revision)
+            fold(fold(fold(h, ds.0 ^ ds.1), s.fields.revision), s.time_days.floor() as u64 ^ (s.resources.items().len() as u64).rotate_left(32))
         }
         DEPOSIT_LENS => fold(fold(h, s.resources.items().len() as u64), (s.time_days * 4.0) as u64),
         GROUNDWATER_LENS | SOIL_LENS | EROSION_LENS => fold(fold(h, s.water.revision), (s.time_days * 4.0) as u64),
@@ -1015,7 +1015,6 @@ fn update_lens_overlay(
     active: Option<Res<crate::hud::ActiveLens>>,
     hud: Option<Res<crate::hud::HudState>>,
     chunks: Res<TerrainChunks>,
-    mut ecology: ResMut<EcologyField>,
     mut overlay: ResMut<LensOverlay>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
@@ -1034,43 +1033,48 @@ fn update_lens_overlay(
         }
     }
     let (w, d) = (s.height.width(), s.height.height());
-    let want_info = Vec4::new(if lens != 0 { 1.0 } else { 0.0 }, w as f32 * CELL_SIZE, d as f32 * CELL_SIZE, 0.0);
-    if let Some(m) = materials.get(&chunks.material) {
-        if m.extension.lens_info != want_info {
-            if let Some(mut m) = materials.get_mut(&chunks.material) {
-                m.extension.lens_info = want_info;
-            }
-        }
-    }
-    if lens == 0 {
-        overlay.last_lens = 0;
-        return;
-    }
     let only = hud.as_ref().and_then(|h| h.ecology_only);
-    if lens == ECOLOGY_LENS {
-        ecology.ensure(s, only);
-    }
-    let stamp = lens_stamp(s, lens, &ecology);
-    let now = time.elapsed_secs();
     let switched = overlay.last_lens != lens || overlay.last_only != only || overlay.dims != (w, d) || overlay.instance != s.instance;
-    if !switched && (overlay.last_stamp == stamp || now < overlay.next_paint) {
-        return;
+    if switched {
+        overlay.painting = None;
+        overlay.ready = false;
+        overlay.last_lens = lens;
+        overlay.last_only = only;
+        overlay.dims = (w, d);
+        overlay.instance = s.instance;
     }
-    overlay.last_lens = lens;
-    overlay.last_only = only;
-    overlay.instance = s.instance;
+    if let Some(task) = &mut overlay.painting
+        && let Some((image, field)) = bevy::tasks::block_on(bevy::tasks::futures_lite::future::poll_once(task))
+    {
+        if let Some(mut img) = images.get_mut(&overlay.tex) {
+            *img = image;
+            overlay.ready = true;
+        }
+        overlay.ecology = field;
+        overlay.painting = None;
+    }
+    let want_info = Vec4::new(if overlay.ready { 1.0 } else { 0.0 }, w as f32 * CELL_SIZE, d as f32 * CELL_SIZE, 0.0);
+    if materials.get(&chunks.material).is_some_and(|m| m.extension.lens_info != want_info) {
+        materials.get_mut(&chunks.material).unwrap().extension.lens_info = want_info;
+    }
+    let now = time.elapsed_secs();
+    if lens == 0 || overlay.painting.is_some() || (overlay.ready && now < overlay.next_paint) { return; }
+    let stamp = lens_stamp(s, lens);
+    if overlay.ready && overlay.last_stamp == stamp { return; }
     overlay.last_stamp = stamp;
     overlay.next_paint = now + 0.25;
-    let Some(mut img) = images.get_mut(&overlay.tex) else { return };
-    if overlay.dims != (w, d) {
-        *img = make_lens_image(w, d);
-        overlay.dims = (w, d);
-    }
-    let Some(data) = img.data.as_mut() else { return };
-    let need = w * d * 4;
-    if data.len() != need {
-        data.resize(need, 255);
-    }
+    let snapshot = s.clone();
+    let mut field = std::mem::take(&mut overlay.ecology);
+    overlay.painting = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+        if lens == ECOLOGY_LENS { field.ensure(&snapshot, only); }
+        let mut image = make_lens_image(w, d);
+        paint_lens(&snapshot, lens, &field, image.data.as_mut().unwrap());
+        (image, field)
+    }));
+}
+
+fn paint_lens(s: &SimState, lens: u8, ecology: &EcologyField, data: &mut [u8]) {
+    let (w, d) = (s.height.width(), s.height.height());
     let range = terrain_range(s, lens);
     let mut lock_mask = Vec::new();
     if lens == WATER_LENS {
@@ -1095,7 +1099,7 @@ fn update_lens_overlay(
         for x in 0..w {
             let (ix, iy) = (x as i32, y as i32);
             let c = match lens {
-                ECOLOGY_LENS => ecology_lens_color(s, range.1, ix, iy, &ecology),
+                ECOLOGY_LENS => ecology_lens_color(s, range.1, ix, iy, ecology),
                 ELEVATION_LENS => elevation_color(s, range.0, range.1, ix, iy),
                 WATER_LENS => water_lens_color(s, range.1, ix, iy, lock_mask[row + x]),
                 RAFT_LENS => raft_lens_color(s, range.1, ix, iy),
@@ -1985,6 +1989,19 @@ pub(crate) fn test_flat_sim(n: usize) -> SimState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ecology_texture_updates_on_day_change() {
+        let mut s = test_flat_sim(32);
+        let mut field = EcologyField::default();
+        field.ensure(&s, None);
+        let mut pixels = vec![0; 32 * 32 * 4];
+        paint_lens(&s, ECOLOGY_LENS, &field, &mut pixels);
+        assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
+        let stamp = lens_stamp(&s, ECOLOGY_LENS);
+        s.time_days += 1.0;
+        assert_ne!(stamp, lens_stamp(&s, ECOLOGY_LENS));
+    }
 
     #[test]
     fn rain_puddle_does_not_carve_channel_or_stamp_flow_wear() {
