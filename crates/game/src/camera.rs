@@ -41,7 +41,7 @@ impl Plugin for CameraPlugin {
         app.insert_resource(OrbitCamera { target: Vec3::new(0.0, 6.0, 0.0), yaw: 0.8, pitch: 0.7, distance: 150.0 })
             .insert_resource(ClearColor(Color::srgb(0.55, 0.75, 0.92)))
             .add_systems(Startup, spawn_camera)
-            .add_systems(Update, apply_orbit);
+            .add_systems(Update, (apply_orbit, adapt_shadows));
     }
 
     fn finish(&self, app: &mut App) {
@@ -51,7 +51,30 @@ impl Plugin for CameraPlugin {
     }
 }
 
-const SUN_SHADOWS: bool = true;
+fn shadow_delay(enabled: bool, dt: f32, elapsed: f32) -> f32 {
+    if (enabled && dt > 0.023) || (!enabled && dt < 0.018) {
+        elapsed + dt.min(0.05)
+    } else {
+        (elapsed - dt).max(0.0)
+    }
+}
+
+fn adapt_shadows(time: Res<Time<Real>>, mut sun: Query<&mut DirectionalLight>, mut elapsed: Local<f32>) {
+    let Ok(mut light) = sun.single_mut() else { return };
+    let enabled = light.shadow_maps_enabled;
+    *elapsed = shadow_delay(enabled, time.delta_secs(), *elapsed);
+    if *elapsed >= if enabled { 0.12 } else { 4.0 } {
+        light.shadow_maps_enabled = !enabled;
+        *elapsed = 0.0;
+    }
+}
+
+#[test]
+fn shadow_pressure_ignores_isolated_stalls() {
+    assert!(shadow_delay(true, 1.0, 0.0) < 0.12);
+    assert!((0..5).fold(0., |t, _| shadow_delay(true, 0.029, t)) >= 0.12);
+    assert_eq!(shadow_delay(false, 0.029, 0.), 0.);
+}
 
 fn spawn_camera(mut commands: Commands, orbit: Res<OrbitCamera>) {
     commands.spawn((
@@ -65,8 +88,8 @@ fn spawn_camera(mut commands: Commands, orbit: Res<OrbitCamera>) {
         MainCamera,
     ));
     commands.spawn((
-        DirectionalLight { illuminance: 5_200.0, shadow_maps_enabled: SUN_SHADOWS, ..default() },
-        CascadeShadowConfigBuilder { num_cascades: 2, minimum_distance: 1.0, maximum_distance: 135.0, first_cascade_far_bound: 28.0, overlap_proportion: 0.25 }.build(),
+        DirectionalLight { illuminance: 5_200.0, shadow_maps_enabled: true, ..default() },
+        CascadeShadowConfigBuilder { num_cascades: 1, minimum_distance: 1.0, maximum_distance: 85.0, first_cascade_far_bound: 28.0, overlap_proportion: 0.25 }.build(),
         Transform::from_xyz(-70.0, 90.0, -45.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.insert_resource(GlobalAmbientLight { brightness: crate::terrain_render::AMBIENT_LUX, ..default() });

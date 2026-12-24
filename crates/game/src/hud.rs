@@ -276,6 +276,7 @@ pub enum HudAction {
     SetLens(MapLens),
     TraceRaft(BuildingId, Option<BuildingId>),
     TraceSpill(BuildingId),
+    RevisitProbe,
     Capacity(sim::ponds::PondId, usize),
     PathsOnly(Option<Job>),
     EcologyOnly(sim::fields::Species),
@@ -319,10 +320,21 @@ pub fn reset_for_new_game(world: &mut World) {
     if let Some(mut s) = world.get_resource_mut::<Selection>() { *s = Selection::None; }
 }
 
+#[test]
+fn selection_tracks_until_placement() {
+    let mut hud = HudState::default();
+    let mut sel = Selection::None;
+    hud.select(&mut sel, Selection::Beaver(BeaverId(7)));
+    assert_eq!(hud.follow, Some(BeaverId(7)));
+    hud.set_tool(Tool::District(None));
+    assert_eq!(hud.follow, None);
+}
+
 impl HudState {
     pub(crate) fn swallow_click(&mut self) { self.consume_left_release = true; }
     fn set_tool(&mut self, t: Tool) {
         self.tool = t;
+        if t != Tool::None { self.follow = None; }
         (self.drag_from, self.plan, self.canal_plan, self.extending) = (None, None, None, None);
         self.line.clear();
         self.corners.clear();
@@ -377,11 +389,11 @@ impl HudState {
     pub(crate) fn select(&mut self, sel: &mut Selection, next: Selection) {
         if *sel != next { self.dam_cells.clear(); }
         *sel = next;
-        match next {
-            Selection::Beaver(id) => self.selected = vec![id],
-            _ => self.selected.clear(),
-        }
-        if self.follow.is_some_and(|f| !self.selected.contains(&f)) { self.follow = None; }
+        self.selected.clear();
+        self.follow = if let Selection::Beaver(id) = next {
+            self.selected.push(id);
+            Some(id)
+        } else { None };
     }
     pub(crate) fn selected_beavers(&self, sel: Selection) -> Vec<BeaverId> {
         if !self.selected.is_empty() { self.selected.clone() }

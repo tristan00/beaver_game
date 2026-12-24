@@ -621,6 +621,7 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
         r.icon(Icon::Raft, 16.0, WATER);
         r.bold(format!("{} landings · {}/{} rafts sailing · {} trips", landings.len(), active_rafts, s.fleet.rafts.len(), s.run.raft_trips), 14.0, INK);
         r.spacer();
+        if let Some(pin) = &c.hud.probe { pin.revisit(s, r, None); }
         r.small_button(Some(Icon::Raft), Some("Rafts map (F6)"), Some(HudAction::SetLens(super::MapLens::Rafts)), Tip::name("Show raft routes and water depth on the map").key("F6"), Small::On);
     });
     if landings.is_empty() {

@@ -118,10 +118,12 @@ fn through(c: &Ctx, id: BuildingId, d: &Dam) -> Option<(Cell, Through)> {
             return Some((cell, Through::Gate(*g)));
         }
     }
+    Some((lowest_crest(s, d).map(|(cell, _)| cell).or_else(|| d.line().nth(d.line().count() / 2).map(|x| x.cell))?, Through::Lowest))
+}
+
+pub(super) fn lowest_crest(s: &sim::SimState, d: &Dam) -> Option<(Cell, f32)> {
     let top = |cell: Cell| s.height.get(cell.0, cell.1).copied().unwrap_or(0.0) + sim::dams::built(s, cell);
-    let lowest = d.line().filter(|x| !sim::dams::is_gate(d, x.cell) && sim::dams::built(s, x.cell) > 0.0).min_by(|a, b| top(a.cell).total_cmp(&top(b.cell))).map(|x| x.cell);
-    let cell = lowest.or_else(|| d.line().nth(d.line().count() / 2).map(|x| x.cell))?;
-    Some((cell, Through::Lowest))
+    d.line().filter(|x| !sim::dams::is_gate(d, x.cell) && sim::dams::built(s, x.cell) > 0.0).map(|x| (x.cell, top(x.cell))).min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 fn side_cut(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, state: (&str, Color, &str), picks: usize) {
@@ -296,17 +298,19 @@ pub fn dam_panel(c: &Ctx, id: BuildingId, d: &Dam) -> VNode {
             match p.spill {
                 Spill::Around(cell) => {
                     let advice = match &o.extend {
-                        Ok(_) => "Extend may close the gap. Raise only lifts the crest".to_string(),
+                        Ok(_) => "Extend may close the bank gap".to_string(),
                         Err(e) => format!("Cannot extend · {e}"),
                     };
                     u.text(format!("Going round ↗ at {}, {} · {advice}", cell.0, cell.1), 12.0, WARN).action(HudAction::TraceSpill(id));
+                    u.text("Forecast uncertain · Raise cannot seal a bank gap", 12.0, INK);
                 }
                 Spill::Over(_) => {
-                    u.text("Crest spill ↗ · raising may hold more water", 12.0, WARN).action(HudAction::TraceSpill(id));
+                    u.text("Crest spill ↗ · Raise may store more (uncertain)", 12.0, WARN).action(HudAction::TraceSpill(id));
                 }
                 _ => { u.text("No bank escape detected", 12.0, MUTED); }
             }
         }
+        if let Some(pin) = &c.hud.probe { pin.revisit(s, u, Some(id)); }
         build(c, u, id, &o, fix);
         if let Some(g) = c.hud.gate_sel.filter(|g| g.0 == id).and_then(|(_, cell)| d.gates.iter().find(|g| g.cell == cell)) {
             works::gate_row(u, s, id, g, d.pond.as_ref().map(|p| p.level), true, Ok(()));

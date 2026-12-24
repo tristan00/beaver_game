@@ -207,7 +207,8 @@ fn watch_collapse(mut sim: ResMut<Sim>, mut notices: ResMut<crate::hud::Notices>
 
 fn ease_camera(time: Res<Time>, mut flow: ResMut<Flow>, mut orbit: ResMut<OrbitCamera>) {
     let Some(f) = flow.focus else { return };
-    let (next, arrived) = ease_step(*orbit, f, (time.delta_secs() * 2.5).min(1.0));
+    let speed = if orbit.target.distance(f) > orbit.distance * 0.35 { 1.0 } else { (time.delta_secs() * 8.0).min(1.0) };
+    let (next, arrived) = ease_step(*orbit, f, speed);
     if arrived {
         flow.focus = None;
     }

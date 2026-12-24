@@ -456,7 +456,35 @@ pub(super) struct Probe {
     pub cell: Cell,
     label: &'static str,
     initial: String,
-    dam: Option<(BuildingId, Option<f32>)>,
+    details: Survey,
+}
+
+enum Survey {
+    Dam(BuildingId, String),
+    Raft(Vec<Cell>, [usize; 3]),
+}
+
+fn dam_reading(s: &sim::SimState, d: &sim::dams::Dam) -> String {
+    let Some(p) = &d.pond else { return "No pond reading".into() };
+    let metres = |v: Option<f32>| v.map_or_else(|| "—".into(), |m| format!("{m:.2} m"));
+    let gap = super::dam_panel::lowest_crest(s, d).map(|(_, crest)| (crest - p.level).max(0.0));
+    format!("{} to spill · drop {} · {:.0}% · in/out {:.1}/{:.1}/d",
+        metres(gap), metres(sim::dams::drop(s, d)), sim::dams::health(s, d) * 100.0, p.inflow, p.outflow)
+}
+
+fn obstacles(s: &sim::SimState, cells: &[Cell]) -> [usize; 3] {
+    use sim::raft_landing::{water_class, WaterClass};
+    let mut counts = [0; 3];
+    for &c in cells {
+        match water_class(s, c) {
+            WaterClass::Raftable => (),
+            _ if sim::dams::built(s, c) > 0.0 => counts[2] += 1,
+            WaterClass::Dry => counts[1] += 1,
+            WaterClass::Shallow => counts[0] += 1,
+            WaterClass::Frozen => (),
+        }
+    }
+    counts
 }
 
 fn depth_at(s: &sim::SimState, (x, y): Cell) -> f32 {
@@ -479,8 +507,16 @@ fn reading(s: &sim::SimState, cell: Cell, lens: MapLens) -> String {
 }
 
 impl Probe {
+    pub(super) fn revisit(&self, s: &sim::SimState, u: &mut Ui, dam: Option<BuildingId>) {
+        let target = match self.details { Survey::Dam(id, _) => Some(id), Survey::Raft(..) => None };
+        if self.instance == s.instance && target == dam {
+            u.bold(format!("Recheck {}, {} ↗", self.cell.0, self.cell.1), 12.0, WATER).action(super::HudAction::RevisitProbe);
+        }
+    }
+
     pub fn new(s: &sim::SimState, action: super::HudAction) -> Option<Self> {
         use sim::raft_landing as raft;
+        let mut path = Vec::new();
         let (cell, label) = match action {
             super::HudAction::TraceSpill(id) => {
                 let d = sim::dams::dam(s, id)?;
@@ -491,7 +527,7 @@ impl Probe {
                 };
                 return Some(Self {
                     instance: s.instance, lens: MapLens::Water, cell: c, label,
-                    initial: reading(s, c, MapLens::Water), dam: Some((id, sim::dams::drop(s, d))),
+                    initial: reading(s, c, MapLens::Water), details: Survey::Dam(id, dam_reading(s, d)),
                 });
             }
             super::HudAction::TraceRaft(id, other) => {
@@ -512,9 +548,11 @@ impl Probe {
                         if other.is_some_and(|to| to != r.from && to != r.to) { return None; }
                         let dest = s.buildings.building(if r.from == id { r.to } else { r.from })?;
                         let ends: HashSet<_> = b.cells().chain(dest.cells()).chain(raft::approaches(s, b)).chain(raft::approaches(s, dest)).collect();
-                        let blocked = |c: &Cell| s.fog.explored(*c) && !raft::raft_water(s, *c) && !ends.contains(c);
-                        let mut cells = r.cells.iter().copied();
-                        if r.from == id { cells.find(blocked) } else { cells.rfind(blocked) }
+                        let mut cells: Vec<_> = r.cells.iter().copied().filter(|c| !ends.contains(c)).collect();
+                        if r.from != id { cells.reverse(); }
+                        let cell = cells.iter().copied().find(|c| r.blocked.contains(c))?;
+                        path = cells;
+                        Some(cell)
                     }) {
                         (c, "Route obstacle")
                     } else if let Some(o) = peers.next() {
@@ -531,7 +569,8 @@ impl Probe {
             }
             _ => return None,
         };
-        Some(Self { instance: s.instance, lens: MapLens::Rafts, cell, label, initial: reading(s, cell, MapLens::Rafts), dam: None })
+        let before = obstacles(s, &path);
+        Some(Self { instance: s.instance, lens: MapLens::Rafts, cell, label, initial: reading(s, cell, MapLens::Rafts), details: Survey::Raft(path, before) })
     }
 
     pub fn draw(&self, s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale: f32, lens: MapLens, out: &mut Vec<VNode>) {
@@ -541,31 +580,42 @@ impl Probe {
         let at = at / scale.max(0.01);
         let mut ui = Ui::default();
         let card = ui.col(2.0, |u| {
-            u.bold(format!("{} · {x}, {y}", self.label), 13.0, WARN);
+            u.bold(format!("Pinned · {} · {x}, {y}", self.label), 13.0, WARN);
             let now = reading(s, self.cell, lens);
             u.text(format!("Was {} → {now}", self.initial), 12.0, INK);
-            if let Some((id, before)) = self.dam {
-                if let Some(d) = sim::dams::dam(s, id) {
-                    let drop = |v: Option<f32>| v.map_or_else(|| "—".into(), |m| format!("{m:.2} m"));
-                    u.text(format!("Drop {} → {}", drop(before), drop(sim::dams::drop(s, d))), 12.0, WATER);
+            match &self.details {
+                Survey::Dam(id, before) => {
+                    let Some(d) = sim::dams::dam(s, *id) else { return };
+                    let live = dam_reading(s, d);
+                    u.text(format!("Was   {before}"), 12.0, MUTED);
+                    u.text(format!("Now   {live}"), 12.0, WATER);
                     use sim::dams::Spill;
                     let state = match d.pond.as_ref().map(|p| p.spill) {
-                        Some(Spill::Around((x, y))) => format!("Going round at {x}, {y}"),
-                        Some(Spill::Over(_)) => "Spilling over crest".into(),
-                        Some(_) => "No bank escape detected".into(),
+                        Some(Spill::Around((x, y))) => format!("Bank escape at {x}, {y} · Raise cannot seal it"),
+                        Some(Spill::Over(_)) => "Over crest · Raise may help (uncertain)".into(),
+                        Some(Spill::Gate(_)) => "Through gate".into(),
+                        Some(Spill::None) => "No bank escape detected".into(),
                         None => "No pond reading".into(),
                     };
                     u.text(state, 12.0, INK);
                 }
-            } else {
-                u.text(format!("Required depth {:.2} m", sim::raft_landing::RAFT_DEPTH), 12.0, WATER);
+                Survey::Raft(cells, before) => {
+                    u.text(format!("Required depth {:.2} m", sim::raft_landing::RAFT_DEPTH), 12.0, WATER);
+                    if !cells.is_empty() {
+                        let now = obstacles(s, cells);
+                        u.text(format!("Path interior · shallow {} → {} · land {} → {} · dams {} → {}", before[0], now[0], before[1], now[1], before[2], now[2]), 12.0, INK);
+                    }
+                    if s.weather_now().ground_frozen() {
+                        u.bold("Frozen season · sailing stops at any depth", 12.0, WARN);
+                    }
+                }
             }
             u.bold("▼", 13.0, WARN);
         });
         card.node.position_type = PositionType::Absolute;
-        card.node.left = Val::Px(at.x - 132.0);
-        card.node.top = Val::Px(at.y - if self.dam.is_some() { 99.0 } else { 81.0 });
-        card.node.width = Val::Px(264.0);
+        card.node.left = Val::Px(at.x - 190.0);
+        card.node.bottom = Val::Px(cam.logical_viewport_size().unwrap_or_default().y / scale.max(0.01) - at.y + 6.0);
+        card.node.width = Val::Px(380.0);
         card.node.align_items = AlignItems::Center;
         card.node.padding = UiRect::all(Val::Px(4.0));
         card.skin(Skin::Plate).click_through();
@@ -598,22 +648,64 @@ fn diagnostic_tracks_original_cell() {
 
 #[cfg(test)]
 #[test]
-fn diagnostic_tracks_bank_after_crest_change() {
+fn diagnostic_tracks_intervening_land() {
+    use sim::buildings::{Building, BuildingKind, Status};
+    let (mut s, _) = diagnostic_pond();
+    s.resources.keep(|_| false);
+    s.water.depth.as_mut_slice().fill(0.0);
+    s.water.ice.as_mut_slice().fill(0.0);
+    let [a, b] = [5, 24].map(|y| {
+        let id = BuildingId(s.buildings.fresh_id());
+        s.buildings.buildings.push(Building::new(id, BuildingKind::of("RaftLanding"), (17, y), Status::Complete));
+        id
+    });
+    for y in 4..28 {
+        if y != 15 {
+            s.water.depth[32 * y + 16] = 0.5;
+            s.nav.surface[32 * y + 16] = sim::nav::Surface::Water;
+        }
+    }
+    sim::ponds::draw_district(&mut s, None, sim::work::Area { min: (10, 20), max: (26, 30) }).unwrap();
+    let pin = Probe::new(&s, super::HudAction::TraceRaft(a, Some(b))).unwrap();
+    assert_eq!(pin.cell, (16, 15));
+    let Survey::Raft(path, before) = pin.details else { panic!() };
+    assert_eq!(before, [0, 1, 0]);
+    let i = 32 * 15 + 16;
+    s.nav.surface[i] = sim::nav::Surface::Water;
+    s.water.depth[i] = sim::raft_landing::RAFT_DEPTH * 0.75;
+    assert_eq!(obstacles(&s, &path), [1, 0, 0]);
+    s.water.depth[i] = 0.5;
+    assert_eq!(obstacles(&s, &path), [0, 0, 0]);
+}
+
+#[cfg(test)]
+fn diagnostic_pond() -> (sim::SimState, BuildingId) {
     use sim::dams::{Pond, Spill};
     let mut s = crate::terrain_render::test_flat_sim(32);
     s.fog.set_disabled(true);
     s.water.depth[16 * 32 + 15] = 0.5;
     let id = sim::dams::place(&mut s, &[(15, 16)]).unwrap();
-    let bank = (14, 16);
     s.buildings.buildings.last_mut().unwrap().dam.as_mut().unwrap().pond = Some(Pond {
         level: 4.0, full_level: 4.0, bottom: 3.0, area: 1, volume: 1.0,
         max_depth: 1.0, inflow: 1.0, outflow: 1.0, days_to_full: 0.0,
-        spill: Spill::Around(bank), flooded: vec![(15, 15)],
+        spill: Spill::Around((14, 16)), flooded: vec![(15, 15)],
     });
+    sim::ponds::step(&mut s);
+    (s, id)
+}
+
+#[test]
+fn diagnostic_tracks_bank_after_crest_change() {
+    let (mut s, id) = diagnostic_pond();
     let pin = Probe::new(&s, super::HudAction::TraceSpill(id)).unwrap();
-    s.buildings.buildings.last_mut().unwrap().dam.as_mut().unwrap().pond.as_mut().unwrap().spill = Spill::Over((15, 16));
+    let pond = s.buildings.buildings.last_mut().unwrap().dam.as_mut().unwrap().pond.as_mut().unwrap();
+    pond.spill = sim::dams::Spill::Over((15, 16));
+    pond.outflow = 2.0;
     let crest = Probe::new(&s, super::HudAction::TraceSpill(id)).unwrap();
-    assert_eq!(pin.cell, bank);
+    let Survey::Dam(_, before) = &pin.details else { panic!() };
+    assert!(before.contains("1.0/1.0"));
+    assert!(dam_reading(&s, sim::dams::dam(&s, id).unwrap()).contains("1.0/2.0"));
+    assert_eq!(pin.cell, (14, 16));
     assert_eq!(crest.cell, (15, 16));
     assert_ne!(pin.label, crest.label);
 }

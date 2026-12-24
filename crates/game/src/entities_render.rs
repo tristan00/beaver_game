@@ -177,7 +177,7 @@ impl Models {
 }
 
 #[derive(Component)]
-struct TreeLod { stage: sim::forestry::TreeStage, species: sim::trees::Tree, lod: u8, season: Season, cutaway: bool }
+pub(crate) struct TreeLod { stage: sim::forestry::TreeStage, species: sim::trees::Tree, lod: u8, season: Season, pub(crate) cutaway: bool }
 
 #[derive(Component)]
 pub(super) struct BuildingLod { pub kind: sim::buildings::BuildingKind, pub stage: u8, pub look_bits: u32, pub far: bool }

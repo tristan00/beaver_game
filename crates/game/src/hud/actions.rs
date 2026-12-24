@@ -218,14 +218,17 @@ pub(super) fn button_actions(
             HudAction::Capacity(pid, wet) => {
                 hud.capacity_detail = hud.capacity_detail.is_none_or(|(id, _)| id != pid).then_some((pid, wet));
             }
-            HudAction::TraceRaft(..) | HudAction::TraceSpill(_) => {
-                let Some(probe) = world::Probe::new(s, a) else { continue };
-                hud.set_overlay(None);
-                hud.follow = None;
+            HudAction::TraceRaft(..) | HudAction::TraceSpill(_) | HudAction::RevisitProbe => {
+                if a != HudAction::RevisitProbe {
+                    let Some(probe) = world::Probe::new(s, a) else { continue };
+                    hud.probe = Some(probe);
+                }
+                let Some(probe) = &hud.probe else { continue };
                 *lens = probe.lens;
                 let (x, y) = probe.cell;
-                flow.focus = Some(cell_world(&s.height, (x as f32 + 0.5, y as f32 + 0.5)));
-                hud.probe = Some(probe);
+                hud.set_overlay(None);
+                hud.follow = None;
+                flow.focus = Some(cell_world(&s.height, (x as f32 + 0.5, y as f32 + 0.5)).with_y(world::works_top(s, (x, y))));
             }
             HudAction::SetLens(l) => {
                 if hud.overlay.is_some() { hud.set_overlay(None); }

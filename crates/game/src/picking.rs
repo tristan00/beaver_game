@@ -11,7 +11,7 @@ pub enum Target {
 #[derive(SystemParam)]
 pub struct Picker<'w, 's> {
     meshes: Res<'w, Assets<Mesh>>,
-    targets: Query<'w, 's, (&'static Target, &'static Mesh3d, &'static GlobalTransform, &'static InheritedVisibility, &'static Aabb, Option<&'static bevy::mesh::skinning::SkinnedMesh>)>,
+    targets: Query<'w, 's, (&'static Target, &'static Mesh3d, &'static GlobalTransform, &'static InheritedVisibility, &'static Aabb, Option<&'static bevy::mesh::skinning::SkinnedMesh>, Option<&'static crate::entities_render::TreeLod>)>,
 }
 
 impl Picker<'_, '_> {
@@ -21,8 +21,8 @@ impl Picker<'_, '_> {
         let mut picked = None;
         let ro = ray.origin;
         let rd = *ray.direction;
-        for (target, handle, transform, visible, bounds, skin) in &self.targets {
-            if !visible.get() { continue; }
+        for (target, handle, transform, visible, bounds, skin, tree) in &self.targets {
+            if !visible.get() || tree.is_some_and(|t| t.cutaway) { continue; }
             let pos = transform.translation();
             let oc = pos - ro;
             let proj = oc.dot(rd);
