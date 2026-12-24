@@ -148,6 +148,7 @@ pub fn plan_area(sim: &SimState, kind: BuildingKind, area: Area) -> Result<Plan,
         cells.push(CanalCell { cell, target, ground: g, row: 0, done });
     }
     let anchor = cells[cells.len() / 2].cell;
+    crate::ponds::check_reach(sim, cells.iter().map(|c| c.cell))?;
     Ok(Plan { kind, cells, source: anchor, level: ref_g, through: false, too_deep, expected: Vec::new(), gate: anchor })
 }
 
@@ -268,6 +269,7 @@ pub fn plan_from(sim: &SimState, drawn: &[Cell], extending: Option<BuildingId>) 
     }
     let gate = cells.iter().find(|c| c.cell == route[start]).map_or(cells[0].cell, |c| c.cell);
     let kind = extending.and_then(|id| sim.buildings.building(id)).map_or_else(BuildingKind::canal, |b| b.kind);
+    crate::ponds::check_reach(sim, cells.iter().map(|c| c.cell))?;
     Ok(Plan { kind, cells, source, level, through, too_deep, expected, gate })
 }
 
@@ -681,6 +683,7 @@ pub fn plan_growth(sim: &SimState, id: BuildingId, growth: CanalGrowth, cells: &
             out.extend(p.cells);
         }
     }
+    crate::ponds::check_reach(sim, out.iter().map(|c| c.cell))?;
     Ok((out, through))
 }
 

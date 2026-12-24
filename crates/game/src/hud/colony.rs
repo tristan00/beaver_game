@@ -78,28 +78,6 @@ pub(super) fn empty_lodges(s: &sim::SimState) -> Vec<(BuildingId, PondId, String
         }).collect()
 }
 
-pub(super) fn aura_summary(m: sim::traits::Modifier) -> String {
-    let mut parts = Vec::new();
-    for (lbl, v) in [
-        ("work", m.work), ("load", m.load), ("load ease", m.load_ease), ("steady", m.steady),
-        ("swim", m.move_swim), ("walk", m.move_land), ("hunger", m.hunger), ("cold", m.cold),
-        ("sight", m.sight), ("heal", m.heal), ("rest", m.rest), ("mood", m.mood),
-        ("learn", m.learn), ("calm", m.crowd_ease),
-    ] {
-        if v.abs() >= 0.005 {
-            parts.push(format!("{lbl} {:+.0}%", v * 100.0));
-        }
-    }
-    if parts.is_empty() { "None".into() } else { parts.join(", ") }
-}
-
-fn aura_score(m: sim::traits::Modifier) -> f32 {
-    m.work.abs() + m.load.abs() + m.load_ease.abs() + m.steady.abs() + m.move_swim.abs()
-        + m.move_land.abs() + m.hunger.abs() + m.cold.abs() + m.sight.abs() + m.heal.abs()
-        + m.rest.abs() + m.mood.abs() + m.learn.abs() + m.crowd_ease.abs()
-}
-
-
 fn free_dot(r: &mut Ui) {
     r.add(VNode::new(Node { width: Val::Px(7.0), height: Val::Px(7.0), border_radius: BorderRadius::all(Val::Px(3.5)), ..default() })).bg(ACCENT);
 }
@@ -184,7 +162,12 @@ fn work_tab(c: &Ctx, u: &mut Ui) {
                 for i in 0..row.slots.min(6) {
                     match row.beavers.get(i).and_then(|id| s.colony.beaver(*id)) {
                         Some(b) => {
-                            let tip = Tip::titled(Some((stage_icon(b.stage), INK)), full_name(s, b.id, &b.name));
+                            let mut tip = Tip::titled(Some((stage_icon(b.stage), INK)), full_name(s, b.id, &b.name))
+                                .line("Assigned by", if sim::jobs::delegated(s, b.id) { "Pond leader" } else { "Local roster" });
+                            if let Some(o) = s.ponds.orders.get(&pid) && let Some(heir) = o.successor && let Some(&leader) = s.ponds.leaders.get(&pid) {
+                                if b.id == leader { tip = tip.line("Teaching", super::kin::name_of(s, heir)); }
+                                if b.id == heir { tip = tip.line("Learning from", super::kin::name_of(s, leader)); }
+                            }
                             t.token(Icon::Beaver, 17.0, None).action(HudAction::GoTo(NoticeAt::Beaver(b.id))).peek(b.id).tip(tip);
                         }
                         None if i < row.filled => {
@@ -210,11 +193,9 @@ fn work_tab(c: &Ctx, u: &mut Ui) {
 }
 
 fn directive_choices() -> impl Iterator<Item = (sim::PondDirective, &'static str, Option<Icon>, String)> {
-    std::iter::once((sim::PondDirective::None, "No directive", None, "Keep assignments under your control".into()))
+    std::iter::once((sim::PondDirective::None, "Manual", None, "Keep assignments under your control".into()))
         .chain(sim::content::content().directives.iter().map(|row| {
-            let weights = sim::jobs::Job::by_priority().into_iter()
-                .map(|job| format!("{} x{}", job.name(), row.jobs[&job])).collect::<Vec<_>>().join(", ");
-            (sim::PondDirective::from_config(row), row.name.as_str(), row.good.map(good_icon).or(Some(Icon::Jobs)), weights)
+            (sim::PondDirective::from_config(row), row.name.as_str(), row.good.map(good_icon).or(Some(Icon::Jobs)), row.description.clone())
         }))
 }
 
@@ -222,7 +203,145 @@ fn pond_column(r: &mut Ui, label: impl Into<String>, width: f32, color: Color) {
     r.text(label.into(), 11.0, color).style(|n| { n.width = Val::Px(width); n.flex_shrink = 0.0; });
 }
 
+fn founding(c: &Ctx, u: &mut Ui, mut plan: super::Founding) {
+    let s = c.s;
+    let first = plan.first.and_then(|id| s.colony.beaver(id));
+    u.row(8.0, |r| {
+        let back = first.map(|_| super::Founding { first: None, ..plan });
+        r.small_button(Some(Icon::Back), Some("Back"), Some(HudAction::PlanFounding(back)), Tip::name("Go back"), Small::Idle);
+        r.bold(plan.restore.map_or_else(|| "Found a pond".into(), |id| format!("Resettle {}", sim::ponds::pond_name(s, id))), 15.0, INK);
+    });
+    let adults: Vec<_> = s.colony.beavers.iter().filter(|v| v.stage == Stage::Adult && v.lodge.is_some()
+        && s.ponds.expedition(v.id).is_none()).collect();
+    if let Some(a) = first {
+        u.bold(format!("Choose a partner for {}", a.name), 13.0, INK);
+        u.row(6.0, |r| {
+            r.text("Pack food", 12.0, INK);
+            for food in [0, 2, 4, 6, 8] {
+                let ready = food == 0 || sim::expedition::store(s, a.id, food).is_some();
+                r.small_button(None, Some(&food.to_string()), ready.then_some(HudAction::PlanFounding(Some(super::Founding { food, ..plan }))),
+                    Tip::name("Carry food from a local store").line("The family gathers at the store before leaving", ""),
+                    if food == plan.food { Small::On } else { Small::Idle });
+            }
+            if plan.food > 0 && sim::expedition::store(s, a.id, plan.food).is_none() {
+                r.text("Stock food or select a smaller load", 11.0, WARN);
+            }
+        });
+    } else {
+        u.text("Choose the first adult. Mates travel together. Unpaired adults can start a new family.", 12.0, INK);
+    }
+    u.text("Dependent young come along. The household leaves its jobs and gathers lodge materials at the new shore.", 11.0, MUTED);
+    u.rule();
+    let mut count = 0;
+    for &v in &adults {
+        if !first.map_or_else(|| adults.iter().any(|o| sim::expedition::pair(s, v.id, o.id)),
+            |a| sim::expedition::pair(s, a.id, v.id)) { continue; }
+        count += 1;
+        u.row(8.0, |r| {
+            let from = sim::ponds::pond_of_beaver(s, v.id);
+            pond_column(r, v.name.clone(), 105.0, INK);
+            pond_column(r, sim::ponds::pond_name(s, from), 135.0, WATER);
+            super::life::genetic_icons(r, v, 14.0);
+            let skill = top_skill(v).map_or_else(|| "Learning".into(), |(j, x)| format!("{} {:.0}%", j.name(), x * 100.0));
+            r.text(skill, 11.0, GOOD);
+            r.spacer();
+            let action = if let Some(a) = first {
+                let n = sim::expedition::members(s, a.id, v.id).len();
+                r.text(format!("{n} travellers"), 11.0, MUTED);
+                let cap = [a.id, v.id].into_iter().map(|id| sim::agents::load_cap(s, id, Good::food())).sum::<f32>();
+                (n <= sim::colony::LODGE_CAPACITY && plan.food as f32 <= cap && (plan.food == 0 || sim::expedition::store(s, a.id, plan.food).is_some()))
+                    .then_some(HudAction::ChooseShore(a.id, v.id, plan.food, plan.restore))
+            } else {
+                let label = v.mate.and_then(|id| s.colony.beaver(id)).map_or("Single", |m| m.name.as_str());
+                r.text(label, 11.0, MUTED);
+                plan.first = Some(v.id);
+                Some(HudAction::PlanFounding(Some(plan)))
+            };
+            let job = v.current_job.map_or("Free", |j| j.name());
+            let mut tip = Tip::name(v.name.clone()).line("Leaving job", job).line("Pond", sim::ponds::pond_name(s, from));
+            if let Some(role) = v.current_job {
+                let other = adults.iter().filter(|o| o.id != v.id && Some(o.id) != v.mate && Some(o.id) != plan.first
+                    && !sim::jobs::is_busy(s, o.id) && sim::ponds::pond_of_beaver(s, o.id) == from)
+                    .max_by(|a, b| a.skills[role].total_cmp(&b.skills[role]));
+                tip = tip.line("Free replacement", other.map_or("None", |o| o.name.as_str()));
+            }
+            r.small_button(Some(Icon::Walk), Some(if first.is_some() { "Choose shore" } else { "Select" }), action,
+                tip, Small::Idle);
+        });
+    }
+    if count == 0 { u.text("An expedition needs two eligible adults with a home.", 12.0, WARN); }
+}
+
+fn supply_panel(c: &Ctx, u: &mut Ui, pid: PondId, ponds: &[sim::ponds::PondInfo]) {
+    use sim::economy::{self, Mode, Policy};
+    let s = c.s;
+    let open = c.hud.pond_options == Some((pid, PondOptions::Supply));
+    u.row(6.0, |r| {
+        r.small_button(Some(Icon::Raft), Some(if open { "Close supply policies" } else { "Supply policies" }),
+            Some(HudAction::TogglePondOptions(pid, PondOptions::Supply)), Tip::name("Set reserves, imports and surplus destinations"),
+            if open { Small::On } else { Small::Idle });
+        r.small_button(None, Some("Trade ledger"), Some(HudAction::OpenRafts), Tip::name("Follow shipments and find route problems"), Small::Idle);
+    });
+    if !open { return; }
+    u.text("Share above a reserve. Import up to the reserve plus materials for the selected project.", 11.0, MUTED);
+    for good in Good::all() {
+        let p = economy::policy(s, pid, good);
+        let set = |policy| Some(HudAction::Cmd(sim::Command::SetSupply { pond: pid, good, policy }));
+        u.row(5.0, |r| {
+            r.icon(good_icon(good), 14.0, good_color(good));
+            pond_column(r, good.name(), 56.0, INK);
+            for (mode, label) in [(Mode::Retain, "Retain"), (Mode::Share, "Share"), (Mode::Import, "Import")] {
+                r.small_button(None, Some(label), set(if p.mode == mode { p } else { Policy { mode, reserve: p.reserve, priority: None } }),
+                    Tip::name(match mode { Mode::Retain => "Keep all supplies here", Mode::Share => "Offer surplus to connected ponds", Mode::Import => "Request missing stock" }),
+                    if p.mode == mode { Small::On } else { Small::Idle });
+            }
+            r.spacer();
+            for delta in [-10, -1, 0, 1, 10] {
+                if delta == 0 { r.bold(p.reserve.to_string(), 12.0, INK); continue; }
+                let reserve = p.reserve.saturating_add_signed(delta);
+                r.small_button(None, Some(&format!("{delta:+}")), set(Policy { reserve, ..p }), Tip::name("Change local reserve"), Small::Idle);
+            }
+        }).style(|n| n.flex_wrap = FlexWrap::Wrap);
+        if p.mode == Mode::Share {
+            u.row(4.0, |r| {
+                r.text("Serve first", 11.0, MUTED);
+                r.small_button(None, Some("Any"), set(Policy { priority: None, ..p }), Tip::name("Any connected pond"), if p.priority.is_none() { Small::On } else { Small::Idle });
+                for other in ponds.iter().filter(|o| o.settled && o.id != pid) {
+                    r.small_button(None, Some(&other.name), set(Policy { priority: Some(other.id), ..p }), Tip::name("Prefer this destination when it needs goods"),
+                        if p.priority == Some(other.id) { Small::On } else { Small::Idle });
+                }
+            }).style(|n| n.flex_wrap = FlexWrap::Wrap);
+        }
+        let target = economy::target(s, pid, good);
+        let coming = economy::incoming(s, pid, good);
+        if p.mode == Mode::Import {
+            let need = economy::shortfall(s, pid, good);
+            u.text(format!("Target {target:.1}  ·  Aboard {coming:.1}  ·  Still needed {need:.1}"), 11.0, if need > 0.0 { WARN } else { GOOD });
+        }
+    }
+    let project = economy::project(s, pid);
+    u.row(6.0, |r| {
+        r.bold("Project", 12.0, INK);
+        let set = |building| Some(HudAction::Cmd(sim::Command::SetPondProject { pond: pid, building }));
+        r.small_button(None, Some("None"), set(None), Tip::name("Request only reserves"), if project.is_none() { Small::On } else { Small::Idle });
+        for b in s.buildings.buildings.iter().filter(|b| economy::eligible_project(s, pid, b.id)) {
+            let name = format!("{} #{}", b.kind.name(), b.id.0);
+            r.small_button(Some(building_icon(b.kind)), Some(&name), set(Some(b.id)), Tip::name("Prioritize this project and include its missing materials in supply targets"),
+                if project == Some(b.id) { Small::On } else { Small::Idle });
+        }
+    }).style(|n| n.flex_wrap = FlexWrap::Wrap);
+    if let Some(id) = project {
+        let needs = Good::all().filter_map(|g| {
+            let n = economy::materials(s, id, g);
+            (n > 0.0).then(|| format!("{n:.1} {}", g.name()))
+        }).collect::<Vec<_>>();
+        let label = if needs.is_empty() { "Inspect project".into() } else { format!("Project needs {}", needs.join(" · ")) };
+        u.text(label, 11.0, ACCENT).action(HudAction::GoTo(NoticeAt::Building(id)));
+    }
+}
+
 fn ponds_tab(c: &Ctx, u: &mut Ui) {
+    if let Some(plan) = c.hud.founding { return founding(c, u, plan); }
     let s = c.s;
     let ponds = sim::ponds::list(s);
     if ponds.is_empty() {
@@ -234,16 +353,36 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
     }
 
     u.row(8.0, |r| {
-        r.small_button(Some(Icon::Pond), Some("Draw new pond district"), Some(HudAction::DrawDistrict(None)),
-            Tip::name("Separate a local economy").line("Drag around lodges and stores", "Families follow their lodge"), Small::Idle);
-        if s.ponds.districts.contains_key(&c.hud.selected_pond) {
-            r.small_button(Some(Icon::Area), Some("Redraw"), Some(HudAction::DrawDistrict(Some(c.hud.selected_pond))),
-                Tip::name("Move the boundary").line("Keep the name and founding family", ""), Small::Idle);
+        r.small_button(Some(Icon::Walk), Some("Found a pond"), Some(HudAction::PlanFounding(Some(super::Founding { food: 4, ..default() }))),
+            Tip::name("Choose a household and a shore"), Small::Idle);
+        r.small_button(Some(Icon::Area), Some(if c.hud.borders { "Hide borders" } else { "Show borders" }), Some(HudAction::Borders),
+            Tip::name("Nearest occupied lodge within working reach").line("Gold", "Selected pond"), if c.hud.borders { Small::On } else { Small::Idle });
+        if s.ponds.history.get(&c.hud.selected_pond).is_some_and(|h| h.founded.is_some() && !h.occupied) {
+            let plan = super::Founding { restore: Some(c.hud.selected_pond), food: 4, ..default() };
+            r.small_button(Some(Icon::Home), Some("Resettle"), Some(HudAction::PlanFounding(Some(plan))),
+                Tip::name("Return a family to this pond"), Small::Idle);
         }
     });
+    for (&id, e) in &s.ponds.expeditions {
+        use sim::expedition::Phase;
+        let phase = match e.phase {
+            Phase::Packing(_) => "Packing",
+            Phase::Travelling => "Travelling",
+            Phase::Building => "Building",
+        };
+        let names = e.members.iter().take(2).filter_map(|&id| s.colony.beaver(id).map(|v| v.name.as_str())).collect::<Vec<_>>();
+        u.row(8.0, |r| {
+            r.pebble(Icon::Focus, 11.0, HudAction::GoTo(NoticeAt::Building(id)), Peb::Idle).tip(Tip::name("See the shore"));
+            r.bold(names.join(" & "), 12.0, ACCENT);
+            r.text(format!("{phase} · {} travellers · {:.1} food", e.members.len(), e.food), 11.0, INK);
+            r.spacer();
+            r.small_button(Some(Icon::Back), Some("Recall"), Some(HudAction::Cmd(sim::Command::RecallExpedition { lodge: id })),
+                Tip::name("Return home and abandon construction"), Small::Idle);
+        });
+    }
     let choices: Vec<_> = directive_choices().collect();
     u.row(8.0, |r| {
-        for (label, width) in [("Pond", 170.0), ("Pop / Cap", 100.0), ("Leader", 145.0), ("Directive", 125.0)] {
+        for (label, width) in [("Pond", 170.0), ("Pop / Cap", 100.0), ("Leader", 145.0), ("Objective", 125.0)] {
             pond_column(r, label, width, MUTED);
         }
     }).style(|n| n.padding = UiRect::axes(Val::Px(6.0), Val::Px(2.0)));
@@ -328,6 +467,8 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
         }).tip(super::panels::pond_good_tip(s, pid, g));
     }
 
+    if pond.settled { supply_panel(c, u, pid, &ponds); }
+    let orders = s.ponds.orders.get(&pid);
     let linked: Vec<sim::ponds::PondId> = {
         let mut v: Vec<_> = sim::raft_landing::connected_routes(s).into_iter()
             .filter_map(|r| if r.from_pond == pid { Some(r.to_pond) } else if r.to_pond == pid { Some(r.from_pond) } else { None })
@@ -347,7 +488,6 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
                 r.text(format!("Rafts: {}", names.join(", ")), 11.0, INK);
             }
             r.spacer();
-            r.small_button(Some(Icon::Raft), Some("Routes"), Some(HudAction::OpenRafts), Tip::name("Open Rafts ledger"), Small::Idle);
         });
     }
 
@@ -356,11 +496,11 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
     let show_directives = c.hud.pond_options == Some((pid, PondOptions::Directive));
     let show_leaders = c.hud.pond_options == Some((pid, PondOptions::Leader));
     u.row(6.0, |r| {
-        pond_column(r, "Directive", 125.0, MUTED);
-        r.text(choices.iter().find(|(d, _, _, _)| *d == dir).map_or("No directive", |(_, label, _, _)| *label), 12.0, INK);
+        pond_column(r, "Objective", 125.0, MUTED);
+        r.text(choices.iter().find(|(d, _, _, _)| *d == dir).map_or("Manual", |(_, label, _, _)| *label), 12.0, INK);
         r.spacer();
-        r.small_button(None, Some(if show_directives { "Close" } else { "Change directive" }),
-            Some(HudAction::TogglePondOptions(pid, PondOptions::Directive)), Tip::name("Choose a pond directive"),
+        r.small_button(None, Some(if show_directives { "Close" } else { "Change objective" }),
+            Some(HudAction::TogglePondOptions(pid, PondOptions::Directive)), Tip::name("Choose a pond objective"),
             if show_directives { Small::On } else { Small::Idle });
     });
     if show_directives {
@@ -376,20 +516,25 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
     }
 
     if active && show_directives {
-        u.row(8.0, |r| {
-            pond_column(r, "Role", 125.0, MUTED);
-            pond_column(r, "Assigned", 100.0, MUTED);
-            pond_column(r, "Target", 85.0, MUTED);
+        let housing = orders.is_some_and(|o| o.housing);
+        let storage = orders.is_some_and(|o| o.storage);
+        u.row(6.0, |r| {
+            r.text("Allow local construction", 11.0, MUTED);
+            for (label, on, h, t) in [("Homes", housing, !housing, storage), ("Stores", storage, housing, !storage)] {
+                r.small_button(None, Some(label), Some(HudAction::Cmd(sim::Command::SetRoutine { pond: pid, housing: h, storage: t })),
+                    Tip::name("Allow a leader to order local sites with ordinary costs"), if on { Small::On } else { Small::Idle });
+            }
         });
-        for job in sim::jobs::staffing_plan(s, pid).into_iter().filter(|job| job.target > 0 || job.current > 0) {
-            u.row(8.0, |r| {
-                r.row(5.0, |x| {
-                    x.icon(job_icon(job.role), 13.0, MUTED);
-                    x.text(job.role.name(), 11.0, INK);
-                }).style(|n| n.width = Val::Px(125.0));
-                pond_column(r, job.current.to_string(), 100.0, INK);
-                pond_column(r, job.target.to_string(), 85.0, MUTED);
-            }).tip(Tip::name(job.role.name()).line("Weight", job.weight.to_string()));
+        u.text("Direct assignments and queues take precedence. Choose a project in Supply policies.", 11.0, MUTED);
+        for need in sim::jobs::priorities(s, pid) {
+            u.row(6.0, |r| {
+                r.icon(job_icon(need.role), 13.0, MUTED);
+                pond_column(r, need.role.name(), 95.0, INK);
+                pond_column(r, need.reason, 150.0, WATER);
+                let workers = s.colony.beavers.iter().filter(|b| s.ponds.beaver_pond_of(b.id) == pid && sim::jobs::role_of(s, b.id) == Some(need.role))
+                    .map(|b| b.name.as_str()).collect::<Vec<_>>();
+                r.text(if workers.is_empty() { "Unstaffed".into() } else { workers.join(", ") }, 11.0, if workers.is_empty() { WARN } else { INK });
+            });
         }
     }
     u.rule();
@@ -402,53 +547,41 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
             Some(HudAction::TogglePondOptions(pid, PondOptions::Leader)), Tip::name("Choose a pond leader"),
             if show_leaders { Small::On } else { Small::Idle });
     });
+    let successor = orders.and_then(|o| o.successor);
+    if let Some(id) = successor && let Some(v) = s.colony.beaver(id) {
+        let days = orders.and_then(|o| o.lessons.get(&id)).copied().unwrap_or_default();
+        u.text(format!("Successor · {}  ·  {days:.1} days learning beside the leader", v.name), 11.0, WATER);
+    }
+    let record = |id| HudAction::Overlay(Some(Overlay::Ledger(LedgerView::beaver(id))));
+    if let Some(&(day, from, to)) = orders.and_then(|o| o.succession.last()) {
+        u.row(4.0, |r| {
+            r.text(format!("Day {day} ·"), 11.0, MUTED);
+            r.text(super::kin::name_of(s, from), 11.0, WATER).action(record(from));
+            r.text("passed leadership to", 11.0, MUTED);
+            r.text(super::kin::name_of(s, to), 11.0, WATER).action(record(to));
+        }).style(|n| n.flex_wrap = FlexWrap::Wrap);
+    }
+    if let Some((day, who, to, g)) = orders.and_then(|o| o.first_delivery) {
+        let name = super::kin::name_of(s, who);
+        u.text(format!("Day {day} · {name} first delivered {} to {}", g.name(), sim::ponds::pond_name(s, to)), 11.0, WATER).action(record(who));
+    }
     if !show_leaders { return; }
-    let mut adults: Vec<&sim::colony::Beaver> = s.colony.beavers.iter()
-        .filter(|b| b.stage == Stage::Adult && sim::ponds::pond_of_beaver(s, b.id) == pid).collect();
-    if !adults.is_empty() {
-        adults.sort_by(|a, b| {
-            let la = pond.leader == Some(a.id);
-            let lb = pond.leader == Some(b.id);
-            let sa = aura_score(sim::traits::leader_aura(a));
-            let sb = aura_score(sim::traits::leader_aura(b));
-            let ta = a.epithets.iter().map(|e| e.tier()).max().unwrap_or(0);
-            let tb = b.epithets.iter().map(|e| e.tier()).max().unwrap_or(0);
-            lb.cmp(&la).then(sb.total_cmp(&sa)).then(tb.cmp(&ta)).then(a.name.cmp(&b.name)).then(a.id.cmp(&b.id))
-        });
-        u.row(6.0, |r| {
-            r.text("Beaver", 11.0, MUTED).style(|n| n.width = Val::Px(170.0));
-            r.text("Traits", 11.0, MUTED).style(|n| n.width = Val::Px(150.0));
-            r.text("Pond aura", 11.0, MUTED).style(|n| n.flex_grow = 1.0);
-            r.text(format!("{} adults", adults.len()), 11.0, MUTED);
-        });
-        u.rule();
-        u.col(3.0, |rows| {
-            for (idx, a) in adults.into_iter().enumerate() {
-                let is_l = pond.leader == Some(a.id);
-                let aura = sim::traits::leader_aura(a);
-                let aura_txt = aura_summary(aura);
-                let has_aura = aura_score(aura) > 0.001;
-                let row = rows.row(6.0, |r| {
-                    r.node(Node { width: Val::Px(170.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(4.0) }, |x| {
-                        x.bold(full_name(s, a.id, &a.name), 11.0, if is_l { ACCENT } else { INK });
-                    }).action(HudAction::GoTo(NoticeAt::Beaver(a.id))).tip(Tip::name(full_name(s, a.id, &a.name)).line("Age", span(a.age_days as f64)).line("Click", "Select and locate"));
-                    r.node(Node { width: Val::Px(150.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(5.0) }, |x| {
-                        let g = super::life::genetic_icons(x, a, 13.0);
-                        let e = super::life::epithet_icons(x, a, 13.0);
-                        if !g && !e { x.text("—", 10.0, MUTED); }
-                    });
-                    r.node(Node { flex_grow: 1.0, min_width: Val::Px(0.0), overflow: Overflow::clip(), ..row_node(3.0) }, |x| {
-                        x.text(aura_txt.clone(), 10.0, if has_aura { GOOD } else { MUTED });
-                    }).tip(Tip::name("Pond aura").line(aura_txt, ""));
-                    if is_l {
-                        r.bold("Leader", 11.0, ACCENT);
-                    } else {
-                        r.small_button(None, Some("Appoint"), Some(HudAction::Cmd(sim::Command::SetPondLeader { pond: pid, beaver: Some(a.id) })), Tip::name(format!("Appoint {}", a.name)), Small::Idle);
-                    }
-                });
-                row.style(|n| { n.padding = UiRect::axes(Val::Px(4.0), Val::Px(3.0)); n.border_radius = BorderRadius::all(Val::Px(4.0)); });
-                if is_l { row.bg(Color::srgba(0.91, 0.52, 0.23, 0.14)); }
-                else if idx % 2 == 1 { row.bg(Color::srgba(1.0, 1.0, 1.0, 0.03)); }
+    u.text("Name a successor. Give both adults the same job nearby to pass on the leader’s skill.", 11.0, MUTED);
+    for a in s.colony.beavers.iter().filter(|b| sim::ponds::can_lead(s, pid, b.id)) {
+        u.row(5.0, |r| {
+            let skill = top_skill(a).map_or_else(|| "Learning".into(), |(j, x)| format!("{} {:.0}%", j.name(), x * 100.0));
+            pond_column(r, a.name.clone(), 110.0, INK);
+            pond_column(r, skill, 110.0, GOOD);
+            r.text(a.current_job.map_or("Idle", |j| j.name()), 11.0, MUTED);
+            r.spacer();
+            if pond.leader == Some(a.id) { r.bold("Leader", 11.0, ACCENT); }
+            else {
+                let on = successor == Some(a.id);
+                r.small_button(None, Some(if on { "Clear successor" } else { "Successor" }),
+                    Some(HudAction::Cmd(sim::Command::SetSuccessor { pond: pid, beaver: (!on).then_some(a.id) })),
+                    Tip::name("Take over if the leader leaves or dies"), if on { Small::On } else { Small::Idle });
+                r.small_button(None, Some("Appoint"), Some(HudAction::Cmd(sim::Command::SetPondLeader { pond: pid, beaver: Some(a.id) })),
+                    Tip::name(format!("Appoint {} now", a.name)), Small::Idle);
             }
         });
     }
@@ -593,7 +726,7 @@ fn family_block(c: &Ctx, u: &mut Ui, f: &sim::colony::Family, empty: &[(Building
     u.rule();
 }
 
-fn best_pair_lodge(s: &sim::SimState, a: sim::colony::BeaverId, b: sim::colony::BeaverId) -> Option<BuildingId> {
+pub(crate) fn best_pair_lodge(s: &sim::SimState, a: sim::colony::BeaverId, b: sim::colony::BeaverId) -> Option<BuildingId> {
     for id in [a, b] {
         if let Some(lid) = s.colony.beaver(id).and_then(|x| x.lodge) {
             let ready = s.buildings.building(lid).is_some_and(|l| l.is_home_ready());
@@ -618,7 +751,7 @@ fn best_pair_lodge(s: &sim::SimState, a: sim::colony::BeaverId, b: sim::colony::
         .map(|l| l.id)
 }
 
-fn top_skill(b: &sim::colony::Beaver) -> Option<(sim::colony::Job, f32)> {
+pub(crate) fn top_skill(b: &sim::colony::Beaver) -> Option<(sim::colony::Job, f32)> {
     sim::colony::Job::all().map(|j| (j, b.skills[j])).max_by(|a, b| a.1.total_cmp(&b.1)).filter(|x| x.1 >= 0.05)
 }
 

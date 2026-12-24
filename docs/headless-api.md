@@ -30,13 +30,27 @@ Send one JSON object per line on standard input. Read one JSON response per line
 
 Canal planning and placement require a finished dam, lodge and store. The starting ground stockpile qualifies. All excavation shapes use the same work per 0.25 m visit for construction and upkeep. The preview is labour time and excludes travel and material deliveries.
 
-After the first pond forms, use the following command to create a separate district. Set `pond` to the ID of a drawn district to replace its rectangle. Both corners are inclusive. Inspect returns the district bounds and founder with each pond.
+Found a pond with a mated pair or two eligible adults. Use the top-left cell of a lodge footprint at an explored shore. Food is set aside in one store in the first adult's pond at departure order. The household collects it there before travelling. Set `restore` to an abandoned pond ID to resettle it. Inspect shows the founding lodge and founder. Transport lists expeditions by lodge ID.
 
 ```json
-{"op":"command","command":{"DrawDistrict":{"pond":null,"area":{"min":[205,226],"max":[219,235]}}}}
+{"op":"command","command":{"FoundPond":{"a":1,"b":2,"pos":[205,226],"food":4,"restore":null}}}
+{"op":"command","command":{"RecallExpedition":{"lodge":17}}}
+{"op":"command","command":{"TransferBuilding":{"building":8,"pond":17}}}
 ```
 
-Format 37 stores player-drawn boundaries after the continuation state. Existing pond identities load without requiring new drawings. Older builds cannot open new saves.
+Each settled pond can retain goods, share surplus above a reserve, or seek imports up to a reserve. Set a preferred destination only for Share. A selected local project adds its missing materials to the target. Clear the project or the successor with null. Housing and storage permissions apply when the pond has a management objective.
+
+```json
+{"op":"command","command":{"SetSupply":{"pond":1,"good":"Food","policy":{"mode":"Share","reserve":25,"priority":8}}}}
+{"op":"command","command":{"SetSupply":{"pond":8,"good":"Food","policy":{"mode":"Import","reserve":15,"priority":null}}}}
+{"op":"command","command":{"SetPondProject":{"pond":8,"building":20}}}
+{"op":"command","command":{"SetRoutine":{"pond":8,"housing":true,"storage":false}}}
+{"op":"command","command":{"SetSuccessor":{"pond":8,"beaver":24}}}
+```
+
+Pond inspection includes orders, leadership history, lesson days, cumulative deliveries and the current project. Transport inspection lists allocations in `shipments`. Each allocation gives landing IDs, the good, amount allocated, amount ready to load and priority. Cargo already aboard is separate. Only unloading changes pond ownership.
+
+Format 40 adds pond orders to the founding lodges, history and active journeys stored in format 39. Older saves start with local retention and no routine construction permissions. Loading formats 37 and 38 replaces drawn borders with occupied lodge reach and discards preparation orders.
 
 For example, after finding a legal stockpile position:
 
@@ -79,8 +93,6 @@ Build `cargo build -p env --example routing_reference --release --locked` for co
 
 Momentum smoothing now scales with the fraction of a CFL step actually taken. A shortened step no longer applies a full step's smoothing. The full-CFL coefficient is unchanged. The surface-water driver still uses the existing short hydraulic budget: the investigated implicit replacement did not pass accuracy and large-grid performance gates and is not part of the game build.
 
-## Settlement preparation and earthworks
+## Settlement history and earthworks
 
-Send {"op":"command","command":{"PreparePond":{"store":8,"on":true}}} for an existing food store. A staffed haul mound brings food from stores in the same district. The transfer order stops at a change of ownership. Use false to cancel. Transport lists provisions and store inventories.
-
-Area and canal plans report materials.mud and materials.pebbles recovered and materials.fill required. These are estimates based on current strata. Inspect lists history per pond with the founding day, restorations, construction visits by family and inter-pond food delivered by raft. Format 38 saves both preparation and history.
+Area and canal plans report materials.mud and materials.pebbles recovered and materials.fill required. These are estimates based on current strata. Inspect lists history per pond with the founding day, restorations, construction visits by family and inter-pond food delivered by raft.

@@ -303,6 +303,7 @@ pub fn check_line(sim: &SimState, cells: &[Cell]) -> Result<(), String> {
     let mut seen = HashSet::new();
     let conn = cells.windows(2).all(|w| w[0].0.abs_diff(w[1].0).max(w[0].1.abs_diff(w[1].1)) == 1);
     if !cells.iter().all(|c| seen.insert(*c)) || !conn { return Err("the line must be one unbroken run of cells".into()); }
+    crate::ponds::check_reach(sim, cells.iter().copied())?;
     for &c in cells { check_cell_open(sim, c, None, false)?; }
     if !line_crosses_water(sim, cells) { return Err("a dam must cross water".into()); }
     Ok(())
@@ -400,6 +401,7 @@ pub fn plan_extend_to(sim: &SimState, id: BuildingId, drawn: &[Cell]) -> Result<
 }
 
 pub fn apply_plan(sim: &mut SimState, id: BuildingId, plan: Plan) -> Result<(), SimError> {
+    crate::ponds::check_reach(sim, plan.cells.iter().map(|c| c.cell)).map_err(invalid)?;
     let d = dam_mut(sim, id)?;
     (d.cells, d.rows, d.pond_day) = (plan.cells, plan.rows, f64::NEG_INFINITY);
     let tops: Vec<(Cell, f32)> = d.cells.iter().filter(|c| c.row == 0).map(|c| (c.cell, c.target)).collect();

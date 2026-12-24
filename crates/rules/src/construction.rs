@@ -25,6 +25,15 @@ impl SimState {
     }
 
     pub fn check_site(&self, kind: buildings::BuildingKind, pos: water::Cell) -> Result<(), buildings::BuildError> {
+        self.check_ground_site(kind, pos)?;
+        let (w, h) = kind.spec().footprint;
+        if self.ponds.established() && self.ponds.cell_pond((pos.0 + w / 2, pos.1 + h / 2)) == crate::ponds::PondId::NONE {
+            return Err(buildings::BuildError::OutOfReach);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_ground_site(&self, kind: buildings::BuildingKind, pos: water::Cell) -> Result<(), buildings::BuildError> {
         use buildings::BuildError;
         self.unlocked(kind)?;
         let cells = buildings::Buildings::footprint(kind, pos);
@@ -50,6 +59,10 @@ impl SimState {
             crate::content::Placement::Site => {}
         }
         self.check_site(kind, pos).map_err(|e| SimError::InvalidCommand(e.to_string()))?;
+        self.place_ground_site(kind, pos)
+    }
+
+    pub(crate) fn place_ground_site(&mut self, kind: buildings::BuildingKind, pos: water::Cell) -> Result<buildings::BuildingId, SimError> {
         let terrain = buildings::Terrain { depth: &self.water.depth };
         let id = self
             .buildings
@@ -135,6 +148,9 @@ impl SimState {
     }
 
     fn remove_complete(&mut self, id: buildings::BuildingId, kind: buildings::BuildingKind, pos: crate::water::Cell, wrecked: bool) {
+        let packing = self.ponds.expeditions.iter().filter_map(|(&home, e)|
+            (e.phase == crate::expedition::Phase::Packing(id)).then_some(home)).collect::<Vec<_>>();
+        for home in packing { let _ = crate::expedition::recall(self, home); }
         let (w, h) = kind.spec().footprint;
         let spot = (pos.0 + w / 2, pos.1 + h / 2);
         for g in buildings::Good::all() {
@@ -148,7 +164,6 @@ impl SimState {
         self.work.places.retain(|p| p.building != id);
         self.work.balanced.remove(&id);
         self.work.fills.remove(&id);
-        self.ponds.provisions.remove(&id);
         self.maintenance.mending.remove(&id);
         self.buildings.buildings.retain(|b| b.id != id);
         crate::gates::sync(self);
@@ -159,7 +174,7 @@ impl SimState {
             for b in self.colony.beavers.iter_mut().filter(|b| b.lodge == Some(id)) {
                 b.lodge = None;
             }
-            self.colony.house_homeless(&self.buildings.buildings);
+            self.colony.house_homeless(&self.buildings.buildings, &self.ponds);
         }
         if wrecked {
             self.buildings.wrecked.insert(id);

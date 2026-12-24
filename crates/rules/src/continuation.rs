@@ -26,7 +26,7 @@ impl SimState {
             agents: (self.agents.ages.clone(), self.agents.courting.clone(), self.agents.paired_upto, self.agents.fleeing.clone()),
             sight: self.agents.by_id.values().map(|a| (a.id, a.sight)).collect(),
             holed_up: self.colony.holed_up,
-            beavers: self.colony.beavers.iter().map(|b| (b.id, b.in_lodge, b.pond_aura, b.pond_crowd)).collect(),
+            beavers: self.colony.beavers.iter().map(|b| (b.id, b.in_lodge, crate::traits::Modifier::ZERO, b.pond_crowd)).collect(),
             predators: (self.predators.alarms.clone(), self.predators.given_up.clone(), self.predators.in_sight, self.predators.safety.clone()),
             sightings: self.predators.wolves.iter().map(|w| (w.id, w.seen, w.last_seen)).collect(),
             wildlife_food: self.wildlife.food.clone(), ponds: self.ponds.continuation(), nav: self.nav.continuation(),
@@ -40,8 +40,8 @@ impl SimState {
         (self.agents.ages, self.agents.courting, self.agents.paired_upto, self.agents.fleeing) = c.agents;
         for (id, sight) in c.sight { if let Some(a) = self.agents.by_id.get_mut(&id) { a.sight = sight; } }
         self.colony.holed_up = c.holed_up;
-        for (id, inside, aura, crowd) in c.beavers {
-            if let Some(b) = self.colony.beavers.iter_mut().find(|b| b.id == id) { (b.in_lodge, b.pond_aura, b.pond_crowd) = (inside, aura, crowd); }
+        for (id, inside, _, crowd) in c.beavers {
+            if let Some(b) = self.colony.beavers.iter_mut().find(|b| b.id == id) { (b.in_lodge, b.pond_crowd) = (inside, crowd); }
         }
         (self.predators.alarms, self.predators.given_up, self.predators.in_sight, self.predators.safety) = c.predators;
         for (id, seen, last) in c.sightings {

@@ -22,10 +22,12 @@ mod water_legend;
 mod welcome;
 pub(crate) mod words;
 mod works;
+pub(crate) use works::opening_fits;
+pub(crate) use colony::{best_pair_lodge, top_skill};
 mod world;
 
 pub(crate) use ui::{font, ACCENT, BAD, BARK, FAINT, GOOD, INK, MUTED, PANEL, WARN, WATER};
-pub(crate) use world::Hover;
+pub(crate) use world::{Hover, pick};
 pub use crate::build_logic::LinePlan;
 
 use actions::{button_actions, commit_line, undo_last};
@@ -65,7 +67,14 @@ const UI_FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/FiraSans-Bold.ttf");
 const SETTLE_AFTER_S: f32 = 0.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Tool { #[default] None, District(Option<sim::ponds::PondId>), Place(BuildingKind), Opening(BuildingId, Opening), Field(sim::fields::Species) }
+pub struct Founding {
+    pub restore: Option<sim::ponds::PondId>,
+    pub first: Option<BeaverId>,
+    pub food: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tool { #[default] None, Found(BeaverId, BeaverId, u8, Option<sim::ponds::PondId>), Place(BuildingKind), Opening(BuildingId, Opening), Field(sim::fields::Species) }
 
 impl Tool {
     pub fn of(kind: BuildingKind) -> Tool { Tool::Place(kind) }
@@ -130,7 +139,7 @@ impl LedgerView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlay { Colony(ColonyTab), Ledger(LedgerView), FieldPicker }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PondOptions { Directive, Leader }
+pub enum PondOptions { Directive, Leader, Supply }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Msg { pub icon: Option<(Icon, Color)>, pub icon2: Option<(Icon, Color)>, pub text: String }
 
@@ -149,6 +158,8 @@ pub struct HudState {
     pub snooze_instance: u64,
     pub build_cat: Option<sim::content::BuildCategory>,
     pub tool: Tool,
+    pub founding: Option<Founding>,
+    pub borders: bool,
     pub drag_from: Option<Cell>,
     pub grab: Option<(BuildingId, Cell)>,
     pub corners: Vec<Cell>,
@@ -302,7 +313,9 @@ pub enum HudAction {
     ExileBeaver(BeaverId),
     BeaverFilter(BeaverFilter),
     LedgerPond(Option<sim::ponds::PondId>),
-    DrawDistrict(Option<sim::ponds::PondId>),
+    PlanFounding(Option<Founding>),
+    ChooseShore(BeaverId, BeaverId, u8, Option<sim::ponds::PondId>),
+    Borders,
     ToggleEmptyLodges,
     WorksTab(WorksTab),
     LodgeTab(LodgeTab),
@@ -310,6 +323,7 @@ pub enum HudAction {
     ManagePond(sim::ponds::PondId),
     OpenWorks(BuildingId),
     OpenRafts,
+    OpenSupply(sim::ponds::PondId),
     StartField(sim::fields::Species),
     RemoveField(sim::fields::FieldId),
 }
@@ -321,13 +335,43 @@ pub fn reset_for_new_game(world: &mut World) {
     if let Some(mut s) = world.get_resource_mut::<Selection>() { *s = Selection::None; }
 }
 
+#[cfg(test)]
+pub(crate) fn test_settlements(s: &mut sim::SimState) {
+    for y in [5, 24] {
+        let home = loop {
+            let id = BuildingId(s.buildings.fresh_id());
+            if s.buildings.building(id).is_none() { break id; }
+        };
+        s.buildings.buildings.push(sim::buildings::Building::new(home, BuildingKind::home(), (12, y), sim::buildings::Status::Complete));
+        let f = s.colony.spawn_founders(&[(12, y)]);
+        for v in s.colony.beavers.iter_mut().filter(|v| v.family == f) { v.lodge = Some(home); }
+        sim::ponds::establish(s, home, None);
+    }
+    sim::ponds::step(s);
+    sim::raft_landing::step(s);
+}
+
+#[cfg(test)]
+pub(crate) fn pond_button(s: &sim::SimState, pid: sim::ponds::PondId, panel: PondOptions, action: &HudAction) -> bool {
+    fn present(nodes: &[ui::VNode], a: &HudAction) -> bool {
+        nodes.iter().any(|n| n.action.as_ref() == Some(a) || present(&n.children, a))
+    }
+    let hud = HudState { selected_pond: pid, pond_options: Some((pid, panel)), ..default() };
+    let ctx = panels::Ctx {
+        s, hud: &hud, clock: &SimClock::default(), sel: Selection::None, lens: MapLens::World, active_lens: MapLens::World,
+        hover: None, works_cell: None, problems: &[], minimap: None, portrait: None, view_cell: (0., 0.),
+        cursor: None, journal: &[], now: 0., welcome: false,
+    };
+    present(&colony::screen(&ctx, ColonyTab::Ponds), action)
+}
+
 #[test]
 fn selection_tracks_until_placement() {
     let mut hud = HudState::default();
     let mut sel = Selection::None;
     hud.select(&mut sel, Selection::Beaver(BeaverId(7)));
     assert_eq!(hud.follow, Some(BeaverId(7)));
-    hud.set_tool(Tool::District(None));
+    hud.set_tool(Tool::Found(BeaverId(7), BeaverId(8), 0, None));
     assert_eq!(hud.follow, None);
 }
 
@@ -360,9 +404,6 @@ impl HudState {
         self.set_tool(next);
         if next != Tool::None { self.build_cat = kind.category(); }
         self.select(sel, Selection::None);
-    }
-    fn district_area(&self, c: Cell) -> Option<sim::work::Area> {
-        self.drag_from.map(|a| sim::work::Area { min: (a.0.min(c.0), a.1.min(c.1)), max: (a.0.max(c.0), a.1.max(c.1)) })
     }
     fn finish_placement(&mut self) { self.set_tool(Tool::None); }
     pub fn colony(&self) -> Option<ColonyTab> { match self.overlay { Some(Overlay::Colony(t)) => Some(t), _ => None } }
@@ -417,6 +458,7 @@ impl HudState {
     pub(crate) fn set_overlay(&mut self, o: Option<Overlay>) {
         self.pond_options = None;
         self.migrate_lodge = None;
+        self.founding = None;
         match o {
             Some(Overlay::Ledger(next)) => {
                 if next.detail.is_none() {

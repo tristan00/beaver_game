@@ -434,9 +434,7 @@ pub(super) fn genetic_icon(t: sim::traits::GeneticTrait) -> (Icon, Color) {
 
 pub(super) fn genetic_tip(t: sim::traits::GeneticTrait) -> Tip {
     let (icon, col) = genetic_icon(t);
-    let mut tip = Tip::titled(Some((icon, col)), t.name()).line("Personal", t.summary());
-    if t.leader_summary() != "None" { tip = tip.line("As pond leader", t.leader_summary()); }
-    tip
+    Tip::titled(Some((icon, col)), t.name()).line("Personal", t.summary())
 }
 
 pub(super) fn epithet_icon(k: sim::traits::EpithetKind) -> Icon {
@@ -500,7 +498,6 @@ pub(super) fn epithet_tip(e: &sim::traits::Epithet) -> Tip {
     Tip::titled(Some((epithet_icon(e.kind), col)), e.word.as_str())
         .line("Earned by", sp.earned_by)
         .line("Personal", sp.summary)
-        .line("As pond leader", sp.leader_summary)
 }
 
 pub(super) fn genetic_icons(u: &mut Ui, b: &Beaver, size: f32) -> bool {

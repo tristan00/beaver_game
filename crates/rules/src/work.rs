@@ -219,7 +219,7 @@ impl Work {
         Ok(())
     }
     fn balance_from_the_start(&mut self, b: BuildingId, kind: BuildingKind) {
-        if kind.balances() || kind.balances_rafts() {
+        if kind.balances() {
             self.balanced.insert(b);
         }
     }
@@ -332,7 +332,7 @@ pub fn orders(sim: &SimState, site: BuildingId, ag: &Agent, upkeep: bool) -> Vec
             if let Some(c) = crate::dams::gate_job(sim, site, &crate::dams::gates_claimed(sim, site, ag.id)) {
                 out.push(Order::Work { cell: Some(c), kind: WorkKind::Gate });
             }
-            for g in bd.gates() {
+            for g in bd.gates().iter().filter(|g| crate::agents::work_cell_in_range(sim, ag.id, site, g.cell)) {
                 out.push(Order::Supply(Spot::cell(site, g.cell)));
             }
         }
@@ -352,7 +352,7 @@ pub fn orders(sim: &SimState, site: BuildingId, ag: &Agent, upkeep: bool) -> Vec
             out.push(Order::Work { cell: Some(c), kind: WorkKind::Gate });
         }
         if !upkeep {
-            for g in bd.gates() {
+            for g in bd.gates().iter().filter(|g| crate::agents::work_cell_in_range(sim, ag.id, site, g.cell)) {
                 out.push(Order::Supply(Spot::cell(site, g.cell)));
             }
         }
@@ -382,6 +382,10 @@ pub fn orders(sim: &SimState, site: BuildingId, ag: &Agent, upkeep: bool) -> Vec
 }
 
 pub fn validate_work(sim: &SimState, ag: &mut Agent, on_site: bool, is_mend: bool, site: BuildingId, cell: Option<Cell>, kind: WorkKind, upkeep: bool) -> bool {
+    if cell.is_some_and(|c| !crate::agents::work_cell_in_range(sim, ag.id, site, c)) {
+        crate::agents::abandon(ag);
+        return false;
+    }
     match kind {
         WorkKind::Mend => {
             if !is_mend

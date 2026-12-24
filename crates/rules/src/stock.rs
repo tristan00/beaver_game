@@ -34,8 +34,9 @@ pub fn open_store(sim: &SimState, b: &Building) -> bool {
 
 fn accessible(sim: &SimState, pond: PondId, targets: &[Cell]) -> bool {
     let mut has_anchor = false;
-    for b in sim.colony.beavers.iter().filter(|b| crate::ponds::pond_of_beaver(sim, b.id) == pond) {
+    for b in sim.colony.beavers.iter().filter(|b| crate::ponds::pond_of_beaver(sim, b.id) == pond && !sim.ponds.away(b.id)) {
         let lodge = crate::agents::lodge_anchor(sim, b.id);
+        if lodge.is_none() && sim.ponds.established() { continue; }
         let Some(anchor) = lodge.or_else(|| sim.agents.get(b.id).map(|a| a.cell)) else { continue };
         has_anchor = true;
         let range2 = crate::colony::LODGE_RADIUS.pow(2);
@@ -44,7 +45,7 @@ fn accessible(sim: &SimState, pond: PondId, targets: &[Cell]) -> bool {
             return true;
         }
     }
-    !has_anchor
+    !has_anchor && !sim.ponds.established()
 }
 
 pub fn store_accessible(sim: &SimState, b: &Building) -> bool {
@@ -71,9 +72,6 @@ pub fn food_access(sim: &SimState) -> FoodAccess {
         {
             access.stores.entry(pond_of_building(sim, b.id)).or_default().push(b.id);
         }
-    }
-    for stores in access.stores.values_mut() {
-        stores.sort_by_key(|id| sim.ponds.provisions.contains(id));
     }
     access.piles = sim.work.piles.items.iter()
         .filter(|p| p.good == food && pile_open(sim, sim.ponds.pile_pond(p), p)).map(|p| p.id).collect();
@@ -131,11 +129,6 @@ fn in_flight(sim: &SimState) -> Vec<(BuildingId, BuildingId, Good, f32)> {
                 out.push((*from, *to, *good, cap(*good).min(sim.buildings.stores.stock_of(*from, *good)).min(sim.buildings.store_space(*to, *good))));
             }
             (Task::Move { to: Dest::Store(to), haul: true, .. }, Some(l)) => out.push((BuildingId(0), *to, l.good, l.amount)),
-            (Task::Raft { from, to, good, leg, .. }, None) if *leg <= 2 => {
-                let amt = (crate::raft_landing::RAFT_LOADS * cap(*good))
-                    .min(raft_cargo_limit(sim, *from, *to, *good));
-                out.push((*from, *to, *good, amt));
-            }
             (Task::Raft { to, leg, .. }, Some(l)) if *leg <= 4 => out.push((BuildingId(0), *to, l.good, l.amount)),
             _ => {}
         }
@@ -151,37 +144,22 @@ fn leaving_of(moving: &[(BuildingId, BuildingId, Good, f32)], id: BuildingId, g:
     moving.iter().filter(|m| m.0 == id && m.2 == g).map(|m| m.3).sum()
 }
 
-pub const PROVISIONS: f32 = 20.0;
-
-pub fn transferable(sim: &SimState, from: BuildingId, to: BuildingId, good: Good) -> f32 {
-    let reserve = if good == Good::food() && sim.ponds.provisions.contains(&to) { 5.0 } else { 0.0 };
-    (sim.buildings.stores.stock_of(from, good) - reserve).max(0.0)
-}
-
-pub fn provision_room(sim: &SimState, to: BuildingId, good: Good) -> f32 {
-    let room = sim.buildings.store_space(to, good);
-    if sim.ponds.provisions.contains(&to) {
-        if good != Good::food() { return room; }
-        room.min((PROVISIONS - sim.buildings.stores.stock_of(to, good)).max(0.0))
-    } else { room }
-}
-
 pub fn fill_move(sim: &SimState, pond: PondId, allow: impl Fn(BuildingId, BuildingId) -> bool) -> Option<(BuildingId, BuildingId, Good)> {
-    if sim.work.fills.is_empty() && sim.ponds.provisions.is_empty() {
+    if sim.work.fills.is_empty() {
         return None;
     }
     let moving = in_flight(sim);
-    for &to in sim.ponds.provisions.iter().chain(&sim.work.fills) {
+    for &to in &sim.work.fills {
         let Some(target) = sim.buildings.building(to).filter(|b| store_accessible(sim, b) && pond_of_building(sim, b.id) == pond) else { continue };
-        for g in Good::all().filter(|&g| accepts(target.kind, g) && (!sim.ponds.provisions.contains(&to) || g == Good::food())) {
-            let room = provision_room(sim, to, g) - incoming_of(&moving, to, g);
+        for g in Good::all().filter(|&g| accepts(target.kind, g)) {
+            let room = sim.buildings.store_space(to, g) - incoming_of(&moving, to, g);
             if room < 1.0 {
                 continue;
             }
             let from = sim.buildings.buildings.iter()
                 .filter(|b| b.id != to && store_accessible(sim, b) && accepts(b.kind, g) && pond_of_building(sim, b.id) == pond
-                    && !sim.work.fills.contains(&b.id) && (g != Good::food() || !sim.ponds.provisions.contains(&b.id)) && allow(b.id, to))
-                .map(|b| (transferable(sim, b.id, to, g) - leaving_of(&moving, b.id, g), b.id))
+                    && !sim.work.fills.contains(&b.id) && allow(b.id, to))
+                .map(|b| (sim.buildings.stores.stock_of(b.id, g) - leaving_of(&moving, b.id, g), b.id))
                 .filter(|(s, _)| *s >= 1.0)
                 .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
             if let Some((_, from)) = from {
@@ -212,7 +190,7 @@ pub fn balance_move(sim: &SimState, pond: PondId, at: Option<BuildingId>, allow:
     for g in Good::all() {
         let stores: Vec<&Building> = sim.buildings.buildings.iter()
             .filter(|b| !b.kind.docks_rafts() && store_accessible(sim, b) && accepts(b.kind, g)
-                && pond_of_building(sim, b.id) == pond && (g != Good::food() || !sim.ponds.provisions.contains(&b.id)) && allow(b.id, b.id))
+                && pond_of_building(sim, b.id) == pond && allow(b.id, b.id))
             .collect();
         if stores.len() < 2 {
             continue;
@@ -256,47 +234,41 @@ pub fn balance_move(sim: &SimState, pond: PondId, at: Option<BuildingId>, allow:
     best.map(|b| (b.2, b.3, b.4))
 }
 
-pub fn raft_dispatch_enabled(sim: &SimState, dock: BuildingId) -> bool {
-    sim.work.balanced.contains(&dock) || managed(sim, pond_of_building(sim, dock))
-}
-
 fn managed(sim: &SimState, pond: PondId) -> bool {
     crate::ponds::directive(sim, pond) != crate::ponds::PondDirective::None
 }
 
-fn route_neighbors(sim: &SimState, dock: BuildingId) -> impl Iterator<Item = BuildingId> + '_ {
-    sim.ponds.routes.iter().filter_map(move |&(a, b)| {
-        let other = if a == dock { b } else if b == dock { a } else { return None };
-        (crate::raft_landing::route_operational(sim, dock, other)
-            && sim.buildings.building(other).is_some_and(|b| store_accessible(sim, b))).then_some(other)
-    })
-}
-
-pub fn raft_cargo_limit(sim: &SimState, from: BuildingId, to: BuildingId, good: Good) -> f32 {
-    let source = sim.buildings.stores.stock_of(from, good);
-    let target = sim.buildings.stores.stock_of(to, good);
-    ((source - target) * 0.5).max(0.0).min(source).min(sim.buildings.store_space(to, good))
-}
-
-pub fn raft_objective_at(sim: &SimState, dock: BuildingId) -> bool {
-    raft_dispatch_enabled(sim, dock)
-        && sim.fleet.rafts.iter().any(|r| r.raft_landing == dock)
-        && raft_balance_move(sim, dock).is_some()
-}
-
-pub fn raft_balance_move(sim: &SimState, home_dock: BuildingId) -> Option<(BuildingId, BuildingId, Good)> {
-    if !raft_dispatch_enabled(sim, home_dock)
-        || !sim.buildings.building(home_dock).is_some_and(|b| store_accessible(sim, b)) { return None; }
-    route_neighbors(sim, home_dock).flat_map(|other| [(home_dock, other), (other, home_dock)])
-        .flat_map(|(from, to)| Good::all().map(move |g| (from, to, g, sim.buildings.stores.stock_of(from, g) - sim.buildings.stores.stock_of(to, g))))
-        .filter(|&(from, to, g, qty)| qty > crate::work::EPS && raft_cargo_limit(sim, from, to, g) > crate::work::EPS && !sim.agents.by_id.values().any(|a|
-            matches!(a.task, Task::Raft { from: f, to: t, good, leg: 0..=2, .. } if f == from && good == g
-                && t == to)))
-        .max_by(|a, b| a.3.total_cmp(&b.3).then_with(|| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2))))
-        .map(|(from, to, g, _)| (from, to, g))
+pub fn trade_move(sim: &SimState, pond: PondId, allow: impl Fn(BuildingId, BuildingId) -> bool) -> Option<(BuildingId, BuildingId, Good)> {
+    use crate::economy;
+    let moving = in_flight(sim);
+    let mut loads = economy::shipments(sim);
+    loads.sort_by_key(|s| !s.priority);
+    for s in loads.iter().filter(|s| pond_of_building(sim, s.from) == pond && s.amount > s.ready + crate::work::EPS) {
+        if economy::staging(sim, &loads, s.from, s.good) <= crate::work::EPS { continue; }
+        if let Some(b) = open_stores_in_pond(sim, pond, s.good)
+            .filter(|b| b.id != s.from && allow(b.id, s.from)
+                && economy::spare(sim, &loads, b.id, s.good) - leaving_of(&moving, b.id, s.good) > crate::work::EPS)
+            .max_by(|a, b| sim.buildings.stores.stock_of(a.id, s.good).total_cmp(&sim.buildings.stores.stock_of(b.id, s.good))) {
+            return Some((b.id, s.from, s.good));
+        }
+    }
+    let orders = sim.ponds.orders.get(&pond)?;
+    for (&g, p) in &orders.goods {
+        if p.mode != economy::Mode::Import { continue; }
+        for dock in open_stores_in_pond(sim, pond, g).filter(|b| b.kind.docks_rafts() && !sim.work.fills.contains(&b.id)) {
+            if sim.buildings.stores.stock_of(dock.id, g) - leaving_of(&moving, dock.id, g) <= crate::work::EPS { continue; }
+            if let Some(to) = open_stores_in_pond(sim, pond, g)
+                .filter(|b| !b.kind.docks_rafts() && allow(dock.id, b.id)
+                    && sim.buildings.store_space(b.id, g) - incoming_of(&moving, b.id, g) > crate::work::EPS)
+                .min_by_key(|b| (b.kind.row().exposed, dist(dock.pos, b), b.id)) {
+                return Some((dock.id, to.id, g));
+            }
+        }
+    }
+    None
 }
 
 pub fn haul_objective(sim: &SimState, pond: PondId) -> bool {
-    fill_move(sim, pond, |_, _| true).is_some()
+    trade_move(sim, pond, |_, _| true).is_some() || fill_move(sim, pond, |_, _| true).is_some()
         || balance_move(sim, pond, None, |_, _| true).is_some()
 }

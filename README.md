@@ -22,31 +22,33 @@ Builders can reshape ground, dig basins and raise banks from the start. A cut re
 
 ### Pond supplies and raft routes
 
-The first pond forms automatically. Extra dams and excavations stay in the same economy until you draw a separate territory. Water changes affect capacity. Joining waterways or losing a dam leaves district borders and founding families intact.
+The first pond forms automatically. Each occupied lodge extends its pond's reach. **Colony → Ponds → Show borders** shows which lodge is nearest. A tie goes to the lower pond ID. Beyond lodge reach, land is wilderness. Every cell of a canal, dam or excavation needs coverage for construction and upkeep. Changing the water changes capacity without merging communities.
 
-To separate a settlement, open **Colony → Ponds → Draw new pond district** and drag a rectangle over explored ground. Include a lodge or four wet cells. The preview counts buildings by their centre and residents by their lodge. Release to apply or cancel with Esc or right-click. The first resident family gives the district its permanent clan name. Select a drawn pond and choose **Redraw** to change the boundary. Districts cannot overlap. Outside the boxes, the original colony continues to operate. Existing saves keep their established pond identities.
+Choose **Found a pond**, select a mated pair or two eligible adults, choose how much food to pack and click an explored shore. Dependent young travel with their parents. Food comes from a store in the first adult's pond. The household leaves its jobs and travels to the site, then collects sticks and mud and builds its own lodge. Check progress or choose **Recall** in the Ponds panel. Choose **Resettle** at an abandoned pond to reuse its identity and history.
 
-Before drawing, select a remote food store and choose **Prepare pond**. Staff the haul mound. Haulers move food within the current territory towards 20 units, leaving five in each source for this order. The district preview shows the food in open stores inside the border. Drawing across the store ends preparation. Check **Colony → Ponds** for founding, resettlement, family earthworks and food delivered by raft.
+The first household gives the pond its clan name. Build ordinary lodges to expand it. Where two ponds overlap, a building keeps its owner while that pond can reach it. Select a finished workplace to transfer it and its stored goods to another pond in range. Settle two ponds to unlock leadership objectives.
 
-Stores and their contents move with the building, so include local food or prepare a supply route. Builders can help at empty ponds, including abandoned ones. Each inhabited pond has its own workforce and stores. Settle two ponds to unlock directives.
+Open **Colony → Ponds → Supply policies**. Goods start on **Retain**. Set a timber pond to **Share** sticks above 40. At another pond, choose **Import** and a reserve of 12. Selecting an unfinished project adds its missing materials to the local target. If a stick pile still needs 16 sticks, the importing pond seeks 28 in total. When several ponds need sticks, **Serve first** gives one pond priority.
 
-Raft routes establish automatically between completed landings in different ponds when the water route is navigable. Assign a rafter and enable dispatch at one endpoint, or let a managing leader do both. Rafts compare only the goods currently stored at the two connected landings. The largest difference gets priority, and each trip carries up to half that difference, limited by raft capacity and destination space. Haulers can use **Fill** to stock a landing. Deep, connected water and passable gates or locks keep the route operating. A blocked trip retargets through the same worker logic as other jobs.
+Finish a landing in each pond and keep a continuous deep channel between them. Haulers stage requested goods from local stores. A rafter at either landing collects cargo automatically. A closed gate, ice or shallow water releases uncollected allocations. Loaded boats wait for passage. Reopening the link resumes deliveries under the same policies. A supply policy carries no guarantee of delivery.
+
+Open the **Trade ledger** to compare targets, staging, cargo aboard and receipts. Select a shipment to trace its route. **F6** shows water depth, routes and cargo direction.
 
 The stock ledger and supply tooltips show usable stock. The tooltips also show inaccessible stock and goods carried in transit. A raft shipment belongs to the source pond until it reaches the destination landing.
-
-Every active directive places one free, instant ground stockpile if its pond has none. This happens independently of building priorities and does not require a builder.
 
 Breeding and newcomer offers do not require stored food reserves. At most two newcomer offers arrive per year, provided housing is available. Offers remain pending until accepted or turned away; failed acceptance leaves the offer pending.
 
 Gathering and direct felling orders require storage room. Failed resource targets are excluded for that worker's next retarget instead of being blocked colony-wide. Seedbeds serve an 80-cell circular radius.
 
-### Specialist jobs and pond directives
+### Specialist jobs and pond leadership
 
-With **No directive**, you choose specialist jobs. Optional **Auto assign** fills idle jobs starting with the least-staffed eligible role. It leaves workers who already have jobs in place. Auto assign enabled before the first dam carries over to the first pond automatically.
+With manual management, you choose specialist jobs. Optional **Auto assign** fills idle jobs starting with the least-staffed eligible role. It leaves workers who already have jobs in place. Auto assign enabled before the first dam carries over to the first pond automatically.
 
-After settling two inhabited ponds, select a directive to distribute workers using `crates/world/content/directives.toml`. Balanced weights every job at 1. Harvest doubles Forager and Planter; Timber doubles Feller and Planter; Mudworks doubles MudDigger; Stonework doubles Pebbler; Projects doubles Builder, Mender, Hauler, and MudDigger. When a pond has fewer workers than available roles, workers rotate through those roles in proportion to the same weights when their existing work logic retargets. Deliveries and rest do not themselves advance rotation; workers continue their current target while it still has work. A role with no target advances to the next turn. Rotation has no daily timer, and its position is saved. With at least one worker per available role, the normal weighted allocation stays in place. Rotation does not react to food levels, full storage, or temporarily unavailable work; workers keep cargo when continuing the same job and put it down when changing jobs. Required workplaces and their actual slots still apply. Select **No directive** to stop leader reassignment.
+After settling two ponds, choose a local objective. Leaders use spare workers to cover food, trade, reserve shortfalls, approved projects and repairs. A specialty directs remaining labour toward a good. Projects puts additional builders on the selected work. A lost supply line can send workers back to local gathering. Direct assignments and queues take precedence. Switching to manual management leaves current assignments in place.
 
-Each directive lists building weights, `maximum` (0 means unlimited), and `disable_overcrowded`. Full storage triggers expansion, occupied housing triggers another lodge, and other configured buildings are built when absent. Pending buildings count toward maxima and prevent duplicate orders. Higher weight wins; TOML order breaks ties. All directives share the same initial building settings; Lookout has a maximum of one. Old Grow selections load as Balanced.
+Under **Change objective**, you can allow a leader to order local homes or stores. Each needs a valid site, materials and labour. Choose major works yourself and select one as the pond project.
+
+Choose a resident adult as leader and another as successor. Give them the same work near one another to teach the successor the leader’s stronger skill. The successor takes over when the leader leaves or dies.
 
 ![](docs/pictures/01-founding-family.png)
 
@@ -124,7 +126,7 @@ Each directive lists building weights, `maximum` (0 means unlimited), and `disab
 | **Mender** | Unlimited | None | Repairs worn buildings and dams, clears canal and pond silt, and applies refits, prioritizing critical repairs and nearby work. |
 | **Planter** | Unlimited once a Seedbed is built | None | Gathers wild slips and seeds into Seedbeds, mixes mud into soil, plants chosen species in Fields, and weeds and tends them. |
 | **Hauler** | 1 per Haul mound | Haul mound | Moves goods between stores and balances store levels within a pond. |
-| **Rafter** | 2 per Raft landing | Raft landing | Sails log rafts to supply shortages across established routes, canals, and locks. |
+| **Rafter** | 1 per Raft landing | Raft landing | Sails log rafts to supply shortages across established routes, canals, and locks. |
 | **Sentry** | 1 per Lookout | Lookout | Watches for predators at extended range and slaps tail to warn nearby beavers. |
 | **Pebbler** | 1 per Pebble heap | Pebble heap | Collects river pebbles for pebble-facing dams, dug ponds, and buildings; pauses when ground freezes. |
 
@@ -148,7 +150,7 @@ Each directive lists building weights, `maximum` (0 means unlimited), and `disab
 | **Field** | Freeform box, 4–80 cells | Planting labour | Seedbed | — | Open to Planters | Designates a plot for growing and tending a chosen tree or food-plant species where local water, soil, and climate support growth. Mud mixed into the soil and regular tending improve growth on suitable cells. |
 | **Haul mound** | 2×2 on water | 10 Sticks, 3 Mud | Stick pile | — | 1 Hauler | Coordinates haulers to move and balance goods between stores within a pond. |
 | **Lookout** | 2×2 on water | 12 Sticks, 2 Mud | Lodge | — | 1 Sentry | Watch post where a Sentry spots predators from far away and warns nearby beavers. |
-| **Raft landing** | 3×3 on water | 22 Sticks, 6 Mud | Haul mound | 120 of each good, 1 Raft | 1 Rafter | Launches a log raft so a Rafter can carry bulk loads across deep connected water and locks. |
+| **Raft landing** | 3×3 on water | 84 Sticks, 42 Mud | Haul mound | 120 of each good, 1 Raft | 1 Rafter | Launches a log raft so a Rafter can carry bulk loads across deep connected water and locks. |
 
 ### Waterworks Upgrades
 
@@ -240,6 +242,29 @@ Pending facing or reinforcement upgrades no longer prevent routine repair. Repai
 Build `beaver_headless` with `cargo build -p sim --bin beaver_headless --locked` to control the simulation through newline-delimited JSON without a window or desktop input. It supports ordinary gameplay commands, bounded stepping, state inspection, save/load, and diagnostics.
 
 For offscreen gameplay and HUD images, build the game and run `beaver_colony --scene-capture DIRECTORY --load FILE`. See [the headless API guide](docs/headless-api.md) for requests, examples, limits, and capture options.
+
+## Showcase playtesting
+
+Run `beaver_colony --showcase "C:\Videos\colony.mp4"` with FFmpeg on PATH or set `FFMPEG` to the encoder executable. Choose a fresh absolute MP4 path outside the repository. The game records its own window until five game years elapse or the colony collapses. It writes timing and the stop reason to the adjacent JSON file.
+
+For a local Windows build with Python’s `imageio_ffmpeg` package, use PowerShell from the repository root.
+
+```powershell
+$env:FFMPEG = python -B -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+.\target\debug\beaver_colony.exe --showcase "$HOME\Videos\colony-$(Get-Date -Format yyyyMMdd-HHmmss).mp4"
+```
+
+The pilot gives unfamiliar actions extra priority when conditions allow. It alternates experiments with staffing and growth. A menu choice must still be available when the pilot tries it. It checks the result of an experiment on the next decision and waits longer after each failed attempt. A confirmed order counts as trying the control. Construction, settlement and delivery can still fail later.
+
+| Player information | Possible response |
+|---|---|
+| Calendar, alerts, work board and local stores | Secure food, staff a missing role, repair a site or send an idle adult to work |
+| Households, vacancies, capacity, skill and expedition choices | Build a lodge, pair adults, move a family, found a pond or choose a successor |
+| Pond projects, stock targets, cargo and reachable landings | Reserve goods, share surplus, request imports, crew a landing or specialize a pond |
+| Explored terrain, build previews and field picker | Place a site, drag a field or earthwork, set harvest timing or improve a waterway |
+| Trade and works records, job changes and family alerts | Follow a beaver, inspect a ledger, trace a route or review the relevant map lens |
+
+The showcase policy lives in `crates/game/src/player/pilot.rs` and `variety.rs`. `view.rs` reads the information used by those decisions. `crates/game/src/player.rs` handles HUD actions, camera movement and pointer input. The recorder is separate in `crates/game/src/recording.rs`.
 
 ## Behavior checks
 

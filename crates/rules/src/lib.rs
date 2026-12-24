@@ -20,6 +20,8 @@ pub mod dam_preview;
 pub mod dams;
 pub mod deeds;
 pub mod ecology;
+pub mod economy;
+pub mod expedition;
 pub mod fields;
 pub mod forestry;
 pub mod gates;
@@ -191,19 +193,19 @@ impl SimState {
         self.forestry.step_flood_days(dt_days, &self.water.depth)?;
         ponds::step(self);
         let slot_jobs = jobs::slot_jobs(self);
-        let auras: Vec<_> = self.colony.beavers.iter().map(|b| (ponds::leader_aura_of(self, b.id), ponds::crowding_of(self, b.id))).collect();
-        for (b, (aura, crowd)) in self.colony.beavers.iter_mut().zip(auras) {
+        let crowds: Vec<_> = self.colony.beavers.iter().map(|b| ponds::crowding_of(self, b.id)).collect();
+        for (b, crowd) in self.colony.beavers.iter_mut().zip(crowds) {
             if let Some(a) = self.agents.get(b.id) {
                 b.pos = (a.cell.0 as f32 + 0.5, a.cell.1 as f32 + 0.5);
                 b.in_lodge = a.inside;
             }
-            b.pond_aura = aura;
             b.pond_crowd = crowd;
         }
         { let mut nav = std::mem::replace(&mut self.nav, nav::NavGrid::new(1, 1)); nav.refresh(self); self.nav = nav; }
         let food_access = stock::food_access(self);
         let land = WorldLand { world: &self.world, depth: &self.water.depth };
         self.colony.step_with_stores(dt_days, &land, &mut self.buildings, &self.water.depth, &mut self.work.piles, &self.ponds, &slot_jobs, &food_access).map_err(|_| SimError::InvalidDt(dt_days))?;
+        ponds::teach(self, dt_days);
         names::step(self);
         let terrain = buildings::Terrain { depth: &self.water.depth };
         self.buildings.step(terrain);

@@ -287,6 +287,7 @@ pub enum BuildError {
     Locked(BuildingKind),
     LockedPop(usize),
     NeedsStorage,
+    OutOfReach,
 }
 
 impl fmt::Display for BuildError {
@@ -301,6 +302,7 @@ impl fmt::Display for BuildError {
             Self::NeedsLand => write!(f, "Place the ground stockpile on dry land"),
             Self::TooDeep => write!(f, "Water is too deep"),
             Self::Locked(k) => write!(f, "Needs a finished {} first", k.spec().name.to_lowercase()),
+            Self::OutOfReach => write!(f, "Outside inhabited territory. Send a founding expedition first"),
             Self::NeedsStorage => write!(f, "Needs a finished stockpile or store first"),
             Self::LockedPop(n) => write!(f, "Needs {n} beavers first"),
             _ => write!(f, "{self:?}"),

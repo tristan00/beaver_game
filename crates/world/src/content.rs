@@ -413,7 +413,6 @@ impl BuildingKind {
     pub fn watches(self) -> bool { self.seats(Duty::Watch) }
     pub fn is_seedbed(self) -> bool { self.row().seedbed }
     pub fn balances(self) -> bool { self.seats(Duty::Haul) }
-    pub fn balances_rafts(self) -> bool { self.seats(Duty::Raft) }
     pub fn store_for(g: Good) -> Option<BuildingKind> { Self::all().find(|k| !k.docks_rafts() && !k.row().exposed && k.row().stores.contains(&g)) }
     pub fn needs_water(self) -> bool { !self.is_waterworks() && !self.row().exposed }
     pub fn is_waterworks(self) -> bool { self.is_dam() || self.is_canal() }
@@ -558,21 +557,11 @@ impl Job {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DirectiveBuilding {
-    pub building: BuildingKind,
-    pub weight: u32,
-    pub maximum: usize,
-    pub disable_overcrowded: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DirectiveRow {
     pub key: String,
     pub name: String,
     #[serde(default)] pub good: Option<Good>,
-    pub jobs: BTreeMap<Job, u32>,
-    pub buildings: Vec<DirectiveBuilding>,
+    pub description: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -763,11 +752,7 @@ impl Content {
         }
         for (i, d) in c.directive.iter().enumerate() {
             check(!c.directive[..i].iter().any(|other| other.key == d.key), || format!("directive {}: duplicate key", d.key))?;
-            check(d.jobs.len() == c.job.len() && d.jobs.values().any(|&w| w > 0), || format!("directive {}: specify every job weight", d.key))?;
             check(matches!(d.key.as_str(), "Balanced" | "Projects") || d.good.is_some(), || format!("directive {}: resource focus needs a good", d.key))?;
-            for (j, b) in d.buildings.iter().enumerate() {
-                check(!d.buildings[..j].iter().any(|other| other.building == b.building), || format!("directive {}: duplicate building", d.key))?;
-            }
         }
         check(c.directive.iter().any(|d| d.key == "Balanced") && c.directive.iter().any(|d| d.key == "Projects"), || "directives: Balanced and Projects required".into())?;
         crate::fauna::validate_predators(&c.predator)?;

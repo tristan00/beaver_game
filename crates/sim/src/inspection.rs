@@ -74,7 +74,7 @@ pub fn transport(s: &SimState) -> Value {
             "finished": s.finished(b), "flooded": crate::buildings::flooded(b, &s.water.depth),
             "stranded": s.buildings.stranded(b, &s.water.depth)})).collect();
     let routes: Vec<_> = crate::raft_landing::connected_routes(s).into_iter().map(|r| json!({
-        "from": r.from, "to": r.to, "from_pond": r.from_pond, "to_pond": r.to_pond, "cells": r.cells,
+        "from": r.from, "to": r.to, "from_pond": r.from_pond, "to_pond": r.to_pond, "cells": r.cells, "waterworks": crate::raft_landing::waterworks_on(s, &r.cells),
         "operational": crate::raft_landing::route_operational(s, r.from, r.to)})).collect();
     let potential: Vec<_> = crate::raft_landing::potential_routes(s).into_iter().map(|r| json!({
         "from": r.from, "to": r.to, "cells": r.cells, "blocked": r.blocked,
@@ -85,13 +85,20 @@ pub fn transport(s: &SimState) -> Value {
     let stores: Vec<_> = s.buildings.buildings.iter().map(|b| json!({"id": b.id, "kind": b.kind,
         "pond": crate::ponds::pond_of_building(s, b.id), "stock": crate::buildings::Good::all().map(|g|
             json!({"good": g, "amount": s.buildings.stores.stock_of(b.id, g)})).collect::<Vec<_>>()})).collect();
-    json!({"day": s.time_days, "landings": landings, "routes": routes, "potential": potential, "fleet": s.fleet,
-        "fields": fields, "stores": stores, "provisions": s.ponds.provisions, "fill_orders": s.work.fills, "balance_orders": s.work.balanced})
+    let cargo: Vec<_> = s.agents.by_id.values().filter_map(|a| {
+        let crate::agents::Task::Raft { from, to, leg, raft, .. } = a.task else { return None };
+        let load = a.load?;
+        Some(json!({"raft": raft, "worker": a.id, "from": from, "to": to, "good": load.good, "amount": load.amount,
+            "returning": leg > 4, "blocked": !crate::raft_landing::route_operational(s, from, to)}))
+    }).collect();
+    json!({"day": s.time_days, "cargo": cargo, "landings": landings, "routes": routes, "potential": potential, "fleet": s.fleet,
+        "shipments": crate::economy::shipments(s), "fields": fields, "stores": stores, "expeditions": s.ponds.expeditions, "fill_orders": s.work.fills, "balance_orders": s.work.balanced})
 }
 
 pub fn ponds(s: &SimState) -> Value {
     json!(crate::ponds::list(s).into_iter().map(|p| json!({"id": p.id, "name": p.name,
-        "history": s.ponds.history.get(&p.id), "district": s.ponds.districts.get(&p.id), "founder": p.founder,
+        "orders": s.ponds.orders.get(&p.id), "project": crate::economy::project(s, p.id),
+        "history": s.ponds.history.get(&p.id), "founding_lodge": s.ponds.founding.get(&p.id), "founder": p.founder,
         "center": p.center, "settled": p.settled, "water_cells": p.water_cells, "population": p.population,
         "workers": p.workers, "capacity": p.capacity, "crowding": p.crowding, "leader": p.leader,
         "lodges": p.lodges, "directive": crate::ponds::directive(s, p.id)})).collect::<Vec<_>>())

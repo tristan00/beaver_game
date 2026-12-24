@@ -263,8 +263,7 @@ pub fn route_operational(sim: &SimState, a: BuildingId, b: BuildingId) -> bool {
 }
 
 pub fn route_staffed(sim: &SimState, id: BuildingId) -> bool {
-    crate::stock::raft_dispatch_enabled(sim, id)
-        && sim.work.place(id).is_some_and(|p| !p.paused && p.slots.iter().any(|slot| {
+    sim.work.place(id).is_some_and(|p| !p.paused && p.slots.iter().any(|slot| {
             slot.role.duty() == crate::content::Duty::Raft && slot.beaver.is_some_and(|who| {
                 crate::ponds::pond_of_beaver(sim, who) == crate::ponds::pond_of_building(sim, id)
                     && sim.colony.beaver(who).is_some_and(|b| b.can_work())
@@ -498,33 +497,34 @@ fn feasible_route(sim: &SimState, from: BuildingId, to: BuildingId, start: Cell,
 }
 
 pub fn connected_routes(sim: &SimState) -> Vec<ConnectedRoute> {
-    let landings: Vec<(BuildingId, PondId, Vec<Cell>)> = sim.buildings.buildings.iter()
-        .filter(|b| b.is_complete() && b.kind.docks_rafts())
-        .map(|b| (b.id, crate::ponds::pond_of_building(sim, b.id), docks(sim, b)))
-        .filter(|(_, _, d)| !d.is_empty())
-        .collect();
-    let mut best: BTreeMap<(PondId, PondId), (usize, BuildingId, BuildingId, Vec<Cell>)> = BTreeMap::new();
-    for i in 0..landings.len() {
-        let (a_id, a_p, ref a_d) = landings[i];
-        for j in (i + 1)..landings.len() {
-            let (b_id, b_p, ref b_d) = landings[j];
-            if !route_operational(sim, a_id, b_id) || !(route_staffed(sim, a_id) || route_staffed(sim, b_id)) { continue; }
-            let path = sim.fleet.route_paths.get(&(a_id, b_id)).cloned()
-                .or_else(|| sim.fleet.route_paths.get(&(b_id, a_id)).map(|p| p.iter().rev().copied().collect()))
-                .or_else(|| route(sim, a_d[0], b_d).map(|p| {
-                    let mut v = vec![a_d[0]];
-                    v.extend(p.steps.into_iter().map(|s| s.0));
-                    v
-                }));
-            let Some(cells) = path else { continue };
-            let key = if a_p < b_p { (a_p, b_p) } else { (b_p, a_p) };
-            let (from, to, cells) = if a_p < b_p { (a_id, b_id, cells) } else { (b_id, a_id, cells.into_iter().rev().collect()) };
-            if best.get(&key).is_none_or(|e| cells.len() < e.0) {
-                best.insert(key, (cells.len(), from, to, cells));
-            }
+    let mut routes = Vec::new();
+    for &(from, to) in &sim.ponds.routes {
+        if !route_operational(sim, from, to) { continue; }
+        let start = docks(sim, sim.buildings.building(from).unwrap());
+        let end = docks(sim, sim.buildings.building(to).unwrap());
+        let path = sim.fleet.route_paths.get(&(from, to)).cloned()
+            .or_else(|| sim.fleet.route_paths.get(&(to, from)).map(|p| p.iter().rev().copied().collect()))
+            .filter(|p| p.first().is_some_and(|c| start.contains(c)) && p.last().is_some_and(|c| end.contains(c))
+                && p.windows(2).all(|pair| can_sail_step(sim, pair[0], pair[1])))
+            .or_else(|| start.into_iter().find_map(|c| {
+                let path = route(sim, c, &end)?;
+                Some(std::iter::once(c).chain(path.steps.into_iter().map(|s| s.0)).collect())
+            }));
+        if let Some(cells) = path {
+            let from_pond = crate::ponds::pond_of_building(sim, from);
+            let to_pond = crate::ponds::pond_of_building(sim, to);
+            routes.push(ConnectedRoute { from, to, from_pond, to_pond, cells });
         }
     }
-    best.into_iter().map(|((from_pond, to_pond), (_, from, to, cells))| ConnectedRoute { from, to, from_pond, to_pond, cells }).collect()
+    routes
+}
+
+pub fn waterworks_on(sim: &SimState, cells: &[Cell]) -> Vec<BuildingId> {
+    let path: HashMap<_, _> = cells.iter().enumerate().map(|(i, &cell)| (cell, i)).collect();
+    let mut hits: Vec<_> = sim.buildings.buildings.iter().filter(|b| b.kind.is_waterworks())
+        .filter_map(|b| b.cells().filter_map(|c| path.get(&c)).min().map(|i| (*i, b.id))).collect();
+    hits.sort_unstable();
+    hits.into_iter().map(|(_, id)| id).collect()
 }
 
 pub fn flow_edges(sim: &SimState) -> Vec<FlowEdge> {
@@ -540,7 +540,7 @@ pub fn flow_edges(sim: &SimState) -> Vec<FlowEdge> {
         e.trips += 1;
     }
     for ag in sim.agents.by_id.values() {
-        if let crate::agents::Task::Raft { from, to, good, leg, .. } = ag.task && leg <= 4 && route_operational(sim, from, to) {
+        if let crate::agents::Task::Raft { from, to, good, leg, .. } = ag.task && leg <= 4 && (ag.load.is_some() || route_operational(sim, from, to)) {
             let (fp, tp) = (crate::ponds::pond_of_building(sim, from), crate::ponds::pond_of_building(sim, to));
             if fp == tp { continue; }
             let e = map.entry((fp, tp, good)).or_insert(FlowEdge {

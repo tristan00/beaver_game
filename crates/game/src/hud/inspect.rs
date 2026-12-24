@@ -241,6 +241,17 @@ fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Buildin
         r.icon(Icon::Raft, 15.0, if docks.is_empty() { WARN } else { WATER });
         r.bold(format!("{active}/{} sailing", rafts.len()), 12.0, if docks.is_empty() { WARN } else { INK });
     });
+    let pid = s.ponds.building_pond_of(id);
+    u.row(5.0, |r| {
+        r.small_button(Some(Icon::Pond), Some("Supply policies"), Some(HudAction::OpenSupply(pid)), Tip::name("Set imports and exports"), Small::Idle);
+        r.small_button(Some(Icon::Raft), Some("Trade ledger"), Some(HudAction::OpenRafts), Tip::name("Inspect cargo"), Small::Idle);
+    });
+    for a in sim::economy::shipments(s).iter().filter(|a| a.from == id || a.to == id) {
+        let (direction, other) = if a.from == id { ("To", a.to) } else { ("From", a.from) };
+        let name = sim::ponds::pond_name(s, s.ponds.building_pond_of(other));
+        u.text(format!("{direction} {name} · {:.1}/{:.1} {} ready", a.ready, a.amount, a.good.name()), 11.0, WATER)
+            .action(HudAction::TraceRaft(id, Some(other)));
+    }
     super::world::approach_row(s, u, b);
     if let Some(pin) = &c.hud.probe { pin.revisit(s, u, None); }
     let mut peers = super::world::peers(s, id).peekable();
@@ -253,7 +264,7 @@ fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Buildin
             "No operating route ↗"
         } else if sim::raft_landing::route_staffed(s, id) || sim::raft_landing::route_staffed(s, other.id) {
             "Operating"
-        } else { "Needs rafter and balancing" };
+        } else { "Needs rafter" };
         u.row(7.0, |r| {
             r.text(format!("{} · landing {}", sim::ponds::pond_label(s, sim::ponds::pond_of_building(s, other.id)), other.id.0), 11.0, INK);
             r.spacer();
@@ -304,16 +315,8 @@ fn store_section(s: &sim::SimState, u: &mut Ui, id: BuildingId, kind: BuildingKi
         u.row(10.0, |r| { r.icon(good_icon(g), 18.0, good_color(g)); r.ticks(have / cap, 8, 170.0, 12.0, ACCENT); r.spacer(); r.bold(format!("{}", have.round() as i64), 14.0, INK); })
             .tip(Tip::name(g.name()).with_value(format!("{} / {}", have.round() as i64, cap.round() as i64)).line("Decay rate", super::panels::storage_decay(s, kind, g)));
     }
-    if sim::agents::accepts(kind, Good::food()) && !kind.docks_rafts() {
-        let preparing = s.ponds.provisions.contains(&id);
-        if kind.row().exposed {
-            u.text("Food spoils quickly here. Use a food cache for longer stays.", 11.0, MUTED);
-        }
-        toggle_row(u, Icon::Pond, preparing, Tip::name("Prepare a new pond")
-            .line("Staff a haul mound to bring local food", format!("Up to {:.0}", sim::stock::PROVISIONS.min(cap)))
-            .line("Leaves 5 food per source", "Same pond only")
-            .line("Draw the district once stocked", "Order ends at transfer"),
-            HudAction::Cmd(sim::Command::PreparePond { store: id, on: !preparing }), "Stop preparing", "Prepare pond");
+    if kind.row().exposed && sim::agents::accepts(kind, Good::food()) {
+        u.text("Food spoils quickly here. Use a food cache for longer stays.", 11.0, MUTED);
     }
     let on = s.work.fills.contains(&id);
     toggle_row(u, Icon::Up, on, Tip::name("Fill").line("Haulers bring it from stores in this pond", ""), HudAction::Cmd(sim::Command::FillStore { store: id, on: !on }), "Stop filling", "Fill");
@@ -352,12 +355,32 @@ fn building(c: &Ctx, id: BuildingId) -> VNode {
         }
     }
     frame(c, Selection::Site(id), building_icon(b.kind), MUD, name, b.is_complete().then_some(b.condition), tip, |u| {
+        if let Some(e) = s.ponds.expeditions.get(&id) {
+            u.bold(format!("Founding expedition · {:.1} food", e.food), 12.0, ACCENT);
+            u.small_button(Some(Icon::Back), Some("Recall household"), Some(HudAction::Cmd(sim::Command::RecallExpedition { lodge: id })), Tip::name("Return home and abandon construction"), Small::Idle);
+        }
         let building = site_rows(c, u, id);
+        let pid = s.ponds.building_pond_of(id);
+        if sim::ponds::is_settled(s, pid) && sim::economy::eligible_project(s, pid, id) {
+            let selected = sim::economy::project(s, pid) == Some(id);
+            u.small_button(Some(Icon::Hammer), Some(if selected { "Clear pond project" } else { "Make pond project" }),
+                Some(HudAction::Cmd(sim::Command::SetPondProject { pond: pid, building: (!selected).then_some(id) })),
+                Tip::name("Include missing materials in supply targets"), if selected { Small::On } else { Small::Idle });
+        }
         if !b.is_complete() {
             if b.kind.is_home() && !building { u.empty_token(22.0).tip(Tip::name("No family yet")); }
             return;
         }
-        let pid = sim::ponds::pond_of_building(s, id);
+        if s.ponds.founding.get(&pid) == Some(&id) {
+            u.bold("Founding lodge", 12.0, ACCENT);
+        }
+        if !b.kind.is_home() {
+            for other in sim::ponds::list(s).into_iter().filter(|p| p.id != pid && s.ponds.covers(p.id, sim::ponds::centre(b))) {
+                u.small_button(Some(Icon::Pond), Some(&format!("Transfer to {}", other.name)),
+                    Some(HudAction::Cmd(sim::Command::TransferBuilding { building: id, pond: other.id })),
+                    Tip::name("Transfer workplace and inventory").line("Current staff will leave", ""), Small::Idle);
+            }
+        }
         if pid.dam().is_some() || b.kind.is_home() {
             u.row(6.0, |r| {
                 if pid.dam().is_some() {
@@ -379,12 +402,7 @@ fn building(c: &Ctx, id: BuildingId) -> VNode {
         }
         super::costs::upkeep_row(c, u, id);
         if b.kind.docks_rafts() { raft_section(c, u, id, b); }
-        if b.kind.balances_rafts() {
-            let on = s.work.balanced.contains(&id);
-            let tip = Tip::name("Manual raft dispatch").line("Balance this landing with connected landings", "")
-                .line("Managing leaders can also dispatch rafters", "");
-            toggle_row(u, Icon::Raft, on, tip, HudAction::Cmd(sim::Command::SetBalance { building: id, on: !on }), "Disable manual dispatch", "Enable manual dispatch");
-        } else if b.kind.balances() {
+        if b.kind.balances() {
             let on = s.work.balanced.contains(&id);
             let tip = Tip::name("Balance stores").line("Haulers balance stores in this pond", "");
             toggle_row(u, Icon::Haul, on, tip, HudAction::Cmd(sim::Command::SetBalance { building: id, on: !on }), "Stop balancing", "Balance");
@@ -425,6 +443,7 @@ fn beaver(c: &Ctx, id: BeaverId) -> VNode {
                 r.icon(Icon::Drop, 13.0, WATER);
                 r.text(sim::ponds::pond_name(s, pid), 11.0, MUTED).action(HudAction::ManagePond(pid)).tip(Tip::name("Open pond"));
                 if is_leader { r.bold("Leader", 11.0, ACCENT); }
+                if s.ponds.orders.get(&pid).is_some_and(|o| o.successor == Some(id)) { r.bold("Successor", 11.0, WATER); }
             });
         }
         if !b.genetic_traits.is_empty() || b.outbred {

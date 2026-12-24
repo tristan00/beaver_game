@@ -228,21 +228,24 @@ pub fn tools_at_hand(sim: &SimState, kind: ResourceKind) -> bool {
 pub fn has_lodge(sim: &SimState) -> bool { sim.buildings.buildings.iter().any(|b| b.kind.is_home() && b.is_complete()) }
 
 pub fn lodge_anchor(sim: &SimState, who: BeaverId) -> Option<Cell> {
-    home_of(sim, who).map(|b| {
-        let (w, h) = b.kind.spec().footprint;
-        (b.pos.0 + w / 2, b.pos.1 + h / 2)
-    })
+    home_of(sim, who).map(crate::ponds::centre)
 }
 
 pub fn in_lodge_range(sim: &SimState, who: BeaverId, c: Cell) -> bool {
-    let Some(a) = lodge_anchor(sim, who) else { return true };
+    let Some(a) = lodge_anchor(sim, who) else { return !sim.ponds.established() };
     let r = crate::colony::LODGE_RADIUS;
     dist2(a, c) <= r * r
 }
 
+pub fn work_cell_in_range(sim: &SimState, who: BeaverId, site: BuildingId, cell: Cell) -> bool {
+    in_lodge_range(sim, who, cell) && (!sim.ponds.established()
+        || crate::ponds::work_pond(sim, site, cell) == sim.ponds.beaver_pond_of(who))
+}
+
 pub fn place_in_lodge_range(sim: &SimState, who: BeaverId, b: BuildingId) -> bool {
+    if sim.ponds.expeditions.contains_key(&b) { return false; }
     let Some(a) = lodge_anchor(sim, who) else {
-        return sim.buildings.building(b).is_some();
+        return !sim.ponds.established() && sim.buildings.building(b).is_some();
     };
     let r2 = crate::colony::LODGE_RADIUS * crate::colony::LODGE_RADIUS;
     sim.buildings.building(b).is_some_and(|bd| bd.cells().any(|c| dist2(a, c) <= r2))
@@ -676,8 +679,11 @@ pub fn worth_fetching(sim: &SimState, pond: crate::ponds::PondId, good: Good) ->
     crate::ponds::pond_store_space(sim, pond, good) > EPS
 }
 
-pub fn drop_spots(sim: &SimState, pond: crate::ponds::PondId, good: Good, from: Cell) -> Vec<Cell> {
-    let stores: Vec<Cell> = open_stores_in_pond(sim, pond, good).map(|b| { let (w, h) = b.kind.spec().footprint; (b.pos.0 + w / 2, b.pos.1 + h / 2) }).collect();
+fn drop_spots(sim: &SimState, who: Option<BeaverId>, pond: crate::ponds::PondId, good: Good, from: Cell) -> Vec<Cell> {
+    if let Some(home) = who.and_then(|id| sim.ponds.expedition(id)).and_then(|id| sim.buildings.building(id)) {
+        return vec![crate::ponds::centre(home)];
+    }
+    let stores: Vec<Cell> = open_stores_in_pond(sim, pond, good).map(crate::ponds::centre).collect();
     if !stores.is_empty() { return stores; }
     let lodges: Vec<Cell> = sim.buildings.buildings.iter().filter(|b| b.is_home_ready() && crate::ponds::pond_of_building(sim, b.id) == pond).map(|b| b.pos).collect();
     if lodges.is_empty() { vec![from] } else { lodges }
@@ -766,7 +772,18 @@ pub fn strata_amount(sim: &SimState, cell: Cell, role: Job) -> f32 {
 
 pub struct Gather { pub kinds: &'static [ResourceKind], pub strata: Option<Job>, pub area: Option<Area>, pub only: Option<ResourceId>, pub role: Option<Job>, pub who: Option<BeaverId>, pub frozen: bool }
 
+pub fn gather_range(sim: &SimState, who: BeaverId, cell: Cell) -> bool {
+    if let Some(lodge) = sim.ponds.expedition(who) {
+        return sim.buildings.building(lodge).is_some_and(|b| crate::expedition::in_reach(sim, crate::ponds::centre(b), cell));
+    }
+    in_lodge_range(sim, who, cell) && (!sim.ponds.established() || sim.ponds.cell_pond(cell) == sim.ponds.beaver_pond_of(who))
+}
+
 impl Gather {
+    pub fn wants(&self, sim: &SimState, pond: crate::ponds::PondId, good: Good) -> bool {
+        self.who.and_then(|id| sim.ponds.expedition(id)).is_some_and(|lodge|
+            crate::supply::missing(sim, crate::supply::Spot::building(lodge), good) > EPS) || worth_fetching(sim, pond, good)
+    }
     pub fn resolve(sim: &SimState, who: Option<BeaverId>, a: Assignment) -> Option<Self> {
         let f = frozen(sim);
         match a {
@@ -812,7 +829,7 @@ impl Gather {
     }
     pub fn open(&self, sim: &SimState, r: &Resource, claimed: usize) -> bool {
         self.permits(&sim.fields, r, false)
-            && self.who.is_none_or(|w| in_lodge_range(sim, w, r.cell))
+            && self.who.is_none_or(|w| gather_range(sim, w, r.cell))
             && (self.only.is_some() || claimed < r.kind.row().gatherers)
             && !crate::predators::in_view(sim, r.cell)
     }
@@ -823,15 +840,15 @@ impl Gather {
         let pond = self.who.map_or(crate::ponds::PondId::NONE, |w| crate::ponds::pond_of_beaver(sim, w));
         match target {
             CollectTarget::Resource(id) => sim.resources.get(id).is_some_and(|r| {
-                self.open(sim, r, claimed) && worth_fetching(sim, pond, self.good_of(r))
+                self.open(sim, r, claimed) && self.wants(sim, pond, self.good_of(r))
             }),
             CollectTarget::Strata(cell, role) => {
                 let Some(st) = role.strata() else { return false };
                 self.permits_strata(sim, cell, role)
-                    && self.who.is_none_or(|w| in_lodge_range(sim, w, cell))
+                    && self.who.is_none_or(|w| gather_range(sim, w, cell))
                     && claimed < crate::resources::CELL_GATHERERS
                     && !crate::predators::in_view(sim, cell)
-                    && worth_fetching(sim, pond, st.good)
+                    && self.wants(sim, pond, st.good)
             }
         }
     }
@@ -839,7 +856,7 @@ impl Gather {
         let st = role.strata()?;
         if self.frozen && role.freezes() { return None; }
         let pond = self.who.map_or_else(|| crate::ponds::pond_of_cell(sim, from), |w| crate::ponds::pond_of_beaver(sim, w));
-        if !worth_fetching(sim, pond, st.good) { return None; }
+        if !self.wants(sim, pond, st.good) { return None; }
         let n = sim.world.size;
         if n == 0 { return None; }
         let max_c = n - 1;
@@ -852,10 +869,8 @@ impl Gather {
                 *claims.entry(c).or_insert(0) += 1;
             }
         }
-        let anchor = self.who.and_then(|w| lodge_anchor(sim, w));
-        let r2 = crate::colony::LODGE_RADIUS * crate::colony::LODGE_RADIUS;
         let has_wolf = crate::predators::has_threat(sim, self.who, from);
-        let drops = drop_spots(sim, pond, st.good, from);
+        let drops = drop_spots(sim, self.who, pond, st.good, from);
         let cx = from.0.clamp(x0, x1);
         let cy = from.1.clamp(y0, y1);
         let max_r = cx.abs_diff(x0).max(cx.abs_diff(x1)).max(cy.abs_diff(y0)).max(cy.abs_diff(y1));
@@ -871,7 +886,7 @@ impl Gather {
                     if rad > 0 && x != rx0 && x != rx1 && y != ry0 && y != ry1 { continue; }
                     let cell = (x, y);
                     if excluded == Some(cell) { continue; }
-                    if let Some(an) = anchor && dist2(an, cell) > r2 { continue; }
+                    if self.who.is_some_and(|w| !gather_range(sim, w, cell)) { continue; }
                     let raw = strata_raw_amount(sim, cell, role);
                     if raw <= 0.0 { continue; }
                     let walk = cell_dist(from, cell);
@@ -900,7 +915,7 @@ impl Gather {
             let mut any_wanted = false;
             for &k in self.kinds {
                 let g = if k.is_felled() && self.forages() { Good::food() } else if let Some(g) = k.good() { g } else { continue };
-                if worth_fetching(sim, pond, g) { any_wanted = true; break; }
+                if self.wants(sim, pond, g) { any_wanted = true; break; }
             }
             if !any_wanted { return None; }
         }
@@ -912,8 +927,6 @@ impl Gather {
                 }
             }
         }
-        let anchor = self.who.and_then(|w| lodge_anchor(sim, w));
-        let r2 = crate::colony::LODGE_RADIUS * crate::colony::LODGE_RADIUS;
         let has_wolf = crate::predators::has_threat(sim, self.who, from);
         let rank = |r: &Resource| self.kinds.iter().position(|&k| k == r.kind.row().alike.unwrap_or(r.kind)).unwrap_or(0);
         let min_dense_rk = self.kinds.iter().enumerate()
@@ -926,7 +939,7 @@ impl Gather {
         let mut consider = |r: &Resource| -> Option<f32> {
             if excluded == Some(r.cell) { return None; }
             if !self.permits(&sim.fields, r, false) { return None; }
-            if let Some(a) = anchor && dist2(a, r.cell) > r2 { return None; }
+            if self.who.is_some_and(|w| !gather_range(sim, w, r.cell)) { return None; }
             let walk = cell_dist(from, r.cell);
             let rk = rank(r);
             if best.as_ref().is_some_and(|((k, c, _), _)| (rk, (walk * 16.0) as u32) > (*k, *c)) { return None; }
@@ -934,8 +947,8 @@ impl Gather {
             if has_wolf && crate::predators::in_view(sim, r.cell) { return None; }
             if !can_reach_beside(sim, self.who, from, &[r.cell]) { return None; }
             let good = self.good_of(r);
-            if !*wanted[good].get_or_insert_with(|| worth_fetching(sim, pond, good)) { return None; }
-            let haul = drops[good].get_or_insert_with(|| drop_spots(sim, pond, good, from)).iter().map(|&d| cell_dist(r.cell, d)).fold(f32::INFINITY, f32::min);
+            if !*wanted[good].get_or_insert_with(|| self.wants(sim, pond, good)) { return None; }
+            let haul = drops[good].get_or_insert_with(|| drop_spots(sim, self.who, pond, good, from)).iter().map(|&d| cell_dist(r.cell, d)).fold(f32::INFINITY, f32::min);
             let key = (rk, ((walk + if haul.is_finite() { haul } else { 0.0 }) * 16.0) as u32, r.id);
             if best.as_ref().is_none_or(|(cur, _)| key < *cur)
             {
@@ -990,7 +1003,7 @@ pub fn duty_at(sim: &SimState, who: BeaverId, b: BuildingId, slot: usize, role: 
     let worker = crate::ponds::pond_of_beaver(sim, who);
     let site = crate::ponds::pond_of_building(sim, b);
     let construction = matches!(role, JobDuty::Build | JobDuty::Mend);
-    if !place_in_lodge_range(sim, who, b) || !(site == worker || construction && crate::ponds::can_work_site(sim, worker, site)) {
+    if !place_in_lodge_range(sim, who, b) || !(site == worker || construction && crate::ponds::can_work_site(sim, worker, b)) {
         return Duty::None;
     }
     match role {

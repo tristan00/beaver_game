@@ -599,7 +599,7 @@ fn foreground_tracks_movement_and_restores_woodland() {
     check(&mut w, Visibility::Hidden);
     w.insert_resource(Selection::None);
     check(&mut w, Visibility::Inherited);
-    w.resource_mut::<HudState>().tool = Tool::District(None);
+    w.resource_mut::<HudState>().tool = Tool::Found(sim::colony::BeaverId(1), sim::colony::BeaverId(2), 0, None);
     check(&mut w, Visibility::Hidden);
     w.resource_mut::<HudState>().tool = Tool::None;
     check(&mut w, Visibility::Inherited);

@@ -323,15 +323,29 @@ pub(super) fn button_actions(
                 };
                 hud.set_overlay(Some(Overlay::Ledger(LedgerView::works(id))));
             }
+            HudAction::OpenSupply(pid) => {
+                hud.set_overlay(Some(Overlay::Colony(ColonyTab::Ponds)));
+                hud.selected_pond = pid;
+                hud.pond_options = Some((pid, super::PondOptions::Supply));
+            }
             HudAction::OpenRafts => {
                 hud.works_tab = WorksTab::Rafts;
                 hud.set_overlay(Some(Overlay::Ledger(LedgerView::tab(LedgerTab::Works))));
             }
-            HudAction::DrawDistrict(id) => {
+            HudAction::PlanFounding(plan) => {
+                hud.set_overlay(Some(Overlay::Colony(ColonyTab::Ponds)));
+                hud.founding = plan;
+            }
+            HudAction::Borders => {
+                hud.borders = !hud.borders;
+                hud.set_overlay(None);
+                hud.swallow_click();
+            }
+            HudAction::ChooseShore(a, b, food, restore) => {
                 hud.set_overlay(None);
                 hud.build_cat = None;
                 hud.clear_selection(&mut sel);
-                hud.set_tool(Tool::District(id));
+                hud.set_tool(Tool::Found(a, b, food, restore));
                 hud.swallow_click();
             }
             HudAction::StartField(species) => {

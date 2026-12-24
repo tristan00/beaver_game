@@ -5,7 +5,7 @@ use crate::content::Job;
 use crate::traits::beaver_mods;
 
 pub fn learn_x(b: &Beaver) -> f32 {
-    (1.0 + beaver_mods(b, b.pond_aura).learn).max(0.5)
+    (1.0 + beaver_mods(b).learn).max(0.5)
 }
 
 pub fn learn(b: &mut Beaver, units: f32) {
@@ -14,56 +14,56 @@ pub fn learn(b: &mut Beaver, units: f32) {
 }
 
 pub fn move_x(b: &Beaver) -> f32 {
-    ((1.0 + EXPERIENCE_MOVE * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).move_land)).max(0.5)
+    ((1.0 + EXPERIENCE_MOVE * b.experience) * (1.0 + beaver_mods(b).move_land)).max(0.5)
 }
 
 pub fn swim_x(b: &Beaver) -> f32 {
-    ((1.0 + EXPERIENCE_MOVE * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).move_swim)).max(0.5)
+    ((1.0 + EXPERIENCE_MOVE * b.experience) * (1.0 + beaver_mods(b).move_swim)).max(0.5)
 }
 
 pub fn work_x(b: &Beaver) -> f32 {
-    let m = beaver_mods(b, b.pond_aura);
+    let m = beaver_mods(b);
     let crowd = 1.0 - crate::ponds::CROWD_WORK_PENALTY * b.pond_crowd.min(1.0);
     ((1.0 + m.work) * crowd).max(0.5)
 }
 
 pub fn load_x(b: &Beaver) -> f32 {
-    ((1.0 + EXPERIENCE_LOAD * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).load)).max(0.5)
+    ((1.0 + EXPERIENCE_LOAD * b.experience) * (1.0 + beaver_mods(b).load)).max(0.5)
 }
 
 pub fn load_ease(b: &Beaver) -> f32 {
-    beaver_mods(b, b.pond_aura).load_ease.clamp(0.0, 0.85)
+    beaver_mods(b).load_ease.clamp(0.0, 0.85)
 }
 
 pub fn steady_ease(b: &Beaver) -> f32 {
-    beaver_mods(b, b.pond_aura).steady.clamp(0.0, 0.85)
+    beaver_mods(b).steady.clamp(0.0, 0.85)
 }
 
 pub fn tire_x(b: &Beaver) -> f32 {
-    let m = beaver_mods(b, b.pond_aura);
+    let m = beaver_mods(b);
     ((1.0 - EXPERIENCE_TIRE * b.experience) * (1.0 - m.rest)).clamp(0.4, 1.5)
 }
 
 pub fn rest_recovery_x(b: &Beaver) -> f32 {
-    let m = beaver_mods(b, b.pond_aura);
+    let m = beaver_mods(b);
     let crowd = 1.0 - crate::ponds::CROWD_REST_PENALTY * b.pond_crowd.min(1.0);
     ((1.0 + m.rest) * crowd).max(0.4)
 }
 
 pub fn hunger_x(b: &Beaver) -> f32 {
-    ((1.0 - EXPERIENCE_HUNGER * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).hunger)).clamp(0.5, 1.5)
+    ((1.0 - EXPERIENCE_HUNGER * b.experience) * (1.0 + beaver_mods(b).hunger)).clamp(0.5, 1.5)
 }
 
 pub fn cold_x(b: &Beaver) -> f32 {
-    ((1.0 - EXPERIENCE_COLD * b.experience) * (1.0 + beaver_mods(b, b.pond_aura).cold)).clamp(0.35, 1.5)
+    ((1.0 - EXPERIENCE_COLD * b.experience) * (1.0 + beaver_mods(b).cold)).clamp(0.35, 1.5)
 }
 
 pub fn mood_delta(b: &Beaver) -> f32 {
-    beaver_mods(b, b.pond_aura).mood - crate::ponds::CROWD_MOOD_PENALTY * b.pond_crowd.min(1.5)
+    beaver_mods(b).mood - crate::ponds::CROWD_MOOD_PENALTY * b.pond_crowd.min(1.5)
 }
 
 pub fn sight_x(b: &Beaver) -> f32 {
-    (1.0 + beaver_mods(b, b.pond_aura).sight).max(0.6)
+    (1.0 + beaver_mods(b).sight).max(0.6)
 }
 
 pub fn rest_x(b: &Beaver, rest_x: f32) -> f32 {
@@ -71,7 +71,7 @@ pub fn rest_x(b: &Beaver, rest_x: f32) -> f32 {
 }
 
 pub fn heal_x(b: &Beaver) -> f32 {
-    (1.0 + beaver_mods(b, b.pond_aura).heal).max(0.5)
+    (1.0 + beaver_mods(b).heal).max(0.5)
 }
 
 pub fn effect_now(b: &Beaver, job: Job) -> String {

@@ -721,11 +721,12 @@ pub fn bottom(c: &Ctx) -> Vec<VNode> {
             u.text("Click a lit cell · Shift for more", 11.0, MUTED);
             u.pebble(Icon::Cross, 12.0, HudAction::CancelTool, Peb::Idle).tip(Tip::name("Cancel").key("Esc"));
         }));
-    } else if let Tool::District(id) = c.hud.tool {
+    } else if let Tool::Found(a, b, food, restore) = c.hud.tool {
         out.push(bar(76.0, |u| {
             u.icon(Icon::Pond, 18.0, WATER);
-            u.bold(id.map_or_else(|| "New pond district".into(), |p| sim::ponds::pond_name(c.s, p)), 13.0, INK);
-            u.text("Drag to set the border · Include building centres · Esc cancels", 11.0, MUTED);
+            let names = [a, b].map(|id| c.s.colony.beaver(id).map_or("—", |v| v.name.as_str()));
+            u.bold(format!("{} & {} · {food} food", names[0], names[1]), 13.0, INK);
+            u.text(if restore.is_some() { "Choose an old lodge or a nearby shore" } else { "Choose a shore for the founding lodge" }, 11.0, MUTED);
             u.pebble(Icon::Cross, 12.0, HudAction::CancelTool, Peb::Idle).tip(Tip::name("Cancel").key("Esc"));
         }));
     } else if let Tool::Field(sp) = c.hud.tool {
@@ -811,19 +812,34 @@ pub fn cursor_tag(c: &Ctx) -> Vec<VNode> {
                 ui.bold(format!("Drag {}", kind.name().to_lowercase()), 12.0, INK);
             }
         }
-        (Tool::District(id), Some(cell)) => {
+        (Tool::Found(_, _, _, restore), Some(cell)) => {
+            let pos = crate::build_logic::anchor(BuildingKind::home(), cell);
             v.skin(Skin::Plate);
-            if let Some(a) = c.hud.district_area(cell) {
-                match sim::ponds::district_preview(c.s, id, a) {
-                    Ok((homes, stores, residents)) => {
-                        ui.bold(format!("{homes} lodges · {stores} stores · {residents} residents"), 12.0, INK);
-                        let food = sim::ponds::district_food(c.s, a);
-                        ui.bold(format!("{food:.1} food ready"), 12.0, if food < 1.0 { BAD } else { GOOD });
-                        if residents > 0 && stores == 0 { ui.bold("No local storage", 12.0, BAD); }
+            match sim::expedition::site(c.s, pos, restore) {
+                Ok(home) => {
+                    let owner = sim::ponds::pond_of_cell(c.s, cell);
+                    let land = if owner == sim::ponds::PondId::NONE { "Wilderness".into() } else { sim::ponds::pond_name(c.s, owner) };
+                    ui.bold(land, 12.0, WATER);
+                    if home.is_some() {
+                        ui.text("Resettle vacant lodge", 12.0, INK);
+                    } else {
+                        let r = sim::colony::LODGE_RADIUS;
+                        let min = (cell.0.saturating_sub(r), cell.1.saturating_sub(r));
+                        let max = (cell.0 + r, cell.1 + r);
+                        let mut wood = 0;
+                        let mut food = 0;
+                        for res in c.s.resources.in_area(min, max).filter(|v| c.s.fog.explored(v.cell)
+                            && sim::expedition::in_reach(c.s, cell, v.cell) && sim::agents::gatherable(v)) {
+                            if res.kind.is_food_plant() { food += 1; } else { wood += 1; }
+                        }
+                        let depth = sim::expedition::depth(c.s, pos);
+                        ui.text(format!("{depth:.1} m deep"), 11.0, WATER);
+                        ui.text(format!("{wood} timber sources · {food} food plants"), 11.0, if wood == 0 || food == 0 { WARN } else { INK });
+                        ui.text("Needs sticks and mud", 11.0, MUTED);
                     }
-                    Err(why) => { v.skin(Skin::PlateBad); ui.bold(why, 12.0, INK); }
                 }
-            } else { ui.bold("Drag around a lodge or water", 12.0, INK); }
+                Err(why) => { v.skin(Skin::PlateBad); ui.bold(why, 12.0, INK); }
+            }
         }
         (Tool::Field(sp), Some(cell)) => {
             use sim::fields::CellFit;

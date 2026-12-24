@@ -1,5 +1,8 @@
 mod pilot;
+mod variety;
 mod view;
+
+use variety::Action;
 
 use crate::{
     camera::OrbitCamera,
@@ -22,7 +25,11 @@ use sim::{
 pub struct Buttons(pub Vec<H>);
 
 #[derive(Default, Resource)]
-pub struct Pointer(Option<Cell>, Option<bool>);
+pub struct Pointer {
+    cell: Option<Cell>,
+    left: Option<bool>,
+    work: Option<BuildingId>,
+}
 
 pub fn pointer(
     mut point: ResMut<Pointer>,
@@ -33,7 +40,10 @@ pub fn pointer(
     scale: Res<UiScale>,
     sim: Res<Sim>,
 ) {
-    if let Some((x, y)) = point.0 {
+    let work = point.work.take();
+    if let Some((x, y)) = point.cell {
+        hover.point = None;
+        hover.works_cell = None;
         let center = (x as f32 + 0.5, y as f32 + 0.5);
         let world = crate::flow::cell_world(&sim.0.height, center);
         if let Ok((cam, transform)) = cameras.single()
@@ -42,9 +52,15 @@ pub fn pointer(
         {
             hover.point = Some(((x, y), center));
             cursor.0 = Some(pos / scale.0);
+            if let Some(id) = work && sim.0.fog.explored((x, y))
+                && hud::pick(&sim.0, None, (x, y), center) == Selection::Site(id) {
+                hover.order = Selection::Site(id);
+                mouse.press(MouseButton::Right);
+                mouse.release(MouseButton::Right);
+            }
         }
     }
-    match point.1.take() {
+    match point.left.take() {
         Some(true) if hover.point.is_some() => mouse.press(MouseButton::Left),
         Some(false) => mouse.release(MouseButton::Left),
         _ => (),
@@ -71,7 +87,7 @@ fn zoom(
     if hud.overlay.is_some() {
         return;
     }
-    let distance = if hud.tool.is_line() || matches!(hud.tool, Tool::District(_)) {
+    let distance = if hud.tool.is_line() {
         38.
     } else if *lens != MapLens::World {
         45.
@@ -104,12 +120,9 @@ enum Move {
     Lodge(Cell, Option<(PondId, usize)>, String),
     Adjust(PondId, Job, i32),
     Repair(BuildingId),
-    Balance(BuildingId),
-    Supply(BuildingId),
-    District(Cell, Cell),
+    Explore(&'static str, Action),
     Cancel(BuildingId),
     Candidate(sim::society::RequestId),
-    Leader(PondId, BeaverId),
     Visit(NoticeAt, MapLens),
     Ledger(LedgerTab),
     Housing(Option<(PondId, usize)>, Vec<(BeaverId, String)>),
@@ -132,9 +145,12 @@ enum Step {
     Note(String),
     Button(H),
     Show(H),
-    Place(Kind, Cell, Cell),
+    Category(Kind),
     Mouse(Cell, bool),
+    Work(BeaverId, BuildingId),
     ToolbarClick,
+    Level(BuildingId, Cell),
+    Harvest(sim::fields::HarvestAt),
     Accept(sim::society::RequestId),
     Resume,
 }
@@ -144,14 +160,77 @@ fn focus(a: Cell, b: Cell) -> H {
 }
 
 fn place(q: &mut Steps, k: Kind, a: Cell, b: Cell, note: Option<String>) {
-    q.push_back((1.6, Step::Place(k, a, b)));
+    q.extend([(0.6, Step::Category(k)), (0.7, Step::Button(H::Pick(k))), (1.3, Step::Show(focus(a, b)))]);
     if let Some(text) = note {
         q.push_back((6., Step::Note(text)));
     }
     q.extend([(0.4, Step::Mouse(a, true)), (1.6, Step::Mouse(b, false))]);
-    if a != b {
+    if Tool::Place(k).is_line() {
         q.push_back((1.8, Step::Button(H::ConfirmLine)));
     }
+}
+
+fn demonstrate(q: &mut Steps, action: Action) {
+    use sim::Command as C;
+    use Step::*;
+    let site = |id| Show(H::GoTo(NoticeAt::Building(id)));
+    let pond_panel = |id, panel| [(0.8, Show(H::ManagePond(id))), (1.4, Button(H::TogglePondOptions(id, panel)))];
+    match action {
+        Action::Order(cmd) => {
+            match cmd {
+                C::SetAutoAssign { pond, .. } => q.extend([
+                    (0.4, Show(H::SelectPond(pond))), (1.1, Show(H::Overlay(Some(Overlay::Colony(ColonyTab::Work))))),
+                ]),
+                C::SetSupply { pond, .. } | C::SetPondProject { pond, .. } => q.push_back((1.6, Show(H::OpenSupply(pond)))),
+                C::SetSuccessor { pond, .. } | C::SetPondLeader { pond, .. } => q.extend(pond_panel(pond, hud::PondOptions::Leader)),
+                C::SetPondDirective { pond, .. } | C::SetRoutine { pond, .. } => q.extend(pond_panel(pond, hud::PondOptions::Directive)),
+                C::MigrateFamily { lodge, .. } => q.extend([(1.2, site(lodge)), (1.3, Button(H::MigrateInto(lodge)))]),
+                C::PairBeavers { a, .. } => q.extend([
+                    (1.0, Show(H::Overlay(Some(Overlay::Colony(ColonyTab::Pairing))))),
+                    (1.5, Button(H::PickPair(Some(a)))),
+                ]),
+                C::SetBalance { building, .. } | C::SetPaused { building, .. } | C::StaffBuilding { building, .. }
+                | C::SetUpkeep { building, .. } | C::TransferBuilding { building, .. } | C::Refit { building, .. }
+                | C::FillStore { store: building, .. } => q.push_back((1.6, site(building))),
+                _ => return,
+            }
+            q.push_back((1.6, Button(H::Cmd(cmd))));
+        }
+        Action::Work(who, id, cell) => q.extend([
+            (1.5, Show(H::GoTo(NoticeAt::Beaver(who)))), (0.4, Button(H::Follow(who))),
+            (1.4, Show(focus(cell, cell))), (1.6, Work(who, id)),
+        ]),
+        Action::Found(a, b, food, cell) => {
+            let plan = hud::Founding { food: 4, ..default() };
+            let pair = hud::Founding { first: Some(a), ..plan };
+            q.extend([
+                (0.8, Show(H::Overlay(Some(Overlay::Colony(ColonyTab::Ponds))))),
+                (1.2, Button(H::PlanFounding(Some(plan)))),
+                (1.2, Button(H::PlanFounding(Some(pair)))),
+            ]);
+            if food != plan.food { q.push_back((0.6, Button(H::PlanFounding(Some(hud::Founding { food, ..pair }))))); }
+            q.push_back((0.4, Button(H::ChooseShore(a, b, food, None))));
+            draw(q, cell, cell);
+        }
+        Action::Plant(sp, a, b) => {
+            q.extend([(0.6, Category(Kind::field())), (1.4, Button(H::Pick(Kind::field()))), (0.4, Button(H::StartField(sp)))]);
+            draw(q, a, b);
+            q.push_back((1.6, Harvest(if sp.is_tree() { sim::fields::HarvestAt::Early } else { sim::fields::HarvestAt::Full })));
+        }
+        Action::Dig(kind, a, b) => place(q, kind, a, b, None),
+        Action::Opening(id, cell, kind) => {
+            q.extend([(1.5, site(id)), (0.6, Button(H::Opening(id, kind)))]);
+            draw(q, cell, cell);
+        }
+        Action::Level(id, cell) => q.extend([(1.2, site(id)), (0.9, Button(H::GateChip(id, cell))), (1.7, Level(id, cell))]),
+        Action::Dam(id, growth) => q.extend([(1.5, site(id)), (1.8, Button(H::GrowDam(id, growth)))]),
+        Action::Canal(id, growth) => q.extend([(1.5, site(id)), (1.8, Button(H::GrowCanal(id, growth)))]),
+    }
+}
+
+fn draw(q: &mut Steps, a: Cell, b: Cell) {
+    q.extend([(0.2, Step::ToolbarClick), (1.3, Step::Show(focus(a, b))),
+        (0.7, Step::Mouse(a, true)), (1.7, Step::Mouse(b, false))]);
 }
 
 fn play(
@@ -167,6 +246,7 @@ fn play(
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     actions: Query<&H>,
     flow: Res<Flow>,
+    selection: Res<Selection>,
 ) {
     let now = time.elapsed_secs();
     let p = &mut *playback;
@@ -194,14 +274,26 @@ fn play(
                     bevy::ui::FocusPolicy::Pass, Pickable::IGNORE,
                 )).id());
             }
-            Step::Show(b) => out.push(b),
-            Step::Place(k,a,b) => {
-                point.0 = Some(a);
-                out.extend([focus(a,b), H::Pick(k)]);
+            Step::Show(b) => {
+                if let H::GoTo(NoticeAt::Spot((x, y))) = b { point.cell = Some((x as usize, y as usize)); }
+                out.push(b);
+            }
+            Step::Category(k) => {
+                if let Some(cat) = k.category() && hud.build_cat != Some(cat) {
+                    out.push(H::BuildCategory(cat));
+                }
             }
             Step::Button(b) => {
+                if matches!(b, H::GateChip(id, c) if hud.gate_sel == Some((id, c))) { return; }
                 if actions.iter().any(|a| *a == b) {
                     out.push(b);
+                } else {
+                    p.steps.retain(|(_, step)| matches!(step, Step::Resume));
+                }
+            }
+            Step::Work(who, id) => {
+                if hud.tool == Tool::None && hud.selected_beavers(*selection) == [who] {
+                    point.work = Some(id);
                 }
             }
             Step::ToolbarClick => {
@@ -209,8 +301,19 @@ fn play(
                 mouse.release(MouseButton::Left);
             }
             Step::Mouse(c, down) => {
-                if !down || (matches!(hud.tool, Tool::Place(_) | Tool::District(_)) && sim.0.fog.explored(c)) {
-                    *point = Pointer(Some(c), Some(down));
+                if !down || (matches!(hud.tool, Tool::Place(_) | Tool::Found(..) | Tool::Field(_) | Tool::Opening(..)) && sim.0.fog.explored(c)) {
+                    point.cell = Some(c);
+                    point.left = Some(down);
+                }
+            }
+            Step::Level(id, at) => {
+                if let Some(b) = actions.iter().find(|b| matches!(b, H::Cmd(sim::Command::SetGate { building, cell, setting: sim::GateSetting::Level(_) })
+                    if *building == id && *cell == at)) { out.push(b.clone()); }
+            }
+            Step::Harvest(harvest) => {
+                if let Selection::Field(field) = *selection {
+                    let b = H::Cmd(sim::Command::SetFieldHarvest { field, harvest });
+                    if actions.iter().any(|a| *a == b) { out.push(b); }
                 }
             }
             Step::Accept(request) => {
@@ -222,7 +325,7 @@ fn play(
                 }
             }
             Step::Resume => {
-                point.0 = None;
+                point.cell = None;
                 out.extend([H::CancelTool, H::Overlay(None), H::Speed(Speed::X3)]);
             }
         }
@@ -259,29 +362,22 @@ fn play(
         }
         Move::Build(k, a, b) => {
             p.next = now;
-            let trial = k.docks_rafts() && view.link.is_some();
+            let trial = k.docks_rafts() && !view.links.is_empty();
             place(q, k, a, b, trial.then(|| format!("Test landing at {}, {}  /  keep the freight route open\nCheck the gap to deep water before cutting a canal.", a.0, a.1)));
         }
-        Move::District(a, b) => {
-            out.extend([focus(a, b), H::DrawDistrict(None)]);
-            point.0 = Some(a);
-            p.next = now + 0.1;
-            q.push_back((1.5, ToolbarClick));
-            q.push_back((0.4, Mouse(a, true)));
-            q.push_back((1.6, Mouse(b, false)));
+        Move::Explore(why, action) => {
+            let note = if let Action::Order(sim::Command::SetSupply { pond, good, policy }) = &action {
+                format!("{why} · {}\n{} in store · {} {} · reserve {}", view.pond_name(*pond), view.local(*pond, *good), match policy.mode {
+                    sim::economy::Mode::Retain => "Retain", sim::economy::Mode::Share => "Share", sim::economy::Mode::Import => "Import",
+                }, good.name(), policy.reserve)
+            } else { why.into() };
+            q.push_back((2.3, Note(note)));
+            demonstrate(q, action);
         }
         Move::Adjust(pond, role, delta) => {
             out.extend([H::SelectPond(pond), H::Overlay(Some(Overlay::Colony(ColonyTab::Work)))]);
             q.push_back((1.4, Button(H::Cmd(sim::Command::AdjustRole { pond, role, delta }))));
             wait = 0.65;
-        }
-        Move::Leader(pond, id) => {
-            out.extend([
-                H::SelectPond(pond),
-                H::Overlay(Some(Overlay::Colony(ColonyTab::Ponds))),
-                H::TogglePondOptions(pond, hud::PondOptions::Leader),
-            ]);
-            q.push_back((2., Button(H::Cmd(sim::Command::SetPondLeader { pond, beaver: Some(id) }))));
         }
         Move::Candidate(id) => {
             out.push(H::Overlay(Some(Overlay::Ledger(LedgerView::candidate(id)))));
@@ -291,15 +387,6 @@ fn play(
         Move::Cancel(id) => {
             out.push(H::GoTo(NoticeAt::Building(id)));
             q.push_back((1., Button(H::RemoveSite(id, false))));
-        }
-        Move::Balance(id) | Move::Supply(id) => {
-            out.push(H::GoTo(NoticeAt::Building(id)));
-            let cmd = if matches!(action, Move::Balance(_)) {
-                sim::Command::SetBalance { building: id, on: true }
-            } else {
-                sim::Command::PreparePond { store: id, on: true }
-            };
-            q.push_back((1.6, Button(H::Cmd(cmd))));
         }
         Move::Repair(building) => {
             out.push(H::GoTo(NoticeAt::Building(building)));

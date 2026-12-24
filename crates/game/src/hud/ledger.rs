@@ -170,9 +170,9 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
         return;
     }
     u.row(6.0, |r| {
-        r.small_button(Some(Icon::Pond), Some("Draw new pond district"), Some(HudAction::DrawDistrict(None)),
-            Tip::name("Separate a local economy").line("Families follow their lodge", "Stores follow their centre"), Small::Idle);
-        r.text("Select a name to manage its district or Pop / Cap to inspect housing", 11.0, MUTED);
+        r.small_button(Some(Icon::Pond), Some("Found a pond"), Some(HudAction::PlanFounding(Some(super::Founding { food: 4, ..default() }))),
+            Tip::name("Choose a household and a shore"), Small::Idle);
+        r.text("Select a pond to manage it or Pop / Cap to inspect housing", 11.0, MUTED);
     });
     let goods: Vec<Good> = Good::all().filter(|&g| {
         super::panels::staple(g) || infos.iter().any(|p| {
@@ -243,7 +243,7 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
                 if wet != p.water_cells {
                     rows.text(format!("Since opening · {wet} → {} wet cells · {:+.2} habitat capacity", p.water_cells, (p.water_cells as f32 - wet as f32) / CELLS_PER_BEAVER), 12.0, WATER);
                 }
-                rows.text("Crowding hurts mood, work, rest and conception. Expand flooded area or redraw the district to include more water.", 12.0, MUTED);
+                rows.text("Crowding hurts mood, work, rest and conception. Expand the pond or settle another shore.", 12.0, MUTED);
                 rows.bold(format!("Empty completed lodges · {local} here · {} colony-wide · {unfinished} unfinished here", empty.len()), 13.0, INK);
                 rows.text("Age / move-out age below. Single adults leaving parents need an empty lodge anywhere in the colony or they leave.", 12.0, MUTED);
                 for lodge in &p.lodges {
@@ -368,7 +368,7 @@ fn paced_job(s: &sim::SimState, b: &Beaver) -> Option<sim::colony::Job> {
 pub(super) fn pace(s: &sim::SimState, b: &Beaver) -> Option<(f32, Tip)> {
     let wf = sim::agents::work_factors(b, paced_job(s, b)?);
     let mut tip = Tip::name("Pace").with_value(times(wf.total()));
-    for (name, f) in [("Skill", wf.skill_x), ("Traits & aura", wf.trait_x), ("Mood", wf.mood_x), ("Health", wf.health_x), ("Rest", wf.rest_x), ("Age", wf.age_x)] {
+    for (name, f) in [("Skill", wf.skill_x), ("Traits", wf.trait_x), ("Mood", wf.mood_x), ("Health", wf.health_x), ("Rest", wf.rest_x), ("Age", wf.age_x)] {
         if (f - 1.0).abs() > 0.005 { tip = tip.line(name, times(f)); }
     }
     Some((wf.total(), tip))
@@ -612,6 +612,59 @@ fn works_tab(c: &Ctx, u: &mut Ui) {
     }
 }
 
+fn trade_book(s: &sim::SimState, u: &mut Ui) {
+    use sim::economy::{self, Mode};
+    let shipments = economy::shipments(s);
+    u.rule();
+    u.bold("Supply policies", 14.0, INK);
+    u.text("Click a pond to set reserves, share surplus or request imports. A rafter at either landing can carry a load.", 11.0, MUTED);
+    for p in sim::ponds::list(s).into_iter().filter(|p| p.settled) {
+        let orders = s.ponds.orders.get(&p.id);
+        u.row(8.0, |r| {
+            r.small_button(Some(Icon::Pond), Some(&p.name), Some(HudAction::OpenSupply(p.id)), Tip::name("Edit supply policies"), Small::Idle);
+            if let Some(id) = economy::project(s, p.id) && let Some(b) = s.buildings.building(id) {
+                r.text(format!("{} #{}", b.kind.name(), id.0), 11.0, ACCENT).action(HudAction::GoTo(NoticeAt::Building(id)));
+            }
+            for duty in [sim::content::Duty::Gather, sim::content::Duty::Haul, sim::content::Duty::Raft, sim::content::Duty::Build] {
+                let names = s.colony.beavers.iter().filter(|b| s.ponds.beaver_pond_of(b.id) == p.id
+                    && sim::jobs::role_of(s, b.id).is_some_and(|j| j.duty() == duty)).map(|b| b.name.as_str()).collect::<Vec<_>>();
+                let label = match duty { sim::content::Duty::Gather => "Gather", sim::content::Duty::Haul => "Haul", sim::content::Duty::Raft => "Raft", _ => "Build" };
+                r.text(format!("{label} {}", names.len()), 11.0, MUTED).tip(Tip::name(label).line("Assigned", names.join(", ")));
+            }
+        }).style(|n| n.flex_wrap = FlexWrap::Wrap);
+        for g in Good::all() {
+            let rule = economy::policy(s, p.id, g);
+            let sent = orders.and_then(|o| o.delivered.get(&g)).copied().unwrap_or_default();
+            let received = orders.and_then(|o| o.received.get(&g)).copied().unwrap_or_default();
+            let aboard = economy::incoming(s, p.id, g);
+            if rule == economy::Policy::default() && sent + received + aboard == 0.0 { continue; }
+            let stock = sim::ponds::pond_stock(s, p.id, g).0;
+            let target = economy::target(s, p.id, g);
+            let mode = match rule.mode { Mode::Share => "Share", Mode::Import => "Import", Mode::Retain => "Retain" };
+            let wait = economy::import_wait(s, &shipments, p.id, g);
+            u.row(8.0, |r| {
+                r.icon(good_icon(g), 14.0, good_color(g));
+                r.bold(format!("{mode} {}", g.name()), 11.0, INK).style(|n| n.width = Val::Px(98.0));
+                r.text(format!("Here {stock:.1}  ·  Target {target:.1}  ·  Aboard {aboard:.1}  ·  Sent {sent:.1}  ·  Received {received:.1}"), 11.0, INK);
+                if let Some(why) = wait { r.text(why, 11.0, WARN); }
+            }).style(|n| n.flex_wrap = FlexWrap::Wrap);
+        }
+    }
+    for a in shipments {
+        let from = s.ponds.building_pond_of(a.from);
+        let to = s.ponds.building_pond_of(a.to);
+        let status = if a.loading(s) { "Collecting" } else if a.ready <= 0.0 { "Needs hauling" }
+            else if a.staffed(s) { "Ready" } else { "Needs rafter" };
+        u.row(6.0, |r| {
+            r.icon(good_icon(a.good), 14.0, good_color(a.good));
+            r.bold(format!("{} → {}", sim::ponds::pond_name(s, from), sim::ponds::pond_name(s, to)), 12.0, WATER);
+            r.text(format!("{:.1} of {:.1} {} staged", a.ready, a.amount, a.good.name()), 11.0, INK);
+            r.text(status, 11.0, if status.starts_with("Needs") { WARN } else { GOOD });
+            if a.priority { r.text("Priority", 11.0, ACCENT); }
+        }).action(HudAction::TraceRaft(a.from, Some(a.to))).tip(Tip::name("Trace this waterway"));
+    }
+}
+
 fn rafts_view(c: &Ctx, u: &mut Ui) {
     let s = c.s;
     let landings: Vec<_> = s.buildings.buildings.iter().filter(|b| b.kind.docks_rafts()).collect();
@@ -624,6 +677,22 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
         if let Some(pin) = &c.hud.probe { pin.revisit(s, r, None); }
         r.small_button(Some(Icon::Raft), Some("Rafts map (F6)"), Some(HudAction::SetLens(super::MapLens::Rafts)), Tip::name("Show raft routes and water depth on the map").key("F6"), Small::On);
     });
+    trade_book(s, u);
+    for route in sim::raft_landing::connected_routes(s) {
+        let works = sim::raft_landing::waterworks_on(s, &route.cells);
+        if works.is_empty() { continue; }
+        u.row(6.0, |r| {
+            let a = sim::ponds::pond_name(s, route.from_pond);
+            let b = sim::ponds::pond_name(s, route.to_pond);
+            r.text(format!("{a} ↔ {b} via"), 11.0, MUTED).action(HudAction::TraceRaft(route.from, Some(route.to)));
+            for id in works {
+                let owner = sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, id));
+                let b = s.buildings.building(id).unwrap();
+                r.small_button(Some(building_icon(b.kind)), Some(&format!("{owner} · {} #{}", b.kind.name(), id.0)),
+                    Some(HudAction::GoTo(NoticeAt::Building(id))), Tip::name("Inspect this part of the route"), Small::Idle);
+            }
+        }).style(|n| n.flex_wrap = FlexWrap::Wrap);
+    }
     if landings.is_empty() {
         empty_badge(u, Icon::Raft, Some(Tip::name("No raft landings yet").key("P")));
         return;
@@ -660,7 +729,7 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                 });
                 r.bold(format!("{}", f.amount.round() as i64), 12.0, good_color(f.good)).style(|n| n.width = Val::Px(74.0));
                 r.text(format!("{}", f.trips), 12.0, MUTED).style(|n| n.width = Val::Px(56.0));
-                let (st_lbl, st_col) = if f.active > 0 { (format!("{} sailing", f.active), GOOD) } else { ("Recent".into(), MUTED) };
+                let (st_lbl, st_col) = if f.active > 0 && !sim::raft_landing::route_operational(s, f.from, f.to) { ("Blocked".into(), WARN) } else if f.active > 0 { (format!("{} sailing", f.active), GOOD) } else { ("Recent".into(), MUTED) };
                 r.text(st_lbl, 12.0, st_col).style(|n| n.width = Val::Px(90.0));
             }).style(|n| n.padding = UiRect::vertical(Val::Px(2.0)));
         }
@@ -681,7 +750,6 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                 v
             };
             let blocked: Vec<_> = routes.iter().filter(|rt| rt.from == b.id || rt.to == b.id).collect();
-            let bal = s.work.balanced.contains(&b.id);
             let fill = s.work.fills.contains(&b.id);
             cards.col(6.0, |k| {
                 k.row(8.0, |r| {
@@ -698,8 +766,7 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                     }
                     r.spacer();
                     if b.is_complete() {
-                        r.pebble(Icon::Raft, 11.0, HudAction::Cmd(sim::Command::SetBalance { building: b.id, on: !bal }), if bal { Peb::Good } else { Peb::Idle })
-                            .tip(Tip::name(if bal { "Balancing ponds" } else { "Not balancing ponds" }).line(if bal { "Stop" } else { "Balance" }, ""));
+                        r.pebble(Icon::Raft, 11.0, HudAction::OpenSupply(pid), Peb::Idle).tip(Tip::name("Supply policies"));
                         r.pebble(Icon::Up, 11.0, HudAction::Cmd(sim::Command::FillStore { store: b.id, on: !fill }), if fill { Peb::Good } else { Peb::Idle })
                             .tip(Tip::name(if fill { "Filling from pond stores" } else { "Not filling" }).line(if fill { "Stop" } else { "Fill" }, ""));
                     }
@@ -735,7 +802,13 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                                     let name = s.colony.beaver(who).map_or_else(|| "Rafter".into(), |x| x.name.clone());
                                     r.bold(name, 11.0, INK).action(HudAction::GoTo(NoticeAt::Beaver(who)));
                                     if let Some(sim::agents::Task::Raft { from, to, good, leg, .. }) = s.agents.get(who).map(|a| &a.task) {
-                                        let phase = match leg { 0..=2 => "Fetching", 3..=4 => "Delivering", _ => "Returning" };
+                                        let phase = match leg {
+                                            0..=2 => "Fetching",
+                                            3..=4 if !sim::raft_landing::route_operational(s, *from, *to) => "Waiting for water",
+                                            3..=4 => "Delivering",
+                                            _ => "Returning",
+                                        };
+                                        if let Some(l) = s.agents.get(who).and_then(|a| a.load) { r.bold(vol(l.amount), 11.0, INK); }
                                         r.icon(good_icon(*good), 13.0, good_color(*good));
                                         r.text(format!("{phase} {} → {}", sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, *from)), sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, *to))), 11.0, MUTED);
                                     }

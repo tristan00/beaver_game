@@ -56,13 +56,6 @@ impl GeneticTrait {
         }
     }
 
-    pub fn leader_summary(self) -> &'static str {
-        match self {
-            Self::Calm => "Pond: +15% crowd calm",
-            _ => "None",
-        }
-    }
-
     pub fn personal(self) -> Modifier {
         match self {
             Self::Stout => Modifier { load: 0.15, move_land: -0.06, ..Z },
@@ -73,13 +66,6 @@ impl GeneticTrait {
             Self::Keen => Modifier { sight: 0.20, ..Z },
             Self::Calm => Modifier { mood: 0.05, ..Z },
             Self::Hardy => Modifier { heal: 0.15, ..Z },
-        }
-    }
-
-    pub fn leader(self) -> Modifier {
-        match self {
-            Self::Calm => Modifier { crowd_ease: 0.15, ..Z },
-            _ => Z,
         }
     }
 
@@ -237,9 +223,7 @@ pub struct EpithetSpec {
     pub pool: &'static str,
     pub earned_by: &'static str,
     pub summary: &'static str,
-    pub leader_summary: &'static str,
     pub personal: Modifier,
-    pub leader: Modifier,
 }
 
 const fn s(
@@ -247,61 +231,59 @@ const fn s(
     pool: &'static str,
     earned_by: &'static str,
     summary: &'static str,
-    leader_summary: &'static str,
     personal: Modifier,
-    leader: Modifier,
 ) -> EpithetSpec {
-    EpithetSpec { tier, pool, earned_by, summary, leader_summary, personal, leader }
+    EpithetSpec { tier, pool, earned_by, summary, personal }
 }
 
 const Z: Modifier = Modifier::ZERO;
 
 const SPECS: [EpithetSpec; 42] = [
-    s(1, "epithet/t1/quickpaw", "Early building skill", "+8% steady", "Pond: +3% steady", Modifier { steady: 0.08, ..Z }, Modifier { steady: 0.03, ..Z }),
-    s(1, "epithet/t1/sharpchip", "Early felling skill", "+5% work", "Pond: +2% work", Modifier { work: 0.05, ..Z }, Modifier { work: 0.02, ..Z }),
-    s(1, "epithet/t1/swiftgrazer", "Early foraging skill", "-5% hunger", "Pond: -2% hunger", Modifier { hunger: -0.05, ..Z }, Modifier { hunger: -0.02, ..Z }),
-    s(1, "epithet/t1/surefoot", "Early hauling skill", "+8% load ease", "Pond: +3% load ease", Modifier { load_ease: 0.08, ..Z }, Modifier { load_ease: 0.03, ..Z }),
-    s(1, "epithet/t1/mudslinger", "Early mud digging skill", "+5% swim", "Pond: +2% swim", Modifier { move_swim: 0.05, ..Z }, Modifier { move_swim: 0.02, ..Z }),
-    s(1, "epithet/t1/stonepicker", "Early pebbling skill", "+6% load", "Pond: +3% load", Modifier { load: 0.06, ..Z }, Modifier { load: 0.03, ..Z }),
-    s(1, "epithet/t1/patchpaw", "Early mending skill", "+6% rest", "Pond: +3% rest", Modifier { rest: 0.06, ..Z }, Modifier { rest: 0.03, ..Z }),
-    s(1, "epithet/t1/watchful", "Early sentry skill", "+10% predator sight", "Pond: +4% predator sight", Modifier { sight: 0.10, ..Z }, Modifier { sight: 0.04, ..Z }),
-    s(1, "epithet/t1/poler", "Early rafting skill", "+6% swim", "Pond: +3% swim", Modifier { move_swim: 0.06, ..Z }, Modifier { move_swim: 0.03, ..Z }),
-    s(1, "epithet/t1/stoutheart", "Stout trait and experience", "+6% load", "Pond: +3% load", Modifier { load: 0.06, ..Z }, Modifier { load: 0.03, ..Z }),
-    s(1, "epithet/t1/swifttail", "Broad-tailed trait and experience", "+6% swim", "Pond: +3% swim", Modifier { move_swim: 0.06, ..Z }, Modifier { move_swim: 0.03, ..Z }),
-    s(1, "epithet/t1/thickcoat", "Thick-coated trait and experience", "-8% cold harm", "Pond: -3% cold harm", Modifier { cold: -0.08, ..Z }, Modifier { cold: -0.03, ..Z }),
-    s(1, "epithet/t1/keeneye", "Keen trait and experience", "+8% learning", "Pond: +4% learning", Modifier { learn: 0.08, ..Z }, Modifier { learn: 0.04, ..Z }),
+    s(1, "epithet/t1/quickpaw", "Early building skill", "+8% steady", Modifier { steady: 0.08, ..Z }),
+    s(1, "epithet/t1/sharpchip", "Early felling skill", "+5% work", Modifier { work: 0.05, ..Z }),
+    s(1, "epithet/t1/swiftgrazer", "Early foraging skill", "-5% hunger", Modifier { hunger: -0.05, ..Z }),
+    s(1, "epithet/t1/surefoot", "Early hauling skill", "+8% load ease", Modifier { load_ease: 0.08, ..Z }),
+    s(1, "epithet/t1/mudslinger", "Early mud digging skill", "+5% swim", Modifier { move_swim: 0.05, ..Z }),
+    s(1, "epithet/t1/stonepicker", "Early pebbling skill", "+6% load", Modifier { load: 0.06, ..Z }),
+    s(1, "epithet/t1/patchpaw", "Early mending skill", "+6% rest", Modifier { rest: 0.06, ..Z }),
+    s(1, "epithet/t1/watchful", "Early sentry skill", "+10% predator sight", Modifier { sight: 0.10, ..Z }),
+    s(1, "epithet/t1/poler", "Early rafting skill", "+6% swim", Modifier { move_swim: 0.06, ..Z }),
+    s(1, "epithet/t1/stoutheart", "Stout trait and experience", "+6% load", Modifier { load: 0.06, ..Z }),
+    s(1, "epithet/t1/swifttail", "Broad-tailed trait and experience", "+6% swim", Modifier { move_swim: 0.06, ..Z }),
+    s(1, "epithet/t1/thickcoat", "Thick-coated trait and experience", "-8% cold harm", Modifier { cold: -0.08, ..Z }),
+    s(1, "epithet/t1/keeneye", "Keen trait and experience", "+8% learning", Modifier { learn: 0.08, ..Z }),
 
-    s(2, "epithet/t2/damwright", "Mastery of dam building", "+10% work", "Pond: +5% work", Modifier { work: 0.10, ..Z }, Modifier { work: 0.05, ..Z }),
-    s(2, "epithet/t2/lodgebuilder", "Mastery of colony building", "+15% steady", "Pond: +6% steady", Modifier { steady: 0.15, ..Z }, Modifier { steady: 0.06, ..Z }),
-    s(2, "epithet/t2/timberjack", "Mastery of felling trees", "+10% load", "Pond: +5% load", Modifier { load: 0.10, ..Z }, Modifier { load: 0.05, ..Z }),
-    s(2, "epithet/t2/foragewise", "Mastery of foraging", "-8% hunger", "Pond: -4% hunger", Modifier { hunger: -0.08, ..Z }, Modifier { hunger: -0.04, ..Z }),
-    s(2, "epithet/t2/deepdiver", "Mastery of water foraging", "+10% swim", "Pond: +5% swim", Modifier { move_swim: 0.10, ..Z }, Modifier { move_swim: 0.05, ..Z }),
-    s(2, "epithet/t2/packhorse", "Mastery of hauling", "+18% load ease", "Pond: +8% load ease", Modifier { load_ease: 0.18, ..Z }, Modifier { load_ease: 0.08, ..Z }),
-    s(2, "epithet/t2/rafter", "Mastery of rafting", "+12% load", "Pond: +6% load", Modifier { load: 0.12, ..Z }, Modifier { load: 0.06, ..Z }),
-    s(2, "epithet/t2/mender", "Mastery of mending", "+10% rest", "Pond: +5% rest", Modifier { rest: 0.10, ..Z }, Modifier { rest: 0.05, ..Z }),
-    s(2, "epithet/t2/warden", "Mastery of keeping watch", "+16% predator sight", "Pond: +8% predator sight", Modifier { sight: 0.16, ..Z }, Modifier { sight: 0.08, ..Z }),
-    s(2, "epithet/t2/stonewright", "Mastery of pebbling", "+8% work", "Pond: +4% work", Modifier { work: 0.08, ..Z }, Modifier { work: 0.04, ..Z }),
-    s(2, "epithet/t2/muddelver", "Mastery of mud digging", "+10% work", "Pond: +4% work", Modifier { work: 0.10, ..Z }, Modifier { work: 0.04, ..Z }),
+    s(2, "epithet/t2/damwright", "Mastery of dam building", "+10% work", Modifier { work: 0.10, ..Z }),
+    s(2, "epithet/t2/lodgebuilder", "Mastery of colony building", "+15% steady", Modifier { steady: 0.15, ..Z }),
+    s(2, "epithet/t2/timberjack", "Mastery of felling trees", "+10% load", Modifier { load: 0.10, ..Z }),
+    s(2, "epithet/t2/foragewise", "Mastery of foraging", "-8% hunger", Modifier { hunger: -0.08, ..Z }),
+    s(2, "epithet/t2/deepdiver", "Mastery of water foraging", "+10% swim", Modifier { move_swim: 0.10, ..Z }),
+    s(2, "epithet/t2/packhorse", "Mastery of hauling", "+18% load ease", Modifier { load_ease: 0.18, ..Z }),
+    s(2, "epithet/t2/rafter", "Mastery of rafting", "+12% load", Modifier { load: 0.12, ..Z }),
+    s(2, "epithet/t2/mender", "Mastery of mending", "+10% rest", Modifier { rest: 0.10, ..Z }),
+    s(2, "epithet/t2/warden", "Mastery of keeping watch", "+16% predator sight", Modifier { sight: 0.16, ..Z }),
+    s(2, "epithet/t2/stonewright", "Mastery of pebbling", "+8% work", Modifier { work: 0.08, ..Z }),
+    s(2, "epithet/t2/muddelver", "Mastery of mud digging", "+10% work", Modifier { work: 0.10, ..Z }),
 
-    s(3, "deed/dam", "Major dam construction", "+18% work", "Pond: +10% work", Modifier { work: 0.18, ..Z }, Modifier { work: 0.10, ..Z }),
-    s(3, "deed/canal", "Major canal excavation", "+18% swim", "Pond: +10% swim", Modifier { move_swim: 0.18, ..Z }, Modifier { move_swim: 0.10, ..Z }),
-    s(3, "deed/basin", "Major dug pond excavation", "+18% work", "Pond: +10% work", Modifier { work: 0.18, ..Z }, Modifier { work: 0.10, ..Z }),
-    s(3, "deed/lodges", "Built many lodges", "+15% rest", "Pond: +12% rest", Modifier { rest: 0.15, ..Z }, Modifier { rest: 0.12, ..Z }),
-    s(3, "deed/leaks", "Sealed many dam leaks", "+25% steady", "Pond: +12% steady", Modifier { steady: 0.25, ..Z }, Modifier { steady: 0.12, ..Z }),
-    s(3, "deed/great_trees", "Felled mighty timber", "+20% load", "Pond: +10% load", Modifier { load: 0.20, ..Z }, Modifier { load: 0.10, ..Z }),
-    s(3, "deed/winter_food", "Fed the colony through winter", "-20% cold harm", "Pond: -15% cold harm", Modifier { cold: -0.20, ..Z }, Modifier { cold: -0.15, ..Z }),
-    s(3, "deed/to_cache", "Major colony provisioner", "-15% hunger", "Pond: -10% hunger", Modifier { hunger: -0.15, ..Z }, Modifier { hunger: -0.10, ..Z }),
-    s(3, "deed/rafted", "Master of river trade and swimming", "+25% load ease", "Pond: +15% load ease", Modifier { load_ease: 0.25, ..Z }, Modifier { load_ease: 0.15, ..Z }),
-    s(3, "deed/wolves", "Defended against many predators", "+30% predator sight", "Pond: +20% predator sight", Modifier { sight: 0.30, ..Z }, Modifier { sight: 0.20, ..Z }),
-    s(3, "deed/kits", "Raised a great family", "+8% mood", "Pond: +20% crowd calm", Modifier { mood: 0.08, ..Z }, Modifier { crowd_ease: 0.20, ..Z }),
+    s(3, "deed/dam", "Major dam construction", "+18% work", Modifier { work: 0.18, ..Z }),
+    s(3, "deed/canal", "Major canal excavation", "+18% swim", Modifier { move_swim: 0.18, ..Z }),
+    s(3, "deed/basin", "Major dug pond excavation", "+18% work", Modifier { work: 0.18, ..Z }),
+    s(3, "deed/lodges", "Built many lodges", "+15% rest", Modifier { rest: 0.15, ..Z }),
+    s(3, "deed/leaks", "Sealed many dam leaks", "+25% steady", Modifier { steady: 0.25, ..Z }),
+    s(3, "deed/great_trees", "Felled mighty timber", "+20% load", Modifier { load: 0.20, ..Z }),
+    s(3, "deed/winter_food", "Fed the colony through winter", "-20% cold harm", Modifier { cold: -0.20, ..Z }),
+    s(3, "deed/to_cache", "Major colony provisioner", "-15% hunger", Modifier { hunger: -0.15, ..Z }),
+    s(3, "deed/rafted", "Master of river trade and swimming", "+25% load ease", Modifier { load_ease: 0.25, ..Z }),
+    s(3, "deed/wolves", "Defended against many predators", "+30% predator sight", Modifier { sight: 0.30, ..Z }),
+    s(3, "deed/kits", "Raised a great family", "+8% mood", Modifier { mood: 0.08, ..Z }),
 
-    s(4, "legend/great_builder", "Historic legend of colony architecture", "+25% work", "Pond: +15% work", Modifier { work: 0.25, ..Z }, Modifier { work: 0.15, ..Z }),
-    s(4, "legend/valley_shaper", "Historic legend of canals, ponds, and dams", "+25% swim", "Pond: +15% swim", Modifier { move_swim: 0.25, ..Z }, Modifier { move_swim: 0.15, ..Z }),
-    s(4, "legend/wintershield", "Historic legend of winter survival", "-30% cold harm", "Pond: -20% cold harm", Modifier { cold: -0.30, ..Z }, Modifier { cold: -0.20, ..Z }),
-    s(4, "legend/wolfscourge", "Historic legend of colony watch", "+40% predator sight", "Pond: +25% predator sight", Modifier { sight: 0.40, ..Z }, Modifier { sight: 0.25, ..Z }),
-    s(4, "legend/river_king", "Historic legend of pond leadership", "+12% mood", "Pond: +25% crowd calm", Modifier { mood: 0.12, ..Z }, Modifier { crowd_ease: 0.25, ..Z }),
-    s(4, "legend/first_father", "Historic legend of lineage and elders", "+25% healing", "Pond: +18% healing", Modifier { heal: 0.25, ..Z }, Modifier { heal: 0.18, ..Z }),
-    s(4, "legend/grand_navigator", "Historic legend of river rafting", "+30% load", "Pond: +18% load", Modifier { load: 0.30, ..Z }, Modifier { load: 0.18, ..Z }),
+    s(4, "legend/great_builder", "Historic legend of colony architecture", "+25% work", Modifier { work: 0.25, ..Z }),
+    s(4, "legend/valley_shaper", "Historic legend of canals, ponds, and dams", "+25% swim", Modifier { move_swim: 0.25, ..Z }),
+    s(4, "legend/wintershield", "Historic legend of winter survival", "-30% cold harm", Modifier { cold: -0.30, ..Z }),
+    s(4, "legend/wolfscourge", "Historic legend of colony watch", "+40% predator sight", Modifier { sight: 0.40, ..Z }),
+    s(4, "legend/river_king", "Historic legend of pond leadership", "+12% mood", Modifier { mood: 0.12, ..Z }),
+    s(4, "legend/first_father", "Historic legend of lineage and elders", "+25% healing", Modifier { heal: 0.25, ..Z }),
+    s(4, "legend/grand_navigator", "Historic legend of river rafting", "+30% load", Modifier { load: 0.30, ..Z }),
 ];
 
 impl EpithetKind {
@@ -325,11 +307,6 @@ pub fn epithet_mods(epithets: &[Epithet]) -> Modifier {
     epithets.iter().fold(Z, |acc, e| acc.add(e.kind.spec().personal))
 }
 
-pub fn leader_aura(leader: &Beaver) -> Modifier {
-    let base = leader.genetic_traits.iter().fold(Z, |acc, t| acc.add(t.leader()));
-    leader.epithets.iter().fold(base, |acc, e| acc.add(e.kind.spec().leader))
-}
-
-pub fn beaver_mods(b: &Beaver, pond_aura: Modifier) -> Modifier {
-    genetic_mods(&b.genetic_traits, b.outbred).add(epithet_mods(&b.epithets)).add(pond_aura)
+pub fn beaver_mods(b: &Beaver) -> Modifier {
+    genetic_mods(&b.genetic_traits, b.outbred).add(epithet_mods(&b.epithets))
 }

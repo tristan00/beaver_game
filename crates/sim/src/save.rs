@@ -2,7 +2,7 @@ use crate::SimState;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const FORMAT: u32 = 38;
+pub const FORMAT: u32 = 40;
 const LEGACY_FORMAT: u32 = 28;
 const MAGIC: [u8; 8] = *b"BEAVSAVE";
 
@@ -35,18 +35,17 @@ fn encode_with_header(sim: &SimState, header: &Header) -> Result<Vec<u8>, String
     out.extend_from_slice(&(head.len() as u32).to_le_bytes());
     out.extend_from_slice(&head);
     out.extend_from_slice(&body);
-    out.extend(postcard::to_stdvec(&sim.ponds.rotation_turns).map_err(|e| format!("could not write directive rotation: {e}"))?);
+    if header.format < 40 { out.push(0); }
     let targets: std::collections::BTreeMap<_, _> = sim.agents.by_id.values().filter(|a| a.retarget || a.watch_days > 0.0).map(|a| (a.id, (a.retarget, a.watch_days))).collect();
     out.extend(postcard::to_stdvec(&targets).map_err(|e| format!("could not write target progress: {e}"))?);
     let excluded: std::collections::BTreeMap<_, _> = sim.agents.by_id.values().filter_map(|a| a.excluded_target.map(|c| (a.id, c))).collect();
     out.extend(postcard::to_stdvec(&excluded).map_err(|e| format!("could not write retarget exclusions: {e}"))?);
     out.extend(postcard::to_stdvec(&sim.continuation()).map_err(|e| format!("could not write continuation state: {e}"))?);
-    if header.format >= 37 {
-        out.extend(postcard::to_stdvec(&sim.ponds.districts).map_err(|e| format!("could not write pond districts: {e}"))?);
+    if header.format >= 39 {
+        let p = &sim.ponds;
+        out.extend(postcard::to_stdvec(&(&p.history, &p.founding, &p.expeditions)).map_err(|e| e.to_string())?);
     }
-    if header.format >= 38 {
-        out.extend(postcard::to_stdvec(&(&sim.ponds.provisions, &sim.ponds.history)).map_err(|e| e.to_string())?);
-    }
+    if header.format >= 40 { out.extend(postcard::to_stdvec(&sim.ponds.orders).map_err(|e| e.to_string())?); }
     Ok(out)
 }
 
@@ -74,10 +73,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
     };
     let unreadable = |e| format!("this save was made by a different build ({}) and cannot be read: {e}", header.version);
     let (mut sim, rest): (SimState, _) = postcard::take_from_bytes(body).map_err(unreadable)?;
-    let rest = if header.format >= 32 {
-        let (turns, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
-        sim.ponds.rotation_turns = turns;
-        rest
+    let rest = if (32..40).contains(&header.format) {
+        postcard::take_from_bytes::<std::collections::BTreeMap<crate::ponds::PondId, u64>>(rest).map_err(unreadable)?.1
     } else if header.format == 30 {
         postcard::take_from_bytes::<std::collections::BTreeSet<crate::colony::BeaverId>>(rest)
             .map_err(unreadable)?.1
@@ -96,16 +93,27 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
         let (c, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
         (Some(c), rest)
     } else { (None, rest) };
-    let rest = if header.format >= 37 {
-        let (districts, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
-        sim.ponds.districts = districts;
-        rest
-    } else { rest };
-    let rest = if header.format >= 38 {
+    let rest = if header.format >= 39 {
         let (records, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
-        (sim.ponds.provisions, sim.ponds.history) = records;
+        (sim.ponds.history, sim.ponds.founding, sim.ponds.expeditions) = records;
         rest
+    } else if header.format >= 37 {
+        let (_, rest) = postcard::take_from_bytes::<std::collections::BTreeMap<crate::ponds::PondId, crate::work::Area>>(rest).map_err(unreadable)?;
+        if header.format == 38 {
+            let (_, rest) = postcard::take_from_bytes::<std::collections::BTreeSet<crate::buildings::BuildingId>>(rest).map_err(unreadable)?;
+            let (history, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
+            sim.ponds.history = history;
+            rest
+        } else { rest }
     } else { rest };
+    let rest = if header.format >= 40 {
+        let (orders, rest) = postcard::take_from_bytes(rest).map_err(unreadable)?;
+        sim.ponds.orders = orders;
+        rest
+    } else {
+        sim.work.balanced.retain(|&id| sim.buildings.building(id).is_some_and(|b| b.kind.balances()));
+        rest
+    };
     if !rest.is_empty() { return Err("Unexpected data after the saved world".into()); }
     sim.resources.rebuild_index();
     let restored = continuation.is_some();
@@ -125,6 +133,12 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, SimState), String> {
     sim.water.sky = crate::weather::Sky::from_climate(&sim.water.env.climate);
     sim.colony.sky = sim.water.sky;
     if restored {
+        if header.format < 39 {
+            crate::ponds::invalidate(&mut sim);
+            crate::ponds::step(&mut sim);
+        } else {
+            crate::ponds::refresh_anchors(&mut sim);
+        }
         sim.instance = crate::next_instance();
         return Ok((header, sim));
     }
@@ -198,6 +212,42 @@ pub fn peek(path: &Path) -> Result<Header, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_38_and_39_keep_pond_history_stock_and_lodges_when_retiring_rectangles() {
+        use crate::buildings::{Building, BuildingId, BuildingKind, Good, Status};
+        let (_, mut s) = decode(include_bytes!("../tests/fixtures/format-28.sav")).unwrap();
+        let lodge = BuildingId(s.buildings.fresh_id());
+        let pid = crate::ponds::PondId(lodge.0);
+        s.buildings.buildings.push(Building::new(lodge, BuildingKind::home(), (10, 10), Status::Complete));
+        let store = BuildingId(s.buildings.fresh_id());
+        s.buildings.buildings.push(Building::new(store, BuildingKind::of("Stockpile"), (14, 10), Status::Complete));
+        s.buildings.stores.put_at(store, Good::food(), 9.0).unwrap();
+        let family = s.colony.spawn_founders(&[(10, 10)]);
+        for v in s.colony.beavers.iter_mut().filter(|v| v.family == family) { v.lodge = Some(lodge); }
+        crate::ponds::establish(&mut s, lodge, None);
+        crate::ponds::step(&mut s);
+        crate::names::step(&mut s);
+        let name = crate::ponds::pond_name(&s, pid);
+        let mut header = header_for(&s, "old district");
+        header.format = 39;
+        let (_, prior) = decode(&encode_with_header(&s, &header).unwrap()).unwrap();
+        assert_eq!(prior.ponds.founding[&pid], lodge);
+        assert!(crate::economy::shipments(&prior).is_empty());
+        assert_eq!(prior.buildings.stores.stock_of(store, Good::food()), 9.0);
+        header.format = 38;
+        let mut bytes = encode_with_header(&s, &header).unwrap();
+        let bounds = crate::work::Area { min: (8, 8), max: (18, 18) };
+        let districts = std::collections::BTreeMap::from([(pid, bounds)]);
+        let orders = std::collections::BTreeSet::from([store]);
+        bytes.extend(postcard::to_stdvec(&(districts, orders, &s.ponds.history)).unwrap());
+        let (_, b) = decode(&bytes).unwrap();
+        assert_eq!(b.ponds.founding[&pid], lodge);
+        assert_eq!(crate::ponds::pond_name(&b, pid), name);
+        assert_eq!(b.ponds.history[&pid].founded, s.ponds.history[&pid].founded);
+        assert_eq!(b.buildings.stores.stock_of(store, Good::food()), 9.0);
+        assert_eq!(b.ponds.building_pond_of(store), pid);
+    }
 
     #[test]
     fn legacy_weather_migration_preserves_inventory_and_aligns_the_calendar() {

@@ -4,7 +4,7 @@ pub mod inspection;
 pub mod save;
 
 pub use rules::{
-    buildings, calendar, canals, colony, content, dam_preview, dams, deeds, ecology, env, fauna, fields, fog, forestry,
+    buildings, calendar, canals, colony, content, dam_preview, dams, deeds, ecology, economy, env, expedition, fauna, fields, fog, forestry,
     gates, grid, growth, hud, inventory, jobs, ledger, lives, locks, looks, maintenance, maps,
     names, nav, next_instance, piles, plants, pond_ai, ponds, raft_landing, resources, run, society, starts,
     stock, supply, traits, trees, tuning, water, weather, wetland, work, works, worldgen,

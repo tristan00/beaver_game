@@ -590,7 +590,13 @@ impl Channel {
         let parts = counts.iter().enumerate().filter(|(_, n)| **n > 0)
             .map(|(i, n)| format!("{} {n}", BLOCKS[i])).collect::<Vec<_>>();
         let interior = if parts.is_empty() { "No interior blocks".into() } else { parts.join(" · ") };
-        format!("{interior} ↗   ·   {} in channel + {excluded} on footprints and edges", counts.iter().sum::<usize>())
+        let block = self.cells.iter().find(|&&c| blockage(s, c).is_some()).map(|&c| {
+            let pid = sim::raft_landing::waterworks_on(s, &[c]).first()
+                .map_or_else(|| sim::ponds::pond_of_cell(s, c), |&id| sim::ponds::pond_of_building(s, id));
+            let area = if pid == sim::ponds::PondId::NONE { "Wilderness".into() } else { sim::ponds::pond_name(s, pid) };
+            format!(" · {area} ({}, {})", c.0, c.1)
+        }).unwrap_or_default();
+        format!("{interior}{block} ↗ · {excluded} at ends")
     }
 }
 
@@ -677,7 +683,7 @@ impl Probe {
                 } else if matches!(action, super::HudAction::TraceApproach(_)) {
                     (local, "Landing approach")
                 } else if let Some(o) = peers.clone().find(|o| raft::route_operational(s, id, o.id)) {
-                    (local, if raft::route_staffed(s, id) || raft::route_staffed(s, o.id) { "Operating" } else { "Check rafter and balancing" })
+                    (local, if raft::route_staffed(s, id) || raft::route_staffed(s, o.id) { "Operating" } else { "Needs rafter" })
                 } else {
                     let channel = channels(s).into_iter().find(|r| (r.from == id || r.to == id)
                         && other.is_none_or(|to| to == r.from || to == r.to));
@@ -831,7 +837,7 @@ fn diagnostic_tracks_intervening_land() {
             s.nav.surface[32 * y + 16] = sim::nav::Surface::Water;
         }
     }
-    sim::ponds::draw_district(&mut s, None, sim::work::Area { min: (10, 20), max: (26, 30) }).unwrap();
+    crate::hud::test_settlements(&mut s);
     let pin = Probe::new(&s, super::HudAction::TraceRaft(a, Some(b))).unwrap();
     assert_eq!(pin.cell, (16, 15));
     assert_eq!(Probe::new(&s, super::HudAction::TraceRaft(b, None)).unwrap().cell, pin.cell);
@@ -1470,7 +1476,13 @@ fn draw_raft_lens(g: &mut Gizmos, s: &sim::SimState, cache: &RaftRouteCache) {
         let g0 = s.height.get(c.0, c.1).copied().unwrap_or(0.0);
         cell_y(h, c, g0 + d + dy)
     };
+    let pending = sim::economy::shipments(s);
     for r in &cache.connected {
+        for a in pending.iter().filter(|a| (a.from == r.from && a.to == r.to) || (a.from == r.to && a.to == r.from)) {
+            let mut cells = r.cells.clone();
+            if a.from != r.from { cells.reverse(); }
+            draw_directed_route(g, &lift, &cells, 0.30, -0.36, good_color(a.good), 5);
+        }
         draw_directed_route(g, &lift, &r.cells, 0.22, 0.0, WATER.with_alpha(0.62), 0);
     }
     for r in &cache.routes {
@@ -1521,7 +1533,9 @@ fn draw_raft_lens(g: &mut Gizmos, s: &sim::SimState, cache: &RaftRouteCache) {
         }
     }
     for raft in &s.fleet.rafts {
-        double_ring(g, lift(raft.cell, 0.35), 0.7, 0.52, 0.04, if raft.hauler.is_some() { active_col } else { WATER });
+        let cargo = raft.hauler.and_then(|id| s.agents.get(id)).and_then(|a| a.load);
+        double_ring(g, lift(raft.cell, 0.35), 0.7, 0.52, 0.04,
+            cargo.map_or(if raft.hauler.is_some() { active_col } else { WATER }, |l| good_color(l.good)));
     }
     for b in s.buildings.buildings.iter().filter(|b| b.is_complete() && b.kind.docks_rafts()) {
         let ok = !sim::raft_landing::docks(s, b).is_empty();
@@ -1530,9 +1544,49 @@ fn draw_raft_lens(g: &mut Gizmos, s: &sim::SimState, cache: &RaftRouteCache) {
     }
 }
 
+#[derive(Default)]
+pub struct Borders {
+    homes: Vec<(sim::ponds::PondId, Cell)>,
+    edges: Vec<(Cell, Cell, sim::ponds::PondId, sim::ponds::PondId)>,
+}
+
+impl Borders {
+    fn draw(&mut self, g: &mut Gizmos, s: &sim::SimState, selected: sim::ponds::PondId) {
+        if self.homes.iter().ne(s.ponds.anchors.values()) {
+            self.homes = s.ponds.anchors.values().copied().collect();
+            self.edges.clear();
+            let n = s.world.size;
+            for y in 0..n {
+                for x in 0..n {
+                    let p = s.ponds.cell_pond((x, y));
+                    for (to, end) in [((x + 1, y), (x + 1, y + 1)), ((x, y + 1), (x + 1, y + 1))] {
+                        if to.0 >= n || to.1 >= n { continue; }
+                        let q = s.ponds.cell_pond(to);
+                        if p != q { self.edges.push((to, end, p, q)); }
+                    }
+                }
+            }
+        }
+        for &(a, b, p, q) in &self.edges {
+            if !s.fog.explored(a) { continue; }
+            let point = |c: Cell| {
+                let pos = (c.0 as f32, c.1 as f32);
+                cell_world(&s.height, pos).with_y(height_at(&s.height, pos.0, pos.1).max(surface_y(s, a).unwrap_or_default()) + 0.21)
+            };
+            g.line(point(a), point(b), if selected != sim::ponds::PondId::NONE && [p, q].contains(&selected) { ACCENT } else { WATER });
+        }
+        for (&home, &(id, at)) in &s.ponds.anchors {
+            let color = if id == selected { ACCENT } else { WATER };
+            let radius = if s.ponds.founding.get(&id) == Some(&home) { 2.8 } else { 1.8 };
+            ring(g, cell_y(&s.height, at, works_top(s, at) + 0.2), radius, color);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Res<HudState>, hover: Res<Hover>, sel: Res<Selection>, active: Res<super::ActiveLens>, orbit: Res<crate::camera::OrbitCamera>, drawn: Option<Res<BeaverDrawn>>, mut water_contours: ResMut<WaterContours>, mut currents: Local<CurrentCache>, raft_cache: Res<RaftRouteCache>) {
+pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Res<HudState>, hover: Res<Hover>, sel: Res<Selection>, active: Res<super::ActiveLens>, orbit: Res<crate::camera::OrbitCamera>, drawn: Option<Res<BeaverDrawn>>, mut water_contours: ResMut<WaterContours>, mut currents: Local<CurrentCache>, mut borders: Local<Borders>, raft_cache: Res<RaftRouteCache>) {
     let (s, h, lens) = (&sim.0, &sim.0.height, active.0);
+    if hud.borders || matches!(hud.tool, Tool::Found(..)) { borders.draw(&mut g, s, hud.selected_pond); }
     if let Some(p) = hud.probe.as_ref().filter(|p| p.instance == s.instance && p.lens == lens) {
         double_ring(&mut g, cell_y(h, p.cell, works_top(s, p.cell)), 0.72, 0.58, 0.05, WARN);
         if let Survey::Raft { approaches, .. } = &p.details {
@@ -1636,20 +1690,19 @@ pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Re
     }
     match hud.tool {
         Tool::None | Tool::Opening(_, _) => {}
-        Tool::District(id) => {
-            for (&pid, &a) in &s.ponds.districts {
-                area_outline(&mut g, h, a, if Some(pid) == id { ACCENT } else { WATER }, Some(s));
+        Tool::Found(_, _, _, restore) => if let Some(cell) = hover.cell() {
+            let kind = sim::buildings::BuildingKind::home();
+            let pos = build_logic::anchor(kind, cell);
+            let site = sim::expedition::site(s, pos, restore);
+            let color = if site.is_ok() { GOOD } else { BAD };
+            let cells = match site {
+                Ok(Some(id)) => sim::agents::place_cells(s, id),
+                _ => sim::buildings::Buildings::footprint(kind, pos),
+            };
+            for c in cells.into_iter().filter(|c| c.0 < s.world.size && c.1 < s.world.size) {
+                cell_outline(&mut g, h, c, surface_y(s, c), color);
             }
-            if let Some(a) = hover.cell().and_then(|c| hud.district_area(c)) {
-                let colour = if sim::ponds::district_preview(s, id, a).is_ok() { GOOD } else { BAD };
-                area_outline(&mut g, h, a, colour, Some(s));
-                for b in &s.buildings.buildings {
-                    let (x, y) = b.centre();
-                    if a.contains((x as usize, y as usize)) {
-                        for c in b.cells() { cell_outline(&mut g, h, c, surface_y(s, c), colour); }
-                    }
-                }
-            }
+            if let Some(area) = kind.work_area_at(pos) { draw_work_area(&mut g, h, area, true, color.with_alpha(0.65)); }
         }
         Tool::Place(kind) => match kind.placement() {
             sim::content::Placement::Site => if let Some(c) = hover.cell() {

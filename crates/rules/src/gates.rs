@@ -49,7 +49,7 @@ pub fn claimed_work(sim: &SimState, id: BuildingId, except: BeaverId, kinds: &[W
     sim.agents.by_id.values().filter(|a| a.id != except).filter_map(|a| match a.task {
         Task::Work { site, cell: Some(cell), kind, .. } if site == id && kinds.contains(&kind) => Some(cell),
         _ => None,
-    }).collect()
+    }).chain(sim.buildings.building(id).into_iter().flat_map(|b| b.cells()).filter(|&c| !crate::agents::work_cell_in_range(sim, except, id, c))).collect()
 }
 pub fn push_history<T>(h: &mut VecDeque<T>, cap: usize, item: T) {
     h.push_back(item);
