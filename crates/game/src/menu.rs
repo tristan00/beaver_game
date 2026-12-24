@@ -28,6 +28,7 @@ pub struct Menu {
     pub map: MapChoice,
     pub ui_scale: f32,
     pub fullscreen: bool,
+    pub fps: bool,
     pub vsync: bool,
     pub fog_of_war: bool,
     pub edge_pan: bool,
@@ -110,7 +111,7 @@ struct PendingValley {
 enum MenuAction {
     NewGame, OpenLoad, LoadSave(usize), Save, MapPrev, MapNext, Settings(Tab), Back,
     Resume, Restart, ToTitle, Quit, Scale(f32),
-    Fahrenheit(bool), DevSpeed(bool), Fullscreen(bool), Vsync(bool), FogOfWar(bool), EdgePan(bool), PanSpeed(f32),
+    Fahrenheit(bool), DevSpeed(bool), Fullscreen(bool), Fps(bool), Vsync(bool), FogOfWar(bool), EdgePan(bool), PanSpeed(f32),
     Ask(Ask), Confirm(bool),
 }
 
@@ -129,20 +130,46 @@ impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
         let cli = app.world().resource::<Cli>().clone();
         let first = if cli.load.is_some() { None } else { Some(Screen::Start) };
-        let prefs = load_prefs();
+        let mut prefs = load_prefs();
+        if cli.showcase.is_some() {
+            prefs.fog_of_war = true;
+            prefs.fps = true;
+            prefs.fullscreen = false;
+            prefs.edge_pan = false;
+            prefs.ui_scale = 1.;
+        }
         crate::fog_render::set_fog_removed(!prefs.fog_of_war);
         let map = app.world().resource::<CurrentMap>().0.clone();
         app.insert_resource(crate::input::CameraSettings { edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed })
             .insert_resource(Menu {
                 screen: first, back_to: Screen::Start, was_paused: true,
                 map, ui_scale: prefs.ui_scale,
-                fullscreen: prefs.fullscreen, vsync: prefs.vsync, fog_of_war: prefs.fog_of_war, edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed,
+                fps: prefs.fps, fullscreen: prefs.fullscreen, vsync: prefs.vsync, fog_of_war: prefs.fog_of_war, edge_pan: prefs.edge_pan, pan_speed: prefs.pan_speed,
                 confirm: None, loading: false, load_error: None, saves: Vec::new(), saved: None,
             })
             .init_resource::<MenuOpen>()
             .add_systems(Startup, (spawn_root, apply_window_prefs))
-            .add_systems(Update, (menu_keys, load_keys, menu_actions, finish_loading, hold_still, pause_on_collapse, title_orbit, rebuild_menu, volume_sliders).chain().before(hud::HudSet));
+            .add_systems(Update, (show_fps, menu_keys, load_keys, menu_actions, finish_loading, hold_still, pause_on_collapse, title_orbit, rebuild_menu, volume_sliders).chain().before(hud::HudSet));
     }
+}
+
+fn show_fps(mut commands: Commands, menu: Res<Menu>, time: Res<Time<Real>>, mut counter: Local<(f32, u32, Option<Entity>)>, mut texts: Query<&mut Text>) {
+    if !menu.fps {
+        if let Some(id) = counter.2.take() { commands.entity(id).despawn(); }
+        return;
+    }
+    counter.0 += time.delta_secs();
+    counter.1 += 1;
+    if counter.0 < 0.5 { return; }
+    let label = Text::new(format!(" {:.0} FPS ", counter.1 as f32 / counter.0));
+    if let Some(id) = counter.2 {
+        if let Ok(mut text) = texts.get_mut(id) { *text = label; }
+    } else {
+        counter.2 = Some(commands.spawn((label, hud::font(16., true), BackgroundColor(Color::BLACK.with_alpha(0.75)),
+            Node { position_type: PositionType::Absolute, right: px(4), bottom: px(4), ..default() }, GlobalZIndex(9999))).id());
+    }
+    counter.0 = 0.;
+    counter.1 = 0;
 }
 
 fn apply_window_prefs(menu: Res<Menu>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
@@ -240,6 +267,7 @@ fn menu_actions(
                 if let Ok(mut w) = windows.single_mut() { w.mode = if on { WindowMode::BorderlessFullscreen(MonitorSelection::Current) } else { WindowMode::Windowed }; }
                 save_prefs(&menu);
             }
+            MenuAction::Fps(on) => { menu.fps = on; save_prefs(&menu); }
             MenuAction::Vsync(on) => {
                 menu.vsync = on;
                 if let Ok(mut w) = windows.single_mut() { w.present_mode = if on { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync }; }
@@ -521,6 +549,7 @@ fn settings_screen(p: &mut ChildSpawnerCommands, menu: &Menu, tab: Tab) {
                 button(b, "Windowed", MenuAction::Fullscreen(false), FAINT, !menu.fullscreen);
                 button(b, "Borderless", MenuAction::Fullscreen(true), FAINT, menu.fullscreen);
             });
+            toggle(p, "Show FPS", menu.fps, MenuAction::Fps);
             toggle(p, "Vertical sync", menu.vsync, MenuAction::Vsync);
             setting_row(p, "Interface scale", |b| for s in SCALES {
                 button(b, &format!("{:.0}%", s * 100.0), MenuAction::Scale(s), FAINT, (menu.ui_scale - s).abs() < 0.02);
@@ -604,6 +633,7 @@ fn shortcuts(p: &mut ChildSpawnerCommands) {
 struct Prefs {
     ui_scale: f32,
     fullscreen: bool,
+    fps: bool,
     vsync: bool,
     fog_of_war: bool,
     edge_pan: bool,
@@ -613,13 +643,14 @@ struct Prefs {
 fn prefs_path() -> std::path::PathBuf { crate::savegame::save_dir().join("settings.txt") }
 
 fn load_prefs() -> Prefs {
-    let mut p = Prefs { ui_scale: 1.0, fullscreen: true, vsync: true, fog_of_war: true, edge_pan: true, pan_speed: 1.0 };
+    let mut p = Prefs { fps: false, ui_scale: 1.0, fullscreen: true, vsync: true, fog_of_war: true, edge_pan: true, pan_speed: 1.0 };
     let Ok(text) = std::fs::read_to_string(prefs_path()) else { return p };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         match k.trim() {
             "ui_scale" => if let Ok(x) = v.trim().parse::<f32>() && SCALES.iter().any(|&s| (s - x).abs() < 0.02) { p.ui_scale = x; }
             "fullscreen" => p.fullscreen = v.trim() != "off",
+            "fps" => p.fps = v.trim() == "on",
             "vsync" => p.vsync = v.trim() != "off",
             "fog_of_war" => p.fog_of_war = v.trim() != "off",
             "edge_pan" => p.edge_pan = v.trim() != "off",
@@ -633,8 +664,8 @@ fn load_prefs() -> Prefs {
 fn save_prefs(menu: &Menu) {
     let flag = |b: bool| if b { "on" } else { "off" };
     let text = format!(
-        "ui_scale={:.2}\nfullscreen={}\nvsync={}\nfog_of_war={}\nedge_pan={}\npan_speed={:.2}\n",
-        menu.ui_scale, flag(menu.fullscreen), flag(menu.vsync), flag(menu.fog_of_war), flag(menu.edge_pan), menu.pan_speed
+        "ui_scale={:.2}\nfullscreen={}\nfps={}\nvsync={}\nfog_of_war={}\nedge_pan={}\npan_speed={:.2}\n",
+        menu.ui_scale, flag(menu.fullscreen), flag(menu.fps), flag(menu.vsync), flag(menu.fog_of_war), flag(menu.edge_pan), menu.pan_speed
     );
     let _ = std::fs::create_dir_all(crate::savegame::save_dir());
     let _ = std::fs::write(prefs_path(), text);

@@ -232,7 +232,7 @@ pub struct PointerOverUi(pub bool);
 #[derive(Resource, Default)]
 pub struct PointerOverPin(pub bool);
 #[derive(Resource, Default)]
-struct CursorUi(Option<Vec2>);
+pub(crate) struct CursorUi(pub Option<Vec2>);
 #[derive(Resource)]
 struct RefreshTimer(Timer);
 #[derive(Component)]
@@ -552,6 +552,10 @@ pub struct HudSet;
 pub(crate) fn load_ui_font(mut fonts: ResMut<Assets<Font>>) {
     let _ = fonts.insert(Handle::<Font>::default().id(), Font::from_bytes(UI_FONT_REGULAR.to_vec()));
     let _ = fonts.insert(ui::BOLD_FONT.id(), Font::from_bytes(UI_FONT_BOLD.to_vec()));
+}
+
+pub(crate) fn connect_player(app: &mut App) {
+    app.add_systems(Update, crate::player::pointer.after(world::world_hover).before(world_input));
 }
 
 impl Plugin for HudPlugin {

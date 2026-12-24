@@ -218,8 +218,9 @@ fn send_commands(mut sim_thread: ResMut<SimulationThread>, mut sim: ResMut<Sim>,
     }
 }
 
-pub(crate) fn step_sim(time: Res<Time<Real>>, mut clock: ResMut<SimClock>, mut sim: ResMut<Sim>, mut sim_thread: ResMut<SimulationThread>, mut notices: ResMut<crate::hud::Notices>) {
-    if sim.0.colony.is_collapsed() {
+pub(crate) fn step_sim(cli: Res<crate::cli::Cli>, time: Res<Time<Real>>, mut clock: ResMut<SimClock>, mut sim: ResMut<Sim>, mut sim_thread: ResMut<SimulationThread>, mut notices: ResMut<crate::hud::Notices>) {
+    let finished = if cli.showcase.is_some() { crate::recording::end_reason(&sim.0).is_some() } else { sim.0.colony.is_collapsed() };
+    if finished {
         clock.paused = true;
     }
     let no_fog = crate::fog_render::fog_removed();
@@ -229,14 +230,15 @@ pub(crate) fn step_sim(time: Res<Time<Real>>, mut clock: ResMut<SimClock>, mut s
     if sim_thread.instance != sim.0.instance || sim_thread.sim_thread.is_none() {
         let saves = crate::savegame::save_dir();
         let logs = saves.parent().unwrap_or(std::path::Path::new(".")).join("logs");
-        let owner = match sim::runtime::SimThread::spawn_logged(sim.0.clone(), &logs) {
-            Ok(owner) => owner,
-            Err(error) => {
+        let owner = if cli.showcase.is_some() {
+            sim::runtime::SimThread::spawn(sim.0.clone())
+        } else {
+            sim::runtime::SimThread::spawn_logged(sim.0.clone(), &logs).unwrap_or_else(|error| {
                 let message = format!("Diagnostic logging unavailable: {error}");
                 error!("{message}");
                 notices.push(vec![(crate::icons::Icon::Cross, crate::hud::BAD)], message, time.elapsed_secs());
                 sim::runtime::SimThread::spawn(sim.0.clone())
-            }
+            })
         };
         sim_thread.sim_thread = Some(owner);
         sim_thread.instance = sim.0.instance;

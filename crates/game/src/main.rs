@@ -5,6 +5,8 @@ mod audio;
 mod build_logic;
 mod camera;
 mod capture;
+mod recording;
+mod player;
 mod cli;
 mod entities_render;
 mod flow;
@@ -50,15 +52,16 @@ fn main() -> AppExit {
     if let Some(path)=cli.menu_capture {return menu::review::capture(path);}
     if cli.art_review { return entities_render::review::run(); }
     if cli.vegetation_review { return entities_render::vegetation_review::run(); }
+    let movie = cli.showcase.clone();
     let capture = cli.scene_capture.clone();
     let headless = capture.is_some();
-    if !headless { os_timer::high_resolution(); }
+    if !headless && movie.is_none() { os_timer::high_resolution(); }
     let mut app = App::new();
     let mut plugins = DefaultPlugins.set(AssetPlugin {
         file_path: "assets".to_string(),
         ..default()
     }).set(WindowPlugin {
-        primary_window: Some(if headless { Window { visible: false, resolution: (1280, 720).into(), ..default() } } else { primary_window() }),
+        primary_window: Some(if headless || movie.is_some() { Window { visible: false, focused: false, resizable: false, resolution: bevy::window::WindowResolution::new(1280, 720).with_scale_factor_override(1.), ..default() } } else { primary_window() }),
         exit_condition: if headless { bevy::window::ExitCondition::DontExit } else { WindowPlugin::default().exit_condition },
         ..default()
     }).set(bevy::render::RenderPlugin {
@@ -73,7 +76,8 @@ fn main() -> AppExit {
         .into(),
         ..default()
     });
-    if headless { plugins = plugins.disable::<bevy::winit::WinitPlugin>().disable::<bevy::audio::AudioPlugin>(); }
+    if headless { plugins = plugins.disable::<bevy::winit::WinitPlugin>(); }
+    if headless || movie.is_some() { plugins = plugins.disable::<bevy::audio::AudioPlugin>(); }
     app.add_plugins(plugins)
     .insert_resource(cli)
     .init_resource::<sim_driver::SimClock>()
@@ -99,6 +103,11 @@ fn main() -> AppExit {
     if let Some(path) = capture {
         app.add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::from_secs_f64(1.0 / 60.0)));
         capture::install(&mut app, path);
+    } else if let Some(path) = movie {
+        app.insert_resource(bevy::winit::WinitSettings::continuous())
+            .add_plugins(sim_driver::SimDriverPlugin);
+        recording::install(&mut app, path);
+        player::install(&mut app);
     } else {
         app.add_plugins((sim_driver::SimDriverPlugin, app_icon::AppIconPlugin, audio::AudioPlugin, savegame::SaveGamePlugin));
     }

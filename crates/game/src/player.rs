@@ -1,0 +1,263 @@
+mod pilot;
+mod view;
+
+use crate::{
+    camera::OrbitCamera,
+    flow::{Flow, Selection},
+    hud::{self, ColonyTab, Hover, HudAction as H, HudState, LedgerTab, LedgerView, MapLens, NoticeAt, Overlay, Tool},
+    menu::Menu,
+    sim_driver::{SimClock, Speed},
+    state::Sim,
+};
+use bevy::prelude::*;
+use sim::{
+    buildings::{BuildingId, BuildingKind as Kind},
+    colony::BeaverId,
+    jobs::Job,
+    ponds::PondId,
+    water::Cell,
+};
+
+#[derive(Default, Resource)]
+pub struct Buttons(pub Vec<H>);
+
+#[derive(Default, Resource)]
+pub struct Pointer(Option<Cell>, Option<bool>);
+
+pub fn pointer(
+    mut point: ResMut<Pointer>,
+    mut hover: ResMut<Hover>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut cursor: ResMut<hud::CursorUi>,
+    cameras: Query<(&Camera, &GlobalTransform), With<crate::camera::MainCamera>>,
+    scale: Res<UiScale>,
+    sim: Res<Sim>,
+) {
+    if let Some((x, y)) = point.0 {
+        let center = (x as f32 + 0.5, y as f32 + 0.5);
+        let world = crate::flow::cell_world(&sim.0.height, center);
+        if let Ok((cam, transform)) = cameras.single()
+            && let Ok(pos) = cam.world_to_viewport(transform, world)
+            && cam.logical_viewport_rect().is_some_and(|rect| rect.contains(pos))
+        {
+            hover.point = Some(((x, y), center));
+            cursor.0 = Some(pos / scale.0);
+        }
+    }
+    match point.1.take() {
+        Some(true) if hover.point.is_some() => mouse.press(MouseButton::Left),
+        Some(false) => mouse.release(MouseButton::Left),
+        _ => (),
+    }
+}
+
+pub fn install(app: &mut App) {
+    hud::connect_player(app);
+    app.add_systems(PreUpdate, zoom.after(bevy::input::InputSystems));
+    app.init_resource::<Buttons>()
+        .init_resource::<Pointer>()
+        .add_systems(PostStartup, start)
+        .add_systems(Update, play.run_if(crate::recording::started).before(hud::HudSet));
+}
+
+fn zoom(
+    mut wheel: ResMut<bevy::input::mouse::AccumulatedMouseScroll>,
+    orbit: Res<OrbitCamera>,
+    lens: Res<MapLens>,
+    selection: Res<Selection>,
+    hud: Res<HudState>,
+    time: Res<Time>,
+) {
+    if hud.overlay.is_some() {
+        return;
+    }
+    let distance = if hud.tool.is_line() || matches!(hud.tool, Tool::District(_)) {
+        38.
+    } else if *lens != MapLens::World {
+        45.
+    } else if matches!(*selection, Selection::Beaver(_)) && hud.tool == Tool::None {
+        11.
+    } else {
+        20.
+    };
+    let lines = (distance / orbit.distance).ln() / 0.9f32.ln();
+    if lines.abs() > 0.01 {
+        wheel.unit = bevy::input::mouse::MouseScrollUnit::Line;
+        wheel.delta.y = lines * (time.delta_secs() * 4.).min(1.);
+    }
+}
+
+fn start(
+    sim: Res<Sim>,
+    mut flow: ResMut<Flow>,
+    mut clock: ResMut<SimClock>,
+    mut orbit: ResMut<OrbitCamera>,
+    mut selection: ResMut<Selection>,
+    mut menu: ResMut<Menu>,
+) {
+    crate::startflow::begin_play(&sim.0, &mut flow, &mut clock, &mut orbit, &mut selection);
+    menu.screen = None;
+}
+
+enum Move {
+    Build(Kind, Cell, Cell),
+    Adjust(PondId, Job, i32),
+    Repair(BuildingId),
+    Balance(BuildingId),
+    Supply(BuildingId),
+    District(Cell, Cell),
+    Cancel(BuildingId),
+    Candidate(sim::society::RequestId),
+    Leader(PondId, BeaverId),
+    Visit(NoticeAt, MapLens),
+    Ledger(LedgerTab),
+    Routes,
+}
+
+#[derive(Default)]
+struct Playback {
+    pilot: pilot::Pilot,
+    next: f32,
+    steps: std::collections::VecDeque<(f32, Step)>,
+}
+enum Step {
+    Button(H),
+    Mouse(Cell, bool),
+    ToolbarClick,
+    Accept(sim::society::RequestId),
+    Resume,
+}
+
+fn play(
+    time: Res<Time<Real>>,
+    sim: Res<Sim>,
+    problems: Res<hud::LastProblems>,
+    hud: Res<HudState>,
+    mut playback: Local<Playback>,
+    mut buttons: ResMut<Buttons>,
+    mut point: ResMut<Pointer>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    actions: Query<&H>,
+    flow: Res<Flow>,
+) {
+    let now = time.elapsed_secs();
+    let p = &mut *playback;
+    if now < 5. || now < p.next || crate::recording::end_reason(&sim.0).is_some() {
+        return;
+    }
+    let out = &mut buttons.0;
+    if flow.welcome {
+        out.push(H::CloseWelcome);
+    }
+    if let Some((delay, step)) = p.steps.pop_front() {
+        p.next = now + delay;
+        match step {
+            Step::Button(b) => {
+                if actions.iter().any(|a| *a == b) {
+                    out.push(b);
+                }
+            }
+            Step::ToolbarClick => {
+                mouse.press(MouseButton::Left);
+                mouse.release(MouseButton::Left);
+            }
+            Step::Mouse(c, down) => {
+                if !down || (matches!(hud.tool, Tool::Place(_) | Tool::District(_)) && sim.0.fog.explored(c)) {
+                    *point = Pointer(Some(c), Some(down));
+                }
+            }
+            Step::Accept(request) => {
+                if let Some(a) = actions
+                    .iter()
+                    .find(|a| matches!(a, H::Cmd(sim::Command::AnswerJoin { id, answer: sim::society::Answer::Accept, .. }) if *id == request))
+                {
+                    out.push(a.clone());
+                }
+            }
+            Step::Resume => {
+                point.0 = None;
+                out.extend([H::CancelTool, H::Overlay(None), H::Speed(Speed::X3)]);
+            }
+        }
+        return;
+    }
+    let view = view::View::new(&sim.0, &problems.0);
+    let action = p.pilot.decide(&view);
+    let lens = match action {
+        Move::Visit(_, lens) => lens,
+        _ => MapLens::World,
+    };
+    out.extend([H::SetLens(lens), H::Speed(Speed::X1)]);
+    use Step::*;
+    let mut wait = 2.;
+    p.next = now + 1.6;
+    let q = &mut p.steps;
+    match action {
+        Move::Build(_, a, b) | Move::District(a, b) => {
+            let mid = ((a.0 + b.0) as f32 * 0.5 + 0.5, (a.1 + b.1) as f32 * 0.5 + 0.5);
+            out.push(H::GoTo(NoticeAt::Spot(mid)));
+            let building = if let Move::Build(k, _, _) = action { Some(k) } else { None };
+            out.push(building.map_or(H::DrawDistrict(None), H::Pick));
+            if building.is_none() {
+                p.next = now + 0.1;
+                q.push_back((1.5, ToolbarClick));
+            }
+            point.0 = Some(a);
+            q.push_back((0.4, Mouse(a, true)));
+            q.push_back((1.6, Mouse(b, false)));
+            if a != b && building.is_some() {
+                q.push_back((1.8, Button(H::ConfirmLine)));
+            }
+        }
+        Move::Adjust(pond, role, delta) => {
+            out.extend([H::SelectPond(pond), H::Overlay(Some(Overlay::Colony(ColonyTab::Work)))]);
+            q.push_back((1.4, Button(H::Cmd(sim::Command::AdjustRole { pond, role, delta }))));
+            wait = 0.65;
+        }
+        Move::Leader(pond, id) => {
+            out.extend([
+                H::SelectPond(pond),
+                H::Overlay(Some(Overlay::Colony(ColonyTab::Ponds))),
+                H::TogglePondOptions(pond, hud::PondOptions::Leader),
+            ]);
+            q.push_back((2., Button(H::Cmd(sim::Command::SetPondLeader { pond, beaver: Some(id) }))));
+        }
+        Move::Candidate(id) => {
+            out.push(H::Overlay(Some(Overlay::Ledger(LedgerView::candidate(id)))));
+            p.next = now + 3.;
+            q.push_back((1.5, Accept(id)));
+        }
+        Move::Cancel(id) => {
+            out.push(H::GoTo(NoticeAt::Building(id)));
+            q.push_back((1., Button(H::RemoveSite(id, false))));
+        }
+        Move::Balance(id) | Move::Supply(id) => {
+            out.push(H::GoTo(NoticeAt::Building(id)));
+            let cmd = if matches!(action, Move::Balance(_)) {
+                sim::Command::SetBalance { building: id, on: true }
+            } else {
+                sim::Command::PreparePond { store: id, on: true }
+            };
+            q.push_back((1.6, Button(H::Cmd(cmd))));
+        }
+        Move::Repair(building) => {
+            out.push(H::GoTo(NoticeAt::Building(building)));
+            if let Some(problem) = problems.0.iter().find(|p| p.fix == (sim::hud::Fix::RepairBuilding { building })) {
+                q.push_back((1.5, Button(H::Fix(problem.fix, problem.focus))));
+            }
+        }
+        Move::Visit(at, _) => {
+            out.push(H::GoTo(at));
+            wait = 5.;
+        }
+        Move::Ledger(tab) => {
+            out.push(H::Overlay(Some(Overlay::Ledger(LedgerView::tab(tab)))));
+            p.next = now + 4.;
+        }
+        Move::Routes => {
+            out.push(H::OpenRafts);
+            p.next = now + 4.;
+        }
+    }
+    q.push_back((wait, Resume));
+}

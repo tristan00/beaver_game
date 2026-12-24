@@ -12,7 +12,7 @@ pub fn capture(path:std::path::PathBuf)->AppExit {
         .add_plugins(crate::icons::IconsPlugin)
         .insert_resource(Sim(sim))
         .insert_resource(ClearColor(Color::srgb(0.15,0.20,0.18)))
-        .insert_resource(Menu {screen:Some(Screen::Start),back_to:Screen::Start,was_paused:true,map,ui_scale:1.0,fullscreen:false,vsync:false,fog_of_war:true,edge_pan:true,pan_speed:1.0,confirm:None,loading:false,load_error:None,saves:Vec::new(),saved:None})
+        .insert_resource(Menu {screen:Some(Screen::Start),back_to:Screen::Start,was_paused:true,map,ui_scale:1.0,fullscreen:false,fps:false,vsync:false,fog_of_war:true,edge_pan:true,pan_speed:1.0,confirm:None,loading:false,load_error:None,saves:Vec::new(),saved:None})
         .insert_resource(Capture {path,image:default(),map:0,age:0.0,waiting:false})
         .add_systems(Startup,(hud::load_ui_font,spawn_root,target).chain())
         .add_systems(Update,(rebuild_menu,frame).chain()).run()

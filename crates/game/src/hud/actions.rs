@@ -64,6 +64,7 @@ fn clean_removed_site(s: &sim::SimState, hud: &mut HudState, sel: &mut Selection
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn button_actions(
+    queue: Option<ResMut<crate::player::Buttons>>,
     q: Query<(&Interaction, &HudAction), Changed<Interaction>>,
     rq: Query<(&Interaction, &ui::RightAction)>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -83,6 +84,7 @@ pub(super) fn button_actions(
     if mouse.just_pressed(MouseButton::Right) {
         actions.extend(rq.iter().filter(|(i, _)| **i != Interaction::None).map(|(_, a)| a.0.clone()));
     }
+    if let Some(mut queue) = queue { actions.append(&mut queue.0); }
     for a in actions {
         let s = &mut sim.0;
         match a {
