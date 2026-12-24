@@ -61,7 +61,16 @@ fn main() -> AppExit {
         file_path: "assets".to_string(),
         ..default()
     }).set(WindowPlugin {
-        primary_window: Some(if headless || movie.is_some() { Window { visible: false, focused: false, resizable: false, resolution: bevy::window::WindowResolution::new(1280, 720).with_scale_factor_override(1.), ..default() } } else { primary_window() }),
+        primary_window: Some(if headless || movie.is_some() {
+            Window {
+                title: "Beaver Colony".into(),
+                visible: !headless,
+                focused: false,
+                resizable: false,
+                resolution: bevy::window::WindowResolution::new(1280, 720).with_scale_factor_override(1.),
+                ..default()
+            }
+        } else { primary_window() }),
         exit_condition: if headless { bevy::window::ExitCondition::DontExit } else { WindowPlugin::default().exit_condition },
         ..default()
     }).set(bevy::render::RenderPlugin {

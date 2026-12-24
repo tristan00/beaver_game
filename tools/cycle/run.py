@@ -60,7 +60,7 @@ def record(index, instructions):
         if not movie.is_file() or movie.stat().st_size <= 10000:
             raise ValueError("Missing or incomplete recording")
 
-    dispatch(run, f"capture-{index}", repo, f"""No source edits. Launch and monitor one real visible gameplay recording to {movie}. Use handoff below. Restore identical ordinary starting conditions each time. Enable visible FPS. Run until five elapsed years or game over. No external control, headless play, cuts or privileged acceleration. If interrupted check existing output and replace only that incomplete attempt. Validate decoded start, middle and end frames, FPS display, end reason and duration. Report start configuration, real time, game time, pauses, file size and technical limitations. Long recordings are play sessions, not tests. Do not claim success until complete.
+    dispatch(run, f"capture-{index}", repo, f"""No source edits. Launch and monitor one real visible gameplay recording to {movie}. Use handoff below. Verify the game window is visible on the user's desktop at launch and keep it open for live viewing throughout play. Never launch hidden, minimized or offscreen. Restore identical ordinary starting conditions each time. Enable visible FPS. Run until five elapsed years or game over. No external control, headless play, cuts or privileged acceleration. If interrupted check existing output and replace only that incomplete attempt. Validate decoded start, middle and end frames, FPS display, end reason and duration. Report start configuration, real time, game time, pauses, file size and technical limitations. Long recordings are play sessions, not tests. Do not claim success until complete.
 {instructions}""", movie=movie, validate=validate_capture)
     return movie
 

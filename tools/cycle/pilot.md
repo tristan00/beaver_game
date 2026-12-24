@@ -1,5 +1,7 @@
 Implement or iterate the modular showcase pilot and reusable recording infrastructure in this Rust game now. Read docs/IDENTITY.md. This stage ends with a working launch command, before the full playthrough.
 
+The owner watches live. Keep the actual game and HUD visible in a normal desktop window throughout every showcase run, including verification. Never hide, minimize or run it offscreen. Verify window visibility before handing off. Capture only the game and let it run without taking focus from other applications.
+
 Build an opt-in rendered player using only information a human can currently obtain through the UI and only ordinary player commands through the actual player pathways. No debug vision, raw hidden sim queries, future knowledge, placement bypasses or changes to gameplay. Isolate a narrow auditable observation and action boundary from policy. Document each mapping in your handoff. Separate all pilot decision code into identifiable paths to freeze later. Keep capture and command infrastructure reusable.
 
 Plan adaptively from visible conditions, opportunities, urgent needs and results, with recovery from stuck orders. Demonstrate competent seasonal preparation, growth, individual beavers, water engineering, earthworks, specialization, trade and map/ledger tools as feasible. Seek variety and advanced systems. Avoid scripted coordinates, timelines and repetitive spam. Show decisions through camera framing, selection and UI at a readable pace. No aimless survival or balancing around a weak pilot.
