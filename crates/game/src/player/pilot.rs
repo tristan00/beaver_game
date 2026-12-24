@@ -16,7 +16,8 @@ pub struct Pilot {
     vacant: usize,
     route: Option<(bool, bool, bool)>,
     trials: HashSet<Cell>,
-    digging: bool,
+    digging: Option<usize>,
+    reported_gap: bool,
 }
 
 fn distance(a: Cell, b: Cell) -> usize {
@@ -241,55 +242,71 @@ impl Pilot {
 
     fn transport(&mut self, v: &View, can_dig: bool) -> Option<Move> {
         let (a, b, open) = v.link?;
-        let state = (open, v.sailing && v.trips == 0, v.trips > 0);
-        let changed = self.route.replace(state) != Some(state);
-        let finished = self.digging && !v.sites.iter().any(|b| b.kind.is_canal() && b.working);
-        if finished {
-            self.digging = false;
+        let canals = || v.sites.iter().filter(|s| s.kind.is_canal()).count();
+        if let Some(before) = self.digging {
+            if v.sites.iter().any(|b| b.kind.is_canal() && b.working) {
+                return None;
+            }
+            self.digging = None;
             self.rest.insert("channel", 24);
+            return Some(Move::Recheck(canals() > before));
         }
-        let cut = if !open && can_dig && v.available(Kind::of("Canal")) && !self.rest.contains_key("channel") {
-            self.rest.insert("channel", 24);
-            v.obstruction().and_then(|r| self.channel(v, &r))
-        } else {
-            None
-        };
+        let state = (open, v.sailing && v.trips == 0, v.trips > 0);
+        let shallow = |a, b| [a, b].into_iter().find(|&id| v.dock(id).is_empty());
+        if self.route.replace(state) != Some(state) {
+            return Some(Move::Routes(a, b, shallow(a, b)));
+        }
+        if !can_dig || !v.available(Kind::of("Canal")) || self.rest.contains_key("channel") {
+            return None;
+        }
+        let docks = v.sites.iter().filter(|s| s.kind.docks_rafts()).count();
+        if open && !self.trials.is_empty() {
+            return None;
+        }
+        if open && docks == 2 {
+            if v.trips > 0 && v.stock("Sticks") >= 110 && v.stock("Mud") >= 60 {
+                return self.build(v, self.origin?, "RaftLanding");
+            }
+            return None;
+        }
+        self.rest.insert("channel", 24);
+        let r = v.obstruction()?;
+        let cut = self.channel(v, &r);
         if let Some((p, q)) = cut {
             self.trials.extend(sim::canals::canal_line(&[p, q]));
-            self.digging = true;
+            self.digging = Some(canals());
+        } else if self.reported_gap {
+            return None;
+        } else {
+            self.reported_gap = true;
         }
-        if changed || finished || cut.is_some() {
-            let shallow = [a, b].into_iter().find(|&id| v.dock(id).is_empty());
-            return Some(Move::Routes(a, b, shallow, cut));
-        }
-        None
+        Some(Move::Trial(r.from, r.to, shallow(r.from, r.to), cut))
     }
 
     fn channel(&self, v: &View, r: &sim::raft_landing::PotentialRoute) -> Option<(Cell, Cell)> {
         let canal = Kind::of("Canal");
-        let clear = |c| !v.sites.iter().any(|s| s.kind.docks_rafts() && distance(c, s.at) <= 2);
+        let ends = |c| v.sites.iter().any(|s| (s.id == r.from || s.id == r.to) && distance(c, s.at) <= 5);
         let mut options = Vec::new();
-        for &block in r.blocked.iter().filter(|&&c| clear(c) && !self.trials.contains(&c)) {
-            for x in block.0.saturating_sub(6)..=block.0 + 6 {
-                for y in block.1.saturating_sub(6)..=block.1 + 6 {
-                    let p = (x, y);
-                    if !v.raftable(p) {
+        let &block = r.blocked.iter().find(|&&c| !ends(c))?;
+        if self.trials.contains(&block) {
+            return None;
+        }
+        for x in block.0.saturating_sub(6)..=block.0 + 6 {
+            for y in block.1.saturating_sub(6)..=block.1 + 6 {
+                let p = (x, y);
+                if !v.raftable(p) {
+                    continue;
+                }
+                for &q in &r.cells {
+                    if p == q || distance(p, q) > 225 {
                         continue;
                     }
-                    for &q in &r.cells {
-                        if p == q || distance(p, q) > 225 || !clear(q) {
-                            continue;
-                        }
-                        if sim::canals::canal_line(&[p, q]).contains(&block)
-                            && let Some(cost) = v.line(canal, p, q)
-                        {
-                            options.push((!v.raftable(q), cost, p, q));
-                        }
+                    if sim::canals::canal_line(&[p, q]).contains(&block)
+                        && let Some(cost) = v.line(canal, p, q)
+                    {
+                        options.push((!ends(q) && !v.raftable(q), cost, p, q));
                     }
                 }
-            }
-            if !options.is_empty() {
-                break;
             }
         }
         options.into_iter().min().map(|(_, _, p, q)| (p, q))
@@ -379,6 +396,25 @@ impl Pilot {
                         stack.push(p);
                     }
                 }
+            }
+            if v.link.is_some() {
+                let canal = Kind::of("Canal");
+                for c in cells {
+                    if !v.site(k, c) || v.sites.iter().any(|s| s.kind.docks_rafts() && distance(c, s.at) < 64) {
+                        continue;
+                    }
+                    let &p = water.iter().min_by_key(|&&p| (distance(c, p), p))?;
+                    if !(20..=144).contains(&distance(c, p)) || !v.approach(c).is_empty() {
+                        continue;
+                    }
+                    let (x, y) = c;
+                    let q = [(x + 2, y), (x.saturating_sub(2), y), (x, y + 2), (x, y.saturating_sub(2))]
+                        .into_iter().min_by_key(|&q| distance(p, q))?;
+                    if v.line(canal, p, q).is_some() {
+                        return Some(Move::Build(k, c, c));
+                    }
+                }
+                return None;
             }
             cells
                 .into_iter()
@@ -528,6 +564,61 @@ mod tests {
         assert!(v.raftable(p) && sim::canals::canal_line(&[p, q]).contains(&block));
         pilot.trials.insert(block);
         assert!(pilot.channel(&v, &r).is_none());
+    }
+
+    #[test]
+    fn trial_keeps_service_and_rechecks_the_obstructed_pair() {
+        let mut s = crate::terrain_render::test_flat_sim(32);
+        s.resources.keep(|_| false);
+        s.fog.reveal((16., 16.), 24.);
+        s.water.depth.as_mut_slice().fill(0.);
+        s.water.ice.as_mut_slice().fill(0.);
+        for y in 4..28 {
+            s.water.depth[32 * y + 21] = 1.;
+            s.nav.surface[32 * y + 21] = sim::nav::Surface::Water;
+        }
+        let k = Kind::of("RaftLanding");
+        s.water.depth[3 * 32 + 15] = 0.5;
+        sim::dams::place(&mut s, &[(15, 3)]).unwrap();
+        let dam = s.buildings.buildings.last_mut().unwrap();
+        dam.dam.as_mut().unwrap().pond = Some(sim::dams::Pond {
+            level: 4., full_level: 4., bottom: 3., area: 1, volume: 1., max_depth: 1.,
+            inflow: 1., outflow: 1., days_to_full: 0., spill: sim::dams::Spill::None, flooded: vec![(15, 15)],
+        });
+        sim::ponds::step(&mut s);
+        for (i, key) in ["Stockpile", "Lodge", "HaulMound", "Dam"].into_iter().enumerate() {
+            s.buildings.buildings.push(Building::new(BuildingId(i as u64 + 2), Kind::of(key), (2, 2 + i * 4), Status::Complete));
+        }
+        let [a, b, c] = [6, 7, 8].map(BuildingId);
+        s.buildings.buildings.push(Building::new(a, k, (22, 5), Status::Complete));
+        s.buildings.buildings.push(Building::new(b, k, (22, 24), Status::Complete));
+        for (x, y) in [(22, 5), (22, 24), (27, 15)] {
+            s.water.depth[32 * y + x] = 0.15;
+        }
+        let mut pilot = Pilot::default();
+        let mut v = View::new(&s, &[]);
+        v.link = Some((a, b, true));
+        let Move::Build(_, at, _) = pilot.build(&v, (27, 15), "RaftLanding").unwrap() else { panic!() };
+        assert!(v.approach(at).is_empty());
+        s.buildings.buildings.push(Building::new(c, k, crate::build_logic::anchor(k, at), Status::Complete));
+        sim::ponds::draw_district(&mut s, None, sim::work::Area { min: (10, 20), max: (26, 30) }).unwrap();
+        let mut v = View::new(&s, &[]);
+        assert!(sim::raft_landing::joined(&s, a, b));
+        v.link = Some((a, b, true));
+        let r = v.obstruction().unwrap();
+        assert_eq!((r.from, r.to), (b, c));
+        assert!(pilot.channel(&v, &r).is_some(), "{:?}", r.cells);
+        v.trips = 1;
+        assert!(matches!(pilot.transport(&v, true), Some(Move::Routes(..))));
+        assert!(matches!(pilot.transport(&v, true), Some(Move::Trial(from, to, Some(id), Some(_))) if (from, to, id) == (b, c, c)));
+        s.buildings.buildings.push(Building::new(BuildingId(9), Kind::of("Canal"), (24, 15), Status::Site));
+        let mut v = View::new(&s, &[]);
+        v.link = Some((a, b, true));
+        v.trips = 1;
+        assert!(pilot.transport(&v, false).is_none());
+        v.sites.last_mut().unwrap().working = false;
+        assert!(matches!(pilot.transport(&v, false), Some(Move::Recheck(true))));
+        assert!(pilot.transport(&v, true).is_none());
     }
 
     #[test]

@@ -113,7 +113,9 @@ enum Move {
     Visit(NoticeAt, MapLens),
     Ledger(LedgerTab),
     Housing(Option<(PondId, usize)>, Vec<(BeaverId, String)>),
-    Routes(BuildingId, BuildingId, Option<BuildingId>, Option<(Cell, Cell)>),
+    Recheck(bool),
+    Routes(BuildingId, BuildingId, Option<BuildingId>),
+    Trial(BuildingId, BuildingId, Option<BuildingId>, Option<(Cell, Cell)>),
 }
 
 type Steps = std::collections::VecDeque<(f32, Step)>;
@@ -257,7 +259,8 @@ fn play(
         }
         Move::Build(k, a, b) => {
             p.next = now;
-            place(q, k, a, b, None);
+            let trial = k.docks_rafts() && view.link.is_some();
+            place(q, k, a, b, trial.then(|| format!("Test landing at {}, {}  /  keep the freight route open\nCheck the gap to deep water before cutting a canal.", a.0, a.1)));
         }
         Move::District(a, b) => {
             out.extend([focus(a, b), H::DrawDistrict(None)]);
@@ -339,17 +342,37 @@ fn play(
                 q.push_back((5., Note(format!("Pilot habitat check  /  include more wet cells to ease crowding\n{}", page.join("\n")))));
             }
         }
-        Move::Routes(a, b, shallow, cut) => {
+        Move::Recheck(added) => {
             out.extend([H::Pause, H::OpenRafts]);
-            p.next = now + 4.;
-            if let Some(id) = shallow {
-                q.push_back((4., Button(H::TraceRaft(id, None))));
+            p.next = now + 5.;
+            if !added {
+                q.push_back((5., Note("No new canal confirmed. Recheck the existing obstruction.".into())));
             }
-            q.push_back((0.3, Show(H::SetLens(MapLens::Rafts))));
-            q.push_back((3., Show(H::GoTo(NoticeAt::Building(a)))));
-            q.push_back((4., Button(H::TraceRaft(a, Some(b)))));
-            if let Some((x, y)) = cut {
-                place(q, Kind::of("Canal"), x, y, None);
+            q.push_back((10., Button(H::RevisitProbe)));
+        }
+        Move::Routes(a, b, shallow) | Move::Trial(a, b, shallow, _) => {
+            out.extend([H::Pause, H::OpenRafts]);
+            p.next = now + 5.;
+            if let Some(id) = shallow {
+                q.push_back((6., Button(H::TraceRaft(id, None))));
+            }
+            if let Move::Trial(_, _, _, cut) = action {
+                if shallow.is_some() {
+                    q.push_back((4., Show(H::OpenRafts)));
+                }
+                q.push_back((8., Button(H::TraceRaft(a, Some(b)))));
+                if let Some((x, y)) = cut {
+                    place(q, Kind::of("Canal"), x, y, Some(format!(
+                        "Canal test  /  {}, {} to {}, {}\nRecheck the marked path after digging. Depth may still fall short.",
+                        x.0, x.1, y.0, y.1
+                    )));
+                } else {
+                    q.push_back((6., Note("No valid new short canal found from explored deep water across the marked gap.".into())));
+                }
+            } else {
+                q.push_back((0.3, Show(H::SetLens(MapLens::Rafts))));
+                q.push_back((3., Show(H::GoTo(NoticeAt::Building(a)))));
+                q.push_back((4., Button(H::TraceRaft(a, Some(b)))));
             }
         }
     }
