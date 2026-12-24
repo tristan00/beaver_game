@@ -274,6 +274,7 @@ pub enum HudAction {
     ConfirmLine,
     ToggleLenses,
     SetLens(MapLens),
+    TraceApproach(BuildingId),
     TraceRaft(BuildingId, Option<BuildingId>),
     TraceSpill(BuildingId),
     RevisitProbe,
@@ -688,9 +689,10 @@ fn refresh_panels(
     let cur_clock = Some((clock.paused, clock.speed));
     let clock_changed = *last_clock != cur_clock;
     *last_clock = cur_clock;
-    let changed = hud.is_changed() || sel.is_changed() || lens.is_changed() || active_lens.is_changed() || menu.is_changed() || clock_changed || flow.is_changed() || hover_changed || notices.is_changed();
+    let changed = hud.is_changed() || sel.is_changed() || lens.is_changed() || active_lens.is_changed() || menu.is_changed() || clock_changed || hover_changed;
     if !due && !changed { return; }
     let (now, s) = (time.elapsed_secs(), &sim.0);
+    if let Some(pin) = &mut hud.bypass_change_detection().probe { pin.observe(s); }
     if hud.tool.is_dam() && !hud.line.is_empty() && hud.plan.as_ref().is_none_or(|p| p.line != hud.line) {
         hud.plan = Some(build_logic::line_plan(s, &hud.line, hud.extending));
     }
@@ -850,7 +852,7 @@ fn refresh_fast(
                         }
                     }
                     tree.extend(pins);
-                    if let Some(probe) = &hud.probe {
+                    if hud.tool == Tool::None && let Some(probe) = &hud.probe {
                         probe.draw(s, cam, gt, scale.0, active_lens.0, &mut tree);
                     }
                     tree

@@ -35,12 +35,12 @@ use std::collections::HashMap;
 
 pub use wolf::{AlarmSlaps, WolfDrawn};
 
-const TREE_LOD0_IN: f32 = 36.0;
-const TREE_LOD0_OUT: f32 = 46.0;
-const TREE_LOD1_IN: f32 = 100.0;
-const TREE_LOD1_OUT: f32 = 120.0;
-const STRUCT_FAR_IN: f32 = 185.0;
-const STRUCT_FAR_OUT: f32 = 210.0;
+const TREE_LOD0_IN: f32 = 18.0;
+const TREE_LOD0_OUT: f32 = 23.0;
+const TREE_LOD1_IN: f32 = 48.0;
+const TREE_LOD1_OUT: f32 = 58.0;
+const STRUCT_FAR_IN: f32 = 38.0;
+const STRUCT_FAR_OUT: f32 = 46.0;
 const PLANT_FAR_IN: f32 = 38.0;
 const PLANT_FAR_OUT: f32 = 46.0;
 const LOAD_LOOK: f32 = 1.5;
@@ -74,7 +74,8 @@ impl Plugin for EntitiesRenderPlugin {
                 ).chain().after(crate::terrain_render::update_season).after(wolf::sync_wolf).after(wildlife::drive),
             )
             .add_systems(Update, (effects::grow, effects::puffs, effects::falls).chain().after(topple_trees))
-            .add_systems(Update, (update_plant_season, hide_flora_under_ecology).chain().after(update_tree_lod));
+            .add_systems(Update, update_plant_season.after(update_tree_lod))
+            .add_systems(PostUpdate, foreground_visibility.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
     }
 }
 
@@ -377,17 +378,19 @@ fn season_at_pos(pos: Vec3, phase: f32) -> Season {
     Season::at(phase + offset / Season::COUNT as f32)
 }
 
-fn masks_subject(eye: Vec3, subject: Vec3, tree: &Transform) -> bool {
+fn masks_subject(eye: Vec3, subject: Vec3, plant: &Transform, tall: bool) -> bool {
     let ray = eye - subject;
-    let offset = tree.translation - subject;
-    let radius = 3.0 * tree.scale.x.max(tree.scale.z) + 2.5;
-    let k = (offset.xz().dot(ray.xz()) / ray.xz().length_squared().max(0.001)).clamp(0.0, 1.0);
-    if (offset - ray * k).xz().length_squared() > radius * radius { return false; }
-    let top = offset.y + 7.0 * tree.scale.y;
-    let height = (k * ray.y).clamp(offset.y, top);
-    let point = offset.with_y(height);
-    let at = (point.dot(ray) / ray.length_squared().max(0.001)).clamp(0.0, 1.0);
-    (point - ray * at).length_squared() <= radius * radius
+    let offset = plant.translation - subject;
+    let (width, height) = if tall { (3.2, 7.0) } else { (1.0, 1.6) };
+    let radius = width * plant.scale.x.max(plant.scale.z) + 2.5;
+    let bottom = offset.y - 1.5;
+    let top = offset.y + height * plant.scale.y + 1.5;
+    if bottom > ray.y.max(0.0) || top < ray.y.min(0.0) { return false; }
+    let mut t = (offset.xz().dot(ray.xz()) / ray.xz().length_squared().max(0.001)).clamp(0.0, 1.0);
+    if ray.y.abs() > 0.001 {
+        t = (t * ray.y).clamp(bottom, top) / ray.y;
+    }
+    (offset - ray * t).xz().length_squared() <= radius * radius
 }
 
 #[cfg(test)]
@@ -395,31 +398,28 @@ fn masks_subject(eye: Vec3, subject: Vec3, tree: &Transform) -> bool {
 fn foreground_cutaway_rotates_with_view() {
     for axis in [Vec3::X, Vec3::Z, Vec3::NEG_X, Vec3::NEG_Z] {
         let eye = axis * 14.0 + Vec3::Y * 12.0;
-        assert!(masks_subject(eye, Vec3::ZERO, &Transform::from_translation(axis * 8.0)));
-        assert!(!masks_subject(eye, Vec3::ZERO, &Transform::from_translation(axis * -8.0)));
+        assert!(masks_subject(eye, Vec3::ZERO, &Transform::from_translation(axis * 8.0), true));
+        assert!(!masks_subject(eye, Vec3::ZERO, &Transform::from_translation(axis * -8.0), true));
+        let spruce = Transform::from_translation(axis * 11.0).with_scale(Vec3::splat(2.4));
+        assert!(masks_subject(eye, axis * -4.0, &spruce, true));
+        assert!(masks_subject(Vec3::Y * 22.0, Vec3::ZERO, &Transform::IDENTITY, false));
+        assert!(!masks_subject(Vec3::Y * 22.0, Vec3::ZERO, &spruce, true));
     }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_tree_lod(
     mut commands: Commands, season: Res<crate::terrain_render::Season>, canopy: Res<CanopyView>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
-    cam: Query<&GlobalTransform, With<MainCamera>>, sim: Res<crate::state::Sim>, hud: Option<Res<crate::hud::HudState>>,
-    drawn: Option<Res<BeaverDrawn>>, selection: Option<Res<crate::flow::Selection>>,
-    mut last: Local<Option<(IVec3, u32, bool, Option<IVec3>)>>,
-    mut trees: ParamSet<(Query<(), Added<TreeLod>>, Query<(Entity, &Transform, &mut TreeLod, &mut Mesh3d)>)>,
+    cam: Query<&GlobalTransform, With<MainCamera>>,
+    mut last: Local<Option<(IVec3, u32, bool)>>,
+    mut trees: ParamSet<(Query<(), Changed<TreeLod>>, Query<(Entity, &Transform, &mut TreeLod, &mut Mesh3d)>)>,
 ) {
     let (Some(mut models), Some(cam)) = (models, cam.iter().next()) else { return; };
     let c = cam.translation();
     let (l0_in, l0_out) = (TREE_LOD0_IN * TREE_LOD0_IN, TREE_LOD0_OUT * TREE_LOD0_OUT);
     let (l1_in, l1_out) = (TREE_LOD1_IN * TREE_LOD1_IN, TREE_LOD1_OUT * TREE_LOD1_OUT);
-    use crate::flow::{Selection, cell_world};
-    let cut_all = canopy.0 || hud.is_some_and(|h| h.tool != crate::hud::Tool::None);
-    let subject = match selection.as_deref() {
-        Some(Selection::Site(id)) => sim.0.buildings.building(*id).map(|b| cell_world(&sim.0.height, b.centre())),
-        Some(Selection::Beaver(id)) => drawn.as_ref().and_then(|d| d.at(*id)),
-        _ => None,
-    };
-    let sig = ((c * if subject.is_some() { 4.0 } else { 0.5 }).floor().as_ivec3(), (season.phase * 120.0) as u32, cut_all, subject.map(|p| (p * 2.0).as_ivec3()));
+    let cutaway = canopy.0;
+    let sig = ((c * 0.5).floor().as_ivec3(), season.bucket(), cutaway);
     if *last == Some(sig) && trees.p0().is_empty() {
         return;
     }
@@ -433,7 +433,6 @@ fn update_tree_lod(
             _ => if d2 < l0_in { 0 } else if d2 < l1_in { 1 } else { 2 },
         };
         let tree_season = season_at_pos(t.translation, season.phase);
-        let cutaway = cut_all || subject.is_some_and(|p| masks_subject(c, p, t));
         if cutaway && lod.cutaway { continue; }
         if (want, tree_season, cutaway) != (lod.lod, lod.season, lod.cutaway) {
             if cutaway == lod.cutaway {
@@ -546,22 +545,64 @@ fn update_plant_season(
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn hide_flora_under_ecology(
-    active: Option<Res<crate::hud::ActiveLens>>,
-    added: Query<(), Or<(Added<TreeLod>, Added<PlantLook>, Added<SnagLook>, Added<FelledLook>)>>,
-    mut last: Local<Option<bool>>,
-    mut q: Query<&mut Visibility, Or<(With<TreeLod>, With<PlantLook>, With<SnagLook>, With<FelledLook>)>>,
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn foreground_visibility(
+    orbit: Res<crate::camera::OrbitCamera>, sim: Res<crate::state::Sim>, hud: Res<crate::hud::HudState>,
+    active: Res<crate::hud::ActiveLens>, selection: Res<crate::flow::Selection>,
+    drawn: Res<BeaverDrawn>, wild: Res<WildlifeDrawn>, wolves: Res<WolfDrawn>,
+    mut last: Local<Option<(bool, Option<(Vec3, Vec3)>)>>,
+    mut q: Query<(Ref<Transform>, Has<TreeLod>, Has<SnagLook>, &mut Visibility), Or<(With<TreeLod>, With<PlantLook>, With<SnagLook>, With<FelledLook>)>>,
 ) {
-    let hide = active.is_some_and(|l| l.0 == crate::hud::MapLens::Ecology);
-    if *last == Some(hide) && added.is_empty() {
-        return;
+    use crate::flow::{Selection, cell_world};
+    let hide = active.0 == crate::hud::MapLens::Ecology || hud.tool != crate::hud::Tool::None;
+    let subject = match *selection {
+        Selection::Site(id) => sim.0.buildings.building(id).map(|b| cell_world(&sim.0.height, b.centre())),
+        Selection::Beaver(id) => Some(drawn.at(id).unwrap_or(orbit.target)),
+        Selection::Animal(id) => wild.0.get(&id).copied(),
+        Selection::Wolf(id) => wolves.at(id),
+        _ => None,
+    };
+    let ray = subject.map(|at| (orbit.eye(), at));
+    let changed = *last != Some((hide, ray));
+    *last = Some((hide, ray));
+    for (tr, tree, snag, mut visibility) in &mut q {
+        if !changed && !tr.is_changed() { continue; }
+        let masked = hide || ray.is_some_and(|(eye, at)| masks_subject(eye, at, &tr, tree || snag));
+        visibility.set_if_neq(if masked { Visibility::Hidden } else { Visibility::Inherited });
     }
-    *last = Some(hide);
-    let want = if hide { Visibility::Hidden } else { Visibility::Inherited };
-    for mut v in &mut q {
-        v.set_if_neq(want);
-    }
+}
+
+#[test]
+fn foreground_tracks_movement_and_restores_woodland() {
+    use crate::{camera::OrbitCamera, flow::Selection, hud::{ActiveLens, HudState, Tool}};
+    let mut w = World::new();
+    w.insert_resource(crate::state::Sim(crate::terrain_render::test_flat_sim(32)));
+    w.insert_resource(OrbitCamera { target: Vec3::ZERO, yaw: 0.0, pitch: 0.6, distance: 14.0 });
+    w.init_resource::<HudState>();
+    w.init_resource::<ActiveLens>();
+    w.init_resource::<BeaverDrawn>();
+    w.init_resource::<WildlifeDrawn>();
+    w.init_resource::<WolfDrawn>();
+    w.insert_resource(Selection::Beaver(sim::colony::BeaverId(7)));
+    let tree = TreeLod { stage: sim::forestry::TreeStage::Mature, species: sim::trees::Tree::all().next().unwrap(), lod: 0, season: Season::at(0.3), cutaway: false };
+    let id = w.spawn((tree, Transform::from_xyz(0.0, 0.0, 8.0), Visibility::Inherited)).id();
+    let system = w.register_system(foreground_visibility);
+    let check = |w: &mut World, want| {
+        w.run_system(system).unwrap();
+        assert_eq!(*w.get::<Visibility>(id).unwrap(), want);
+    };
+    w.resource_mut::<BeaverDrawn>().0.insert(7, Vec3::ZERO);
+    check(&mut w, Visibility::Hidden);
+    w.resource_mut::<OrbitCamera>().yaw = std::f32::consts::PI;
+    check(&mut w, Visibility::Inherited);
+    w.resource_mut::<BeaverDrawn>().0.insert(7, Vec3::Z * 9.0);
+    check(&mut w, Visibility::Hidden);
+    w.insert_resource(Selection::None);
+    check(&mut w, Visibility::Inherited);
+    w.resource_mut::<HudState>().tool = Tool::District(None);
+    check(&mut w, Visibility::Hidden);
+    w.resource_mut::<HudState>().tool = Tool::None;
+    check(&mut w, Visibility::Inherited);
 }
 
 #[derive(Component)]

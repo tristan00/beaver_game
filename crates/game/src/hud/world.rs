@@ -455,68 +455,203 @@ pub(super) struct Probe {
     pub lens: MapLens,
     pub cell: Cell,
     label: &'static str,
-    initial: String,
     details: Survey,
 }
 
 enum Survey {
-    Dam(BuildingId, String),
-    Raft(Vec<Cell>, [usize; 3]),
+    Dam(DamStudy),
+    Raft { initial: String, approaches: Vec<(BuildingId, Cell, String)>, path: Vec<Cell>, before: Counts },
 }
 
-fn dam_reading(s: &sim::SimState, d: &sim::dams::Dam) -> String {
-    let Some(p) = &d.pond else { return "No pond reading".into() };
-    let metres = |v: Option<f32>| v.map_or_else(|| "—".into(), |m| format!("{m:.2} m"));
-    let gap = super::dam_panel::lowest_crest(s, d).map(|(_, crest)| (crest - p.level).max(0.0));
-    format!("{} to spill · drop {} · {:.0}% · in/out {:.1}/{:.1}/d",
-        metres(gap), metres(sim::dams::drop(s, d)), sim::dams::health(s, d) * 100.0, p.inflow, p.outflow)
+struct DamStudy {
+    id: BuildingId,
+    view: Option<crate::camera::OrbitCamera>,
+    before: DamReading,
+    work: Option<sim::DamGrowth>,
+    completed: Option<f64>,
+    after: Option<DamReading>,
 }
 
-fn obstacles(s: &sim::SimState, cells: &[Cell]) -> [usize; 3] {
-    use sim::raft_landing::{water_class, WaterClass};
-    let mut counts = [0; 3];
-    for &c in cells {
-        match water_class(s, c) {
-            WaterClass::Raftable => (),
-            _ if sim::dams::built(s, c) > 0.0 => counts[2] += 1,
-            WaterClass::Dry => counts[1] += 1,
-            WaterClass::Shallow => counts[0] += 1,
-            WaterClass::Frozen => (),
+struct DamReading {
+    day: f64,
+    spill: Option<sim::dams::Spill>,
+    complete: bool,
+    condition: f32,
+    depth: String,
+    levels: String,
+    flow: String,
+}
+
+impl DamReading {
+    fn sample(s: &sim::SimState, d: &sim::dams::Dam, cell: Cell) -> Self {
+        let pond = d.pond.as_ref();
+        let gap = super::dam_panel::lowest_crest(s, d).zip(pond).map(|((_, crest), p)| (crest - p.level).max(0.0));
+        let metres = |v: Option<f32>| v.map_or_else(|| "—".into(), |m| format!("{m:.2} m"));
+        let (x, y) = s.water.velocity.get(cell.0, cell.1).copied().unwrap_or_default();
+        let flow = pond.map_or_else(|| "No pond reading".into(), |p| format!("in/out {:.1}/{:.1} per day · {:.2} m/s at pin", p.inflow, p.outflow, x.hypot(y)));
+        let drop = sim::dams::drop(s, d);
+        let levels = format!("{} to spill · drop {}", metres(gap), metres(drop));
+        Self {
+            day: s.time_days, spill: pond.map(|p| p.spill), complete: gap.is_some() && drop.is_some(),
+            condition: sim::dams::health(s, d) * 100.0, depth: reading(s, cell, MapLens::Water), levels, flow,
         }
     }
-    counts
+
+    fn state(&self) -> String {
+        use sim::dams::Spill;
+        match self.spill {
+            Some(Spill::Around((x, y))) => format!("Bank escape ({x}, {y})"),
+            Some(Spill::Over((x, y))) => format!("Over crest ({x}, {y})"),
+            Some(Spill::Gate((x, y))) => format!("Gate ({x}, {y})"),
+            Some(Spill::None) => "No escape detected".into(),
+            None => "No pond reading".into(),
+        }
+    }
+
+    fn comparison(&self, after: &Self) -> &'static str {
+        if self.spill.is_none() || after.spill.is_none() { "Incomplete reading" }
+        else if self.spill != after.spill { "Spill path changed" }
+        else if !self.complete || !after.complete { "Incomplete reading" }
+        else if self.levels == after.levels && self.flow == after.flow && self.depth == after.depth { "Neutral at shown precision" }
+        else { "Same spill path · readings changed" }
+    }
 }
+
+const BLOCKS: [&str; 5] = ["Shallow", "Land", "Dam", "Ice", "Blocked surface"];
+type Counts = [usize; BLOCKS.len()];
 
 fn depth_at(s: &sim::SimState, (x, y): Cell) -> f32 {
     s.water.depth.get(x, y).copied().unwrap_or_default()
 }
 
-fn reading(s: &sim::SimState, cell: Cell, lens: MapLens) -> String {
+fn blockage(s: &sim::SimState, cell: Cell) -> Option<usize> {
     use sim::raft_landing::{water_class, WaterClass, RAFT_DEPTH};
+    match water_class(s, cell) {
+        WaterClass::Raftable => None,
+        _ if sim::dams::built(s, cell) > 0.0 => Some(2),
+        WaterClass::Dry => Some(1),
+        WaterClass::Frozen => Some(3),
+        WaterClass::Shallow if depth_at(s, cell) >= RAFT_DEPTH => Some(4),
+        WaterClass::Shallow => Some(0),
+    }
+}
+
+fn obstacles(s: &sim::SimState, cells: &[Cell]) -> Counts {
+    let mut counts = Counts::default();
+    for &c in cells {
+        if let Some(i) = blockage(s, c) { counts[i] += 1; }
+    }
+    counts
+}
+
+fn reading(s: &sim::SimState, cell: Cell, lens: MapLens) -> String {
     let d = depth_at(s, cell);
     if lens == MapLens::Water { return format!("{d:.2} m deep"); }
-    let kind = match water_class(s, cell) {
-        WaterClass::Raftable => "Passable",
-        _ if sim::dams::built(s, cell) > 0.0 => "Dam",
-        WaterClass::Dry => "Land",
-        WaterClass::Frozen => "Ice",
-        WaterClass::Shallow if d >= RAFT_DEPTH => "Blocked surface",
-        WaterClass::Shallow => "Shallow",
-    };
+    let kind = blockage(s, cell).map_or("Passable", |i| BLOCKS[i]);
     format!("{kind} {d:.2} m")
 }
 
+fn approach(s: &sim::SimState, b: &sim::buildings::Building) -> Option<Cell> {
+    use sim::raft_landing as raft;
+    raft::approaches(s, b).filter(|&c| s.fog.explored(c))
+        .max_by(|&a, &b| raft::raft_water(s, a).cmp(&raft::raft_water(s, b))
+            .then_with(|| depth_at(s, a).total_cmp(&depth_at(s, b))))
+}
+
+pub(super) fn peers(s: &sim::SimState, id: BuildingId) -> impl Iterator<Item = &sim::buildings::Building> + Clone {
+    let pond = sim::ponds::pond_of_building(s, id);
+    s.buildings.buildings.iter().filter(move |o| o.is_complete() && o.kind.docks_rafts() && sim::ponds::pond_of_building(s, o.id) != pond)
+}
+
+pub(super) fn approach_row(s: &sim::SimState, u: &mut Ui, b: &sim::buildings::Building) {
+    let Some(c) = approach(s, b) else {
+        u.text("Explore the landing edge", 12.0, WARN);
+        return;
+    };
+    let (label, color, action) = if sim::raft_landing::raft_water(s, c) {
+        ("Approach", WATER, super::HudAction::TraceApproach(b.id))
+    } else {
+        ("No deep water", WARN, super::HudAction::TraceRaft(b.id, None))
+    };
+    u.bold(format!("{label} ↗ · {},{} · {}", c.0, c.1, reading(s, c, MapLens::Rafts)), 12.0, color).action(action);
+}
+
+pub(super) struct Channel {
+    pub from: BuildingId,
+    pub to: BuildingId,
+    cells: Vec<Cell>,
+    ends: Vec<Cell>,
+}
+
+impl Channel {
+    pub fn summary(&self, s: &sim::SimState) -> String {
+        let counts = obstacles(s, &self.cells);
+        let excluded: usize = obstacles(s, &self.ends).iter().sum();
+        let parts = counts.iter().enumerate().filter(|(_, n)| **n > 0)
+            .map(|(i, n)| format!("{} {n}", BLOCKS[i])).collect::<Vec<_>>();
+        let interior = if parts.is_empty() { "No interior blocks".into() } else { parts.join(" · ") };
+        format!("{interior} ↗   ·   {} in channel + {excluded} on footprints and edges", counts.iter().sum::<usize>())
+    }
+}
+
+pub(super) fn channels(s: &sim::SimState) -> Vec<Channel> {
+    sim::raft_landing::potential_routes(s).into_iter().filter_map(|r| {
+        let a = s.buildings.building(r.from)?;
+        let b = s.buildings.building(r.to)?;
+        let ends: HashSet<_> = a.cells().chain(b.cells()).chain(sim::raft_landing::approaches(s, a)).chain(sim::raft_landing::approaches(s, b)).collect();
+        let (ends, cells) = r.cells.into_iter().partition(|c| ends.contains(c));
+        Some(Channel { from: r.from, to: r.to, cells, ends })
+    }).collect()
+}
+
 impl Probe {
+    pub fn dam_id(&self) -> Option<BuildingId> {
+        match &self.details { Survey::Dam(study) => Some(study.id), Survey::Raft { .. } => None }
+    }
+
     pub(super) fn revisit(&self, s: &sim::SimState, u: &mut Ui, dam: Option<BuildingId>) {
-        let target = match self.details { Survey::Dam(id, _) => Some(id), Survey::Raft(..) => None };
-        if self.instance == s.instance && target == dam {
-            u.bold(format!("Recheck {}, {} ↗", self.cell.0, self.cell.1), 12.0, WATER).action(super::HudAction::RevisitProbe);
+        if self.instance == s.instance && self.dam_id() == dam {
+            let label = match &self.details {
+                Survey::Dam(study) if study.after.is_some() => "Compare after construction",
+                _ => "Recheck",
+            };
+            u.bold(format!("{label} {}, {} ↗", self.cell.0, self.cell.1), 12.0, WATER).action(super::HudAction::RevisitProbe);
+        }
+    }
+
+    pub fn focus(&mut self, s: &sim::SimState, orbit: &mut crate::camera::OrbitCamera) -> Vec3 {
+        let at = cell_y(&s.height, self.cell, works_top(s, self.cell));
+        if let Survey::Dam(study) = &mut self.details {
+            let view = *study.view.get_or_insert(crate::camera::OrbitCamera { target: at, ..*orbit });
+            *orbit = view;
+            return view.target;
+        }
+        at
+    }
+
+    pub fn ordered(&mut self, s: &sim::SimState, id: BuildingId, growth: sim::DamGrowth) {
+        if let Survey::Dam(study) = &mut self.details && self.instance == s.instance && study.id == id {
+            study.work = Some(growth);
+            study.completed = None;
+            study.after = None;
+        }
+    }
+
+    pub fn observe(&mut self, s: &sim::SimState) {
+        let Survey::Dam(study) = &mut self.details else { return };
+        if self.instance != s.instance || study.work.is_none() || study.after.is_some() { return; }
+        let Some(d) = sim::dams::dam(s, study.id) else { return };
+        if sim::dams::has_work_for(s, study.id, false) {
+            study.completed = None;
+        } else if s.time_days - *study.completed.get_or_insert(s.time_days) >= 1.0 {
+            study.after = Some(DamReading::sample(s, d, self.cell));
         }
     }
 
     pub fn new(s: &sim::SimState, action: super::HudAction) -> Option<Self> {
         use sim::raft_landing as raft;
         let mut path = Vec::new();
+        let mut approaches = Vec::new();
         let (cell, label) = match action {
             super::HudAction::TraceSpill(id) => {
                 let d = sim::dams::dam(s, id)?;
@@ -527,50 +662,54 @@ impl Probe {
                 };
                 return Some(Self {
                     instance: s.instance, lens: MapLens::Water, cell: c, label,
-                    initial: reading(s, c, MapLens::Water), details: Survey::Dam(id, dam_reading(s, d)),
+                    details: Survey::Dam(DamStudy {
+                        id, view: None, before: DamReading::sample(s, d, c), work: None, completed: None, after: None,
+                    }),
                 });
             }
-            super::HudAction::TraceRaft(id, other) => {
+            super::HudAction::TraceApproach(id) | super::HudAction::TraceRaft(id, _) => {
                 let b = s.buildings.building(id)?;
-                let approach = |b| raft::approaches(s, b).filter(|&c| s.fog.explored(c))
-                    .max_by(|&a, &b| raft::raft_water(s, a).cmp(&raft::raft_water(s, b))
-                        .then_with(|| depth_at(s, a).total_cmp(&depth_at(s, b))));
-                if other.is_none() && raft::docks(s, b).is_empty() {
-                    (approach(b)?, "Landing approach")
+                let local = approach(s, b)?;
+                let other = if let super::HudAction::TraceRaft(_, to) = action { to } else { None };
+                let mut peers = peers(s, id).filter(|o| other.is_none_or(|to| to == o.id));
+                if other.is_none() && !raft::raft_water(s, local) {
+                    (local, "No deep water · Landing approach")
+                } else if matches!(action, super::HudAction::TraceApproach(_)) {
+                    (local, "Landing approach")
+                } else if let Some(o) = peers.clone().find(|o| raft::route_operational(s, id, o.id)) {
+                    (local, if raft::route_staffed(s, id) || raft::route_staffed(s, o.id) { "Operating" } else { "Check rafter and balancing" })
                 } else {
-                    let peer = |o: &sim::buildings::Building| o.id != id && o.kind.docks_rafts() && o.is_complete()
-                        && other.is_none_or(|to| to == o.id) && sim::ponds::pond_of_building(s, id) != sim::ponds::pond_of_building(s, o.id);
-                    let mut peers = s.buildings.buildings.iter().filter(|o| peer(o));
-                    if let Some(o) = peers.clone().find(|o| raft::route_operational(s, id, o.id)) {
-                        (approach(b)?, if raft::route_staffed(s, id) || raft::route_staffed(s, o.id) { "Operating" } else { "Check rafter and balancing" })
-                    } else if let Some(c) = raft::potential_routes(s).iter().find_map(|r| {
-                        if r.from != id && r.to != id { return None; }
-                        if other.is_some_and(|to| to != r.from && to != r.to) { return None; }
-                        let dest = s.buildings.building(if r.from == id { r.to } else { r.from })?;
-                        let ends: HashSet<_> = b.cells().chain(dest.cells()).chain(raft::approaches(s, b)).chain(raft::approaches(s, dest)).collect();
-                        let mut cells: Vec<_> = r.cells.iter().copied().filter(|c| !ends.contains(c)).collect();
-                        if r.from != id { cells.reverse(); }
-                        let cell = cells.iter().copied().find(|c| r.blocked.contains(c))?;
-                        path = cells;
-                        Some(cell)
-                    }) {
-                        (c, "Route obstacle")
-                    } else if let Some(o) = peers.next() {
-                        if raft::docks(s, b).is_empty() { (approach(b)?, "Landing approach") }
-                        else if raft::docks(s, o).is_empty() { (approach(o)?, "Far landing approach") }
-                        else if !sim::stock::open_store(s, b) { (approach(b)?, "Landing closed") }
-                        else if !sim::stock::open_store(s, o) { (approach(o)?, "Far landing closed") }
-                        else if s.weather_now().ground_frozen() { (approach(b)?, "Frozen season") }
-                        else { (approach(b)?, "No connected channel found") }
+                    let channel = channels(s).into_iter().find(|r| (r.from == id || r.to == id)
+                        && other.is_none_or(|to| to == r.from || to == r.to));
+                    let peer = if let Some(r) = channel {
+                        path = r.cells;
+                        if r.from != id { path.reverse(); }
+                        s.buildings.building(if r.from == id { r.to } else { r.from })
+                    } else { peers.next() };
+                    for end in std::iter::once(b).chain(peer) {
+                        if let Some(c) = approach(s, end) {
+                            approaches.push((end.id, c, reading(s, c, MapLens::Rafts)));
+                        }
+                    }
+                    if let Some(c) = path.iter().copied().find(|&c| blockage(s, c).is_some()) {
+                        (c, "No operating route · Channel block")
+                    } else if let Some(o) = peer {
+                        if !raft::raft_water(s, local) { (local, "No deep water · Landing approach") }
+                        else if raft::docks(s, o).is_empty() { (approach(s, o)?, "No deep water · Far approach") }
+                        else if !sim::stock::open_store(s, b) { (local, "Landing closed") }
+                        else if !sim::stock::open_store(s, o) { (approach(s, o)?, "Far landing closed") }
+                        else if s.weather_now().ground_frozen() { (local, "Frozen season") }
+                        else { (local, "No connected channel found") }
                     } else {
-                        (approach(b)?, "Need another pond’s landing")
+                        (local, "Need another pond’s landing")
                     }
                 }
             }
             _ => return None,
         };
         let before = obstacles(s, &path);
-        Some(Self { instance: s.instance, lens: MapLens::Rafts, cell, label, initial: reading(s, cell, MapLens::Rafts), details: Survey::Raft(path, before) })
+        let details = Survey::Raft { initial: reading(s, cell, MapLens::Rafts), approaches, path, before };
+        Some(Self { instance: s.instance, lens: MapLens::Rafts, cell, label, details })
     }
 
     pub fn draw(&self, s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale: f32, lens: MapLens, out: &mut Vec<VNode>) {
@@ -581,29 +720,45 @@ impl Probe {
         let mut ui = Ui::default();
         let card = ui.col(2.0, |u| {
             u.bold(format!("Pinned · {} · {x}, {y}", self.label), 13.0, WARN);
-            let now = reading(s, self.cell, lens);
-            u.text(format!("Was {} → {now}", self.initial), 12.0, INK);
             match &self.details {
-                Survey::Dam(id, before) => {
-                    let Some(d) = sim::dams::dam(s, *id) else { return };
-                    let live = dam_reading(s, d);
-                    u.text(format!("Was   {before}"), 12.0, MUTED);
-                    u.text(format!("Now   {live}"), 12.0, WATER);
-                    use sim::dams::Spill;
-                    let state = match d.pond.as_ref().map(|p| p.spill) {
-                        Some(Spill::Around((x, y))) => format!("Bank escape at {x}, {y} · Raise cannot seal it"),
-                        Some(Spill::Over(_)) => "Over crest · Raise may help (uncertain)".into(),
-                        Some(Spill::Gate(_)) => "Through gate".into(),
-                        Some(Spill::None) => "No bank escape detected".into(),
-                        None => "No pond reading".into(),
-                    };
-                    u.text(state, 12.0, INK);
+                Survey::Dam(study) => {
+                    let Some(d) = sim::dams::dam(s, study.id) else { return };
+                    let live = DamReading::sample(s, d, self.cell);
+                    let result = study.after.as_ref().unwrap_or(&live);
+                    let when = if study.after.is_some() { "After" } else { "Now" };
+                    for (label, sample, color) in [("Before", &study.before, MUTED), (when, result, WATER)] {
+                        u.bold(format!("{label} · {} · {}", sample.state(), sample.levels), 12.0, color);
+                        u.text(format!("{:.1} days elapsed · {:.0}% condition · {}", sample.day, sample.condition, sample.depth), 12.0, color);
+                        u.text(&sample.flow, 12.0, color);
+                    }
+                    if let Some(work) = study.work {
+                        let outcome = match &study.after {
+                            Some(after) => study.before.comparison(after),
+                            None if study.completed.is_some() => "Built · sampling after one day",
+                            None => "Construction pending",
+                        };
+                        u.bold(format!("{work:?} · {outcome}"), 13.0, INK);
+                        if study.after.is_some() {
+                            u.text(format!("Live · {} · {}", live.state(), live.depth), 12.0, INK);
+                        }
+                    } else {
+                        u.text("Extend, raise or widen to compare one day after completion", 12.0, INK);
+                    }
+                    u.text("Other changes in flow or weather may affect readings", 12.0, MUTED);
                 }
-                Survey::Raft(cells, before) => {
+                Survey::Raft { initial, approaches, path, before } => {
+                    u.text(format!("Was {initial} → {}", reading(s, self.cell, lens)), 12.0, INK);
                     u.text(format!("Required depth {:.2} m", sim::raft_landing::RAFT_DEPTH), 12.0, WATER);
-                    if !cells.is_empty() {
-                        let now = obstacles(s, cells);
-                        u.text(format!("Path interior · shallow {} → {} · land {} → {} · dams {} → {}", before[0], now[0], before[1], now[1], before[2], now[2]), 12.0, INK);
+                    for (id, c, was) in approaches {
+                        let live = reading(s, *c, lens);
+                        u.text(format!("Approach #{} ({}, {}) · {was} → {live}", id.0, c.0, c.1), 12.0, INK);
+                    }
+                    if !path.is_empty() {
+                        let now = obstacles(s, path);
+                        let counts = (0..BLOCKS.len()).filter(|&i| i < 2 || before[i] + now[i] > 0)
+                            .map(|i| format!("{} {} → {}", BLOCKS[i], before[i], now[i])).collect::<Vec<_>>();
+                        u.bold(format!("Channel · {}", counts.join(" · ")), 12.0, WATER);
+                        u.text("Original path excluding both landings and approaches", 12.0, MUTED);
                     }
                     if s.weather_now().ground_frozen() {
                         u.bold("Frozen season · sailing stops at any depth", 12.0, WARN);
@@ -613,9 +768,9 @@ impl Probe {
             u.bold("▼", 13.0, WARN);
         });
         card.node.position_type = PositionType::Absolute;
-        card.node.left = Val::Px(at.x - 190.0);
+        card.node.left = Val::Px(at.x - 210.0);
         card.node.bottom = Val::Px(cam.logical_viewport_size().unwrap_or_default().y / scale.max(0.01) - at.y + 6.0);
-        card.node.width = Val::Px(380.0);
+        card.node.width = Val::Px(420.0);
         card.node.align_items = AlignItems::Center;
         card.node.padding = UiRect::all(Val::Px(4.0));
         card.skin(Skin::Plate).click_through();
@@ -637,13 +792,24 @@ fn diagnostic_tracks_original_cell() {
     let i = 16 * 32 + 4;
     assert_eq!(reading(&s, cell, MapLens::Rafts), "Land 0.00 m");
     s.water.depth[i] = sim::raft_landing::RAFT_DEPTH * 0.75;
-    let pin = Probe::new(&s, super::HudAction::TraceRaft(id, None)).unwrap();
+    let button = |s: &sim::SimState| {
+        let mut ui = Ui::default();
+        approach_row(s, &mut ui, s.buildings.building(id).unwrap());
+        ui.nodes.pop().unwrap().action.unwrap()
+    };
+    assert_eq!(button(&s), super::HudAction::TraceRaft(id, None));
+    let pin = Probe::new(&s, button(&s)).unwrap();
     assert_eq!(pin.cell, cell);
-    assert_eq!(pin.label, "Landing approach");
+    assert_eq!(pin.label, "No deep water · Landing approach");
     s.water.depth[i] = 0.5;
     s.nav.surface[i] = sim::nav::Surface::Water;
-    assert!(pin.initial.starts_with("Shallow"));
+    assert_eq!(button(&s), super::HudAction::TraceApproach(id));
+    assert_eq!(Probe::new(&s, button(&s)).unwrap().cell, pin.cell);
+    let Survey::Raft { initial, .. } = pin.details else { panic!() };
+    assert!(initial.starts_with("Shallow"));
     assert!(reading(&s, pin.cell, pin.lens).starts_with("Passable"));
+    s.water.ice[i] = sim::raft_landing::RAFT_ICE_M;
+    assert_eq!(reading(&s, pin.cell, pin.lens), "Ice 0.50 m");
 }
 
 #[cfg(test)]
@@ -668,14 +834,29 @@ fn diagnostic_tracks_intervening_land() {
     sim::ponds::draw_district(&mut s, None, sim::work::Area { min: (10, 20), max: (26, 30) }).unwrap();
     let pin = Probe::new(&s, super::HudAction::TraceRaft(a, Some(b))).unwrap();
     assert_eq!(pin.cell, (16, 15));
-    let Survey::Raft(path, before) = pin.details else { panic!() };
-    assert_eq!(before, [0, 1, 0]);
+    assert_eq!(Probe::new(&s, super::HudAction::TraceRaft(b, None)).unwrap().cell, pin.cell);
+    assert_ne!(Probe::new(&s, super::HudAction::TraceApproach(a)).unwrap().cell, pin.cell);
+    let Survey::Raft { approaches, path, before, .. } = pin.details else { panic!() };
+    assert_eq!(approaches.len(), 2);
+    let route = channels(&s).pop().unwrap();
+    assert_eq!(route.cells, path);
+    assert!(!route.ends.is_empty());
+    assert!(route.summary(&s).contains("Land 1"));
+    assert_eq!(before, [0, 1, 0, 0, 0]);
     let i = 32 * 15 + 16;
     s.nav.surface[i] = sim::nav::Surface::Water;
     s.water.depth[i] = sim::raft_landing::RAFT_DEPTH * 0.75;
-    assert_eq!(obstacles(&s, &path), [1, 0, 0]);
+    assert_eq!(obstacles(&s, &path), [1, 0, 0, 0, 0]);
     s.water.depth[i] = 0.5;
-    assert_eq!(obstacles(&s, &path), [0, 0, 0]);
+    assert_eq!(obstacles(&s, &path), [0, 0, 0, 0, 0]);
+}
+
+#[cfg(test)]
+fn diagnostic_pack(s: &mut sim::SimState, id: BuildingId, cell: Cell) {
+    for _ in 0..32 {
+        if !sim::dams::cell_needs_work(s, id, cell, false) { return; }
+        sim::dams::pack(s, id, cell, sim::dams::sticks_per_step(), sim::ponds::PondId::of_dam(id), None, sim::buildings::Use::Sites);
+    }
 }
 
 #[cfg(test)]
@@ -685,6 +866,7 @@ fn diagnostic_pond() -> (sim::SimState, BuildingId) {
     s.fog.set_disabled(true);
     s.water.depth[16 * 32 + 15] = 0.5;
     let id = sim::dams::place(&mut s, &[(15, 16)]).unwrap();
+    diagnostic_pack(&mut s, id, (15, 16));
     s.buildings.buildings.last_mut().unwrap().dam.as_mut().unwrap().pond = Some(Pond {
         level: 4.0, full_level: 4.0, bottom: 3.0, area: 1, volume: 1.0,
         max_depth: 1.0, inflow: 1.0, outflow: 1.0, days_to_full: 0.0,
@@ -695,6 +877,38 @@ fn diagnostic_pond() -> (sim::SimState, BuildingId) {
 }
 
 #[test]
+fn diagnostic_compares_completed_extension_at_original_bank() {
+    let (mut s, id) = diagnostic_pond();
+    let mut pin = Probe::new(&s, super::HudAction::TraceSpill(id)).unwrap();
+    let mut orbit = crate::camera::OrbitCamera { target: Vec3::ZERO, yaw: 0.7, pitch: 0.8, distance: 23.0 };
+    let at = pin.focus(&s, &mut orbit);
+    let eye = orbit.eye();
+    let mut hud = HudState { probe: Some(pin), ..default() };
+    hud.set_tool(Tool::Place(sim::buildings::BuildingKind::dam()));
+    hud.extending = Some(id);
+    hud.line = vec![(15, 16), (14, 16)];
+    assert_eq!(super::actions::commit_line(&mut s, &mut hud), Some(id));
+    let pin = hud.probe.as_mut().unwrap();
+    pin.observe(&s);
+    let Survey::Dam(study) = &pin.details else { panic!() };
+    assert_eq!(study.work, Some(sim::DamGrowth::Extend));
+    assert!(study.completed.is_none());
+    diagnostic_pack(&mut s, id, (14, 16));
+    assert!(!sim::dams::has_work_for(&s, id, false));
+    pin.observe(&s);
+    s.time_days += 1.0;
+    sim::dams::step(&mut s);
+    pin.observe(&s);
+    orbit.yaw += 1.0;
+    assert_eq!(pin.focus(&s, &mut orbit), at);
+    assert_eq!(orbit.eye(), eye);
+    let Survey::Dam(study) = &pin.details else { panic!() };
+    assert!(study.after.is_some());
+    assert_eq!(study.before.comparison(&study.before), "Neutral at shown precision");
+    assert_eq!(pin.cell, (14, 16));
+}
+
+#[test]
 fn diagnostic_tracks_bank_after_crest_change() {
     let (mut s, id) = diagnostic_pond();
     let pin = Probe::new(&s, super::HudAction::TraceSpill(id)).unwrap();
@@ -702,9 +916,11 @@ fn diagnostic_tracks_bank_after_crest_change() {
     pond.spill = sim::dams::Spill::Over((15, 16));
     pond.outflow = 2.0;
     let crest = Probe::new(&s, super::HudAction::TraceSpill(id)).unwrap();
-    let Survey::Dam(_, before) = &pin.details else { panic!() };
-    assert!(before.contains("1.0/1.0"));
-    assert!(dam_reading(&s, sim::dams::dam(&s, id).unwrap()).contains("1.0/2.0"));
+    let Survey::Dam(study) = &pin.details else { panic!() };
+    let Survey::Dam(next) = &crest.details else { panic!() };
+    assert!(study.before.flow.contains("1.0/1.0"));
+    assert!(next.before.flow.contains("1.0/2.0"));
+    assert_eq!(study.before.comparison(&next.before), "Spill path changed");
     assert_eq!(pin.cell, (14, 16));
     assert_eq!(crest.cell, (15, 16));
     assert_ne!(pin.label, crest.label);
@@ -818,7 +1034,7 @@ pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale
         out.extend(service.nodes);
         let key = (s.instance, s.water.revision / 8, s.buildings.buildings.len(), s.fleet.rafts.len());
         if cache.key != Some(key) {
-            cache.routes = sim::raft_landing::potential_routes(s);
+            cache.routes = channels(s);
             cache.connected = sim::raft_landing::connected_routes(s);
             cache.key = Some(key);
         }
@@ -952,8 +1168,12 @@ fn draw_contours(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (usize, usize), r:
         for y in y0..y1 {
             for x in x0..x1 {
                 let c = [depth(x, y), depth(x + 1, y), depth(x + 1, y + 1), depth(x, y + 1)];
+                let low = c[0].min(c[1]).min(c[2].min(c[3]));
+                let high = c[0].max(c[1]).max(c[2].max(c[3]));
+                if low == high { continue; }
                 let pos = [(x as f32, y as f32), (x as f32 + 1.0, y as f32), (x as f32 + 1.0, y as f32 + 1.0), (x as f32, y as f32 + 1.0)];
                 for &(level, colour) in &levels {
+                    if level <= low || level > high { continue; }
                     let mut hits = [Vec3::ZERO; 4];
                     let mut k = 0;
                     for e in 0..4 {
@@ -1100,7 +1320,9 @@ pub fn current_colour(speed: f32) -> Color {
 
 #[derive(Default)]
 pub struct CurrentCache {
-    key: Option<(u64, u64, i32, i32, i32)>,
+    key: Option<(u64, i32, i32, i32)>,
+    stamps: [(u64, u64); 2],
+    next_check: f32,
     x0: i32,
     y0: i32,
     x1: i32,
@@ -1110,7 +1332,7 @@ pub struct CurrentCache {
     open: Vec<u8>,
 }
 
-fn draw_currents(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (f32, f32), distance: f32, cache: &mut CurrentCache) {
+fn draw_currents(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (f32, f32), distance: f32, now: f32, cache: &mut CurrentCache) {
     const MIN_DEPTH: f32 = 0.01;
     const SPREAD: u16 = 24;
     const OPEN: u8 = 4;
@@ -1118,8 +1340,9 @@ fn draw_currents(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (f32, f32), distan
     let stride = if r <= 60 { 2 } else if r <= 95 { 3 } else { 4 };
     let (cx0, cy0) = (tx as i32, ty as i32);
     let wet = |x: i32, y: i32| s.water.depth.get(x as usize, y as usize).copied().unwrap_or(0.0) >= MIN_DEPTH;
-    let key = (s.instance, s.water.velocity.marked_stamp().1, cx0 / 8, cy0 / 8, r / 8);
-    if cache.key != Some(key) {
+    let key = (s.instance, cx0 / 8, cy0 / 8, r / 8);
+    let stamps = [s.water.velocity.marked_stamp(), s.water.depth.marked_stamp()];
+    if cache.key != Some(key) || (now >= cache.next_check && stamps != cache.stamps) {
         let ((x0, y0), (x1, y1)) = (((cx0 - r - 16).max(0), (cy0 - r - 16).max(0)), ((cx0 + r + 16).min(n), (cy0 + r + 16).min(n)));
         let (ww, wh) = ((x1 - x0).max(0) as usize, (y1 - y0).max(0) as usize);
         let idx = |x: i32, y: i32| (y - y0) as usize * ww + (x - x0) as usize;
@@ -1164,7 +1387,7 @@ fn draw_currents(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (f32, f32), distan
         let mut open = vec![0u8; ww * wh];
         for (i, &d) in dist.iter().enumerate() { if d >= OPEN { open[i] = OPEN; q.push_back(((i % ww) as i32 + x0, (i / ww) as i32 + y0)); } }
         spread(&mut open, &mut q, false);
-        *cache = CurrentCache { key: Some(key), x0, y0, x1, y1, ww, field, open };
+        *cache = CurrentCache { key: Some(key), stamps, next_check: now + 0.2, x0, y0, x1, y1, ww, field, open };
     }
     let (x0, y0, x1, y1, ww) = (cache.x0, cache.y0, cache.x1, cache.y1, cache.ww);
     let idx = |x: i32, y: i32| (y - y0) as usize * ww + (x - x0) as usize;
@@ -1179,21 +1402,24 @@ fn draw_currents(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (f32, f32), distan
             if !wet(x, y) { continue; }
             let (i, j) = ((x - shift) / stride, y / stride);
             if x >= x0 && y >= y0 && x < x1 && y < y1 && cache.open[idx(x, y)] > 0 && (j % 3 != 0 || (i + j / 3) % 3 != 0) { continue; }
-            let Some((_, speed)) = current((x, y)) else { continue };
-            let (mut p, mut pts, mut dir) = ((x as f32 + 0.5, y as f32 + 0.5), vec![(x as f32 + 0.5, y as f32 + 0.5)], Vec2::ZERO);
-            for _ in 0..2 {
-                let c = (p.0 as i32, p.1 as i32);
-                if c.0 < 0 || c.1 < 0 || c.0 >= n || c.1 >= n || !wet(c.0, c.1) { break; }
-                let Some((d, v)) = current(c) else { break };
+            let Some((mut dir, speed)) = current((x, y)) else { continue };
+            let col = current_colour(speed);
+            let mut p = (x as f32 + 0.5, y as f32 + 0.5);
+            let mut tip = surface(p);
+            let mut step = |d: Vec2, v: f32| {
+                let delta = d * (0.8 + 0.6 * v.sqrt()).min(1.5);
+                p = (p.0 + delta.x, p.1 + delta.y);
+                let next = surface(p);
+                g.line(tip, next, col);
+                tip = next;
+                (p.0 as i32, p.1 as i32)
+            };
+            let c = step(dir, speed);
+            if let Some((d, v)) = current(c) && wet(c.0, c.1) {
                 dir = d;
-                let step = (0.8 + 0.6 * v.sqrt()).min(1.5);
-                p = (p.0 + dir.x * step, p.1 + dir.y * step);
-                pts.push(p);
+                step(dir, v);
             }
-            if pts.len() < 2 { continue; }
-            let (col, d3, side) = (current_colour(speed), Vec3::new(dir.x, 0.0, dir.y), Vec3::new(-dir.y, 0.0, dir.x));
-            for w in pts.windows(2) { g.line(surface(w[0]), surface(w[1]), col); }
-            let tip = surface(*pts.last().unwrap());
+            let (d3, side) = (Vec3::new(dir.x, 0.0, dir.y), Vec3::new(-dir.y, 0.0, dir.x));
             g.line(tip, tip - d3 * 0.42 + side * 0.24, col);
             g.line(tip, tip - d3 * 0.42 - side * 0.24, col);
         }
@@ -1203,7 +1429,7 @@ fn draw_currents(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (f32, f32), distan
 #[derive(Resource, Default)]
 pub struct RaftRouteCache {
     key: Option<(u64, u64, usize, usize)>,
-    routes: Vec<sim::raft_landing::PotentialRoute>,
+    routes: Vec<Channel>,
     connected: Vec<sim::raft_landing::ConnectedRoute>,
 }
 
@@ -1248,7 +1474,7 @@ fn draw_raft_lens(g: &mut Gizmos, s: &sim::SimState, cache: &RaftRouteCache) {
         draw_directed_route(g, &lift, &r.cells, 0.22, 0.0, WATER.with_alpha(0.62), 0);
     }
     for r in &cache.routes {
-        let n = r.blocked.len();
+        let n: usize = obstacles(s, &r.cells).iter().sum();
         let col = if n == 0 {
             GOOD.with_alpha(0.9)
         } else if n <= 5 {
@@ -1261,11 +1487,9 @@ fn draw_raft_lens(g: &mut Gizmos, s: &sim::SimState, cache: &RaftRouteCache) {
         for w in r.cells.windows(2) {
             g.line(lift(w[0], 0.20), lift(w[1], 0.20), col);
         }
-        for &bc in &r.blocked {
-            let bcol = match sim::raft_landing::water_class(s, bc) {
-                sim::raft_landing::WaterClass::Shallow => WARN,
-                _ => BAD,
-            };
+        for &bc in &r.cells {
+            let Some(i) = blockage(s, bc) else { continue };
+            let bcol = if i == 0 { WARN } else { BAD };
             cell_outline(g, h, bc, surface_y(s, bc), bcol);
         }
     }
@@ -1311,14 +1535,20 @@ pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Re
     let (s, h, lens) = (&sim.0, &sim.0.height, active.0);
     if let Some(p) = hud.probe.as_ref().filter(|p| p.instance == s.instance && p.lens == lens) {
         double_ring(&mut g, cell_y(h, p.cell, works_top(s, p.cell)), 0.72, 0.58, 0.05, WARN);
+        if let Survey::Raft { approaches, .. } = &p.details {
+            for &(_, cell, _) in approaches {
+                if cell != p.cell { cell_outline(&mut g, h, cell, Some(works_top(s, cell)), WATER); }
+            }
+        }
     }
     let (tx, ty) = crate::flow::world_cell(h, orbit.target);
     let (utx, uty) = (tx.max(0.0) as usize, ty.max(0.0) as usize);
     if lens == MapLens::Water {
-        draw_currents(&mut g, s, (tx, ty), orbit.distance, &mut currents);
+        draw_currents(&mut g, s, (tx, ty), orbit.distance, time.elapsed_secs(), &mut currents);
         let r = (orbit.distance * 1.4).clamp(30.0, 110.0) as usize;
         draw_contours(&mut g, s, (utx, uty), r, time.elapsed_secs(), &mut water_contours);
-        for d in s.resources.items().iter().filter(|d| d.has_yield() && d.cell.0.abs_diff(utx) <= r && d.cell.1.abs_diff(uty) <= r && crate::terrain_render::underwater_deposit(s, d)) {
+        let nearby = s.resources.in_area((utx.saturating_sub(r), uty.saturating_sub(r)), (utx + r, uty + r));
+        for d in nearby.filter(|d| d.has_yield() && d.cell.0.abs_diff(utx) <= r && d.cell.1.abs_diff(uty) <= r && crate::terrain_render::underwater_deposit(s, d)) {
             let [cr, cg, cb] = crate::terrain_render::deposit_color(d.kind);
             cell_outline(&mut g, h, d.cell, Some(bed_y(s, d.cell.0 as f32 + 0.5, d.cell.1 as f32 + 0.5)), Color::srgb(cr, cg, cb));
         }

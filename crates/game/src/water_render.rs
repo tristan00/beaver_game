@@ -21,7 +21,7 @@ impl Plugin for WaterRenderPlugin {
             .init_resource::<WaterChunks>()
             .init_resource::<WaterfallRender>()
             .add_systems(Startup, setup_water.after(crate::terrain_render::spawn_terrain))
-            .add_systems(Update, (update_water_chunks, update_waterfalls, update_water_style, hide_water_under_lens));
+            .add_systems(Update, ((update_water_chunks, update_waterfalls, update_water_style).run_if(water_visible), hide_water_under_lens).after(crate::hud::HudSet));
     }
 }
 
@@ -182,26 +182,14 @@ fn update_water_style(
     }
 }
 
-fn hide_water_under_lens(
-    active: Option<Res<crate::hud::ActiveLens>>,
-    added: Query<(), Added<WaterSurface>>,
-    mut last: Local<Option<bool>>,
-    mut q: Query<&mut Visibility, With<WaterSurface>>,
-) {
-    let hide = active.is_some_and(|l| matches!(
-        l.0,
-        crate::hud::MapLens::Water
-            | crate::hud::MapLens::Rafts
-            | crate::hud::MapLens::Ecology
-            | crate::hud::MapLens::Groundwater
-            | crate::hud::MapLens::Soil
-            | crate::hud::MapLens::Erosion
-    ));
-    if *last == Some(hide) && added.is_empty() {
-        return;
-    }
-    *last = Some(hide);
-    let want = if hide { Visibility::Hidden } else { Visibility::Inherited };
+fn water_visible(active: Res<crate::hud::ActiveLens>) -> bool {
+    use crate::hud::MapLens::*;
+    matches!(active.0, World | Paths | Deposits | Elevation)
+}
+
+fn hide_water_under_lens(active: Res<crate::hud::ActiveLens>, mut q: Query<&mut Visibility, With<WaterSurface>>) {
+    if !active.is_changed() { return; }
+    let want = if water_visible(active) { Visibility::Inherited } else { Visibility::Hidden };
     for mut v in &mut q {
         v.set_if_neq(want);
     }
@@ -597,11 +585,9 @@ fn update_water_chunks(
     cam: Query<&Transform, With<MainCamera>>,
     mut first: Local<bool>,
     mut cursor: Local<usize>,
-    mut backlog: ResMut<MeshBacklog>,
     mut settled: Local<Option<[(u64, u64); 10]>>,
     mut settled_fog: Local<Option<u64>>,
 ) {
-    backlog.water = true;
     let Some(campos) = cam.iter().next().map(|t| t.translation) else { return };
     let (cols, rows) = chunk_dims(&sim.0);
     if water.slots.len() != cols * rows {
@@ -618,7 +604,6 @@ fn update_water_chunks(
     *first = true;
     let started = std::time::Instant::now();
     let n_chunks = cols * rows;
-    let mut rebuilt = false;
     let fog_still = *settled_fog == Some(s.fog.revision);
     let locks = crate::terrain_render::locks_hash(s);
     let stamps = crate::terrain_render::water_stamps(s, locks);
@@ -656,7 +641,6 @@ fn update_water_chunks(
             continue;
         }
         budget -= 1;
-        rebuilt = true;
         let mesh = build_water_mesh(s, cx, cy, step);
         let material = water.material.clone();
         let slot = &mut water.slots[idx];
@@ -680,7 +664,6 @@ fn update_water_chunks(
     }
     *settled = Some(stamps);
     *settled_fog = Some(s.fog.revision);
-    backlog.water = rebuilt;
 }
 
 fn waterfall_hash(s: &SimState) -> u64 {

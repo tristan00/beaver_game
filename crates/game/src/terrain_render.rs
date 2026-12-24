@@ -43,7 +43,6 @@ impl Plugin for TerrainRenderPlugin {
             .init_resource::<TerrainChunks>()
             .init_resource::<GroundTextures>()
             .init_resource::<LensOverlay>()
-            .init_resource::<MeshBacklog>()
             .add_systems(Startup, spawn_terrain)
             .add_systems(Update, (update_season, update_sky_and_light, update_ground_textures, update_terrain_chunks).chain().after(crate::sim_driver::step_sim))
             .add_systems(Update, update_lens_overlay.after(update_terrain_chunks).after(crate::hud::HudSet));
@@ -417,9 +416,12 @@ pub const ECOLOGY_LENS: u8 = 3;
 pub const ELEVATION_LENS: u8 = 4;
 pub const ECOLOGY_RADIUS: usize = 3;
 
+type EcologyKey = (u64, i64, usize, u64, Option<sim::fields::Species>);
+type SpeciesCells = std::collections::BTreeMap<sim::fields::Species, Vec<(usize, u32)>>;
+
 #[derive(Default)]
 struct EcologyField {
-    key: Option<(u64, i64, usize, u64, Option<sim::fields::Species>)>,
+    key: Option<EcologyKey>,
     size: usize,
     dominant: Vec<Option<sim::fields::Species>>,
     cover: Vec<f32>,
@@ -445,14 +447,9 @@ fn box_blur_1d(src: &[u32], dst: &mut [u32], n: usize, r: usize, horizontal: boo
 }
 
 impl EcologyField {
-    pub fn ensure(&mut self, s: &SimState, only: Option<sim::fields::Species>) {
-        let key = (s.instance, s.time_days.floor() as i64, s.resources.items().len(), s.fields.revision, only);
+    fn samples(s: &SimState, only: Option<sim::fields::Species>) -> SpeciesCells {
         let n = s.world.size;
-        if self.key == Some(key) || n == 0 {
-            return;
-        }
-        let len = n * n;
-        let mut by_sp: std::collections::BTreeMap<sim::fields::Species, Vec<(usize, u32)>> = std::collections::BTreeMap::new();
+        let mut by_sp = SpeciesCells::new();
         for r in s.resources.items() {
             let Some(sp) = sim::fields::Species::of_resource(r) else { continue };
             if only.is_some_and(|p| p != sp) || r.cell.0 >= n || r.cell.1 >= n {
@@ -461,6 +458,11 @@ impl EcologyField {
             let w = if sp.is_tree() { 10u32 } else { 12u32 };
             by_sp.entry(sp).or_default().push((r.cell.1 * n + r.cell.0, w));
         }
+        by_sp
+    }
+
+    fn build(key: EcologyKey, n: usize, by_sp: SpeciesCells) -> Self {
+        let len = n * n;
         let mut best_sp = vec![None; len];
         let mut best_val = vec![0u32; len];
         let mut buf_a = vec![0u32; len];
@@ -482,10 +484,8 @@ impl EcologyField {
                 }
             }
         }
-        self.size = n;
-        self.dominant = best_sp;
-        self.cover = best_val.into_iter().map(|v| if v >= 80 { ((v - 80) as f32 / 600.0).clamp(0.0, 1.0) } else { 0.0 }).collect();
-        self.key = Some(key);
+        let cover = best_val.into_iter().map(|v| if v >= 80 { ((v - 80) as f32 / 600.0).clamp(0.0, 1.0) } else { 0.0 }).collect();
+        Self { size: n, dominant: best_sp, cover, key: Some(key) }
     }
 
     fn at(&self, x: i32, y: i32) -> (Option<sim::fields::Species>, f32) {
@@ -562,13 +562,12 @@ const GRADE_SUN: f32 = 1.2;
 #[derive(Default)]
 struct Slot {
     entity: Option<Entity>,
-    mesh: Handle<Mesh>,
     detail_entity: Option<Entity>,
-    detail_mesh: Handle<Mesh>,
     hash: u64,
     step: usize,
     seen: Option<(u64, u32)>,
     wet: bool,
+    detail: bool,
 }
 
 #[derive(Resource, Default)]
@@ -582,17 +581,21 @@ pub struct GroundTextures {
     pub ground: Handle<Image>,
     pub strata: Handle<Image>,
     dims: (usize, usize),
-    ground_key: Option<(u64, (u64, u64), (u64, u64), (u64, u64), (u64, u64))>,
-    strata_key: Option<(u64, (u64, u64), u64)>,
+    instance: u64,
+    ground_key: [(u64, u64); 4],
+    strata_key: ((u64, u64), u64),
     next_paint: f32,
+    row: usize,
+    pending: [bool; 2],
+    buffers: [Vec<u8>; 2],
 }
 
-fn make_data_image(w: usize, d: usize, fill: [u8; 4]) -> Image {
+fn map_image(w: usize, d: usize, format: TextureFormat) -> Image {
     let mut img = Image::new_fill(
         Extent3d { width: w.max(1) as u32, height: d.max(1) as u32, depth_or_array_layers: 1 },
         TextureDimension::D2,
-        &fill,
-        TextureFormat::Rgba8Unorm,
+        &[0; 4],
+        format,
         RenderAssetUsages::default(),
     );
     img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::linear());
@@ -624,15 +627,10 @@ pub(crate) fn cell_flood_maturity(s: &SimState, i: usize) -> f32 {
     ((s.forestry.flood_days.as_slice()[i] - 0.5) / 13.5).clamp(0.0, 1.0)
 }
 
-fn paint_ground_tex(s: &SimState, data: &mut Vec<u8>) {
-    let (w, h) = (s.height.width(), s.height.height());
-    let need = w * h * 4;
-    if data.len() != need {
-        data.resize(need, 0);
-    }
+fn paint_ground_tex(s: &SimState, data: &mut [u8], cells: std::ops::Range<usize>) {
     let depths = s.water.depth.as_slice();
     let springs = &s.water.env.groundwater.spring_rate;
-    for i in 0..w * h {
+    for i in cells {
         let d = depths[i];
         let wear = cell_flow_wear(s, i);
         let flood = cell_flood_maturity(s, i);
@@ -649,14 +647,9 @@ fn paint_ground_tex(s: &SimState, data: &mut Vec<u8>) {
     }
 }
 
-fn paint_strata_tex(s: &SimState, data: &mut Vec<u8>) {
-    let (w, h) = (s.height.width(), s.height.height());
-    let need = w * h * 4;
-    if data.len() != need {
-        data.resize(need, 0);
-    }
+fn paint_strata_tex(s: &SimState, data: &mut [u8], cells: std::ops::Range<usize>) {
     let st = &s.water.env.strata;
-    for i in 0..w * h {
+    for i in cells {
         let tot = st.total_soil(i);
         let cover = smooth(0.02, 0.14, tot);
         let act = st.active_thickness(i).max(1.0e-5);
@@ -668,52 +661,52 @@ fn paint_strata_tex(s: &SimState, data: &mut Vec<u8>) {
     }
 }
 
-fn update_ground_textures(
-    time: Res<Time>,
-    sim: Res<Sim>,
-    mut gt: ResMut<GroundTextures>,
-    mut images: ResMut<Assets<Image>>,
-) {
-    let s = &sim.0;
-    let dims = (s.height.width(), s.height.height());
-    let gkey = (s.instance, s.water.depth.marked_stamp(), s.water.riverbed.marked_stamp(), s.forestry.flood_days.stamp(), s.water.canal.stamp());
-    let skey = (s.instance, s.height.stamp(), s.water.revision);
-    let resized = gt.dims != dims || gt.ground_key.is_none_or(|k| k.0 != s.instance);
-    let now = time.elapsed_secs();
-    if !resized && now < gt.next_paint {
-        return;
+fn paint_rows(row: &mut usize, height: usize, mut paint: impl FnMut(usize)) -> bool {
+    let started = std::time::Instant::now();
+    while *row < height {
+        paint(*row);
+        *row += 1;
+        if *row < height && started.elapsed().as_micros() >= 1000 { return false; }
     }
-    let mut painted = false;
-    if resized || gt.ground_key != Some(gkey) {
-        if let Some(mut img) = images.get_mut(&gt.ground) {
-            if resized {
-                *img = make_data_image(dims.0, dims.1, [0, 0, 0, 0]);
-            }
-            if let Some(data) = img.data.as_mut() {
-                paint_ground_tex(s, data);
-                gt.ground_key = Some(gkey);
-                painted = true;
-            }
-        }
-    }
-    if resized || gt.strata_key != Some(skey) {
-        if let Some(mut img) = images.get_mut(&gt.strata) {
-            if resized {
-                *img = make_data_image(dims.0, dims.1, [0, 0, 0, 0]);
-            }
-            if let Some(data) = img.data.as_mut() {
-                paint_strata_tex(s, data);
-                gt.strata_key = Some(skey);
-                painted = true;
+    true
+}
+
+impl GroundTextures {
+    fn refresh(&mut self, s: &SimState, now: f32, images: &mut Assets<Image>) {
+        let (w, h) = (s.height.width(), s.height.height());
+        let reset = self.dims != (w, h) || self.instance != s.instance;
+        if reset || self.row == 0 {
+            if !reset && now < self.next_paint { return; }
+            let ground = [s.water.depth.marked_stamp(), s.water.riverbed.marked_stamp(), s.forestry.flood_days.stamp(), s.water.canal.stamp()];
+            let strata = (s.height.stamp(), s.water.revision);
+            self.pending = [reset || self.ground_key != ground, reset || self.strata_key != strata];
+            if self.pending == [false; 2] { return; }
+            (self.dims, self.instance, self.ground_key, self.strata_key) = ((w, h), s.instance, ground, strata);
+            self.next_paint = now + 0.15;
+            self.row = 0;
+            if reset {
+                for buffer in &mut self.buffers { buffer.resize(w * h * 4, 0); }
             }
         }
+        let [ground, strata] = &mut self.buffers;
+        let done = paint_rows(&mut self.row, h, |y| {
+            let cells = y * w..(y + 1) * w;
+            if self.pending[0] { paint_ground_tex(s, ground, cells.clone()); }
+            if self.pending[1] { paint_strata_tex(s, strata, cells); }
+        });
+        if !done { return; }
+        for (i, handle) in [&self.ground, &self.strata].into_iter().enumerate() {
+            if self.pending[i] && let Some(mut img) = images.get_mut(handle) {
+                if (img.width() as usize, img.height() as usize) != (w, h) { *img = map_image(w, h, TextureFormat::Rgba8Unorm); }
+                std::mem::swap(img.data.as_mut().unwrap(), &mut self.buffers[i]);
+            }
+        }
+        self.row = 0;
     }
-    if resized {
-        gt.dims = dims;
-    }
-    if painted {
-        gt.next_paint = now + 0.15;
-    }
+}
+
+fn update_ground_textures(time: Res<Time>, sim: Res<Sim>, mut gt: ResMut<GroundTextures>, mut images: ResMut<Assets<Image>>) {
+    gt.refresh(&sim.0, time.elapsed_secs(), &mut images);
 }
 
 #[derive(Resource, Default)]
@@ -725,21 +718,10 @@ pub struct LensOverlay {
     last_only: Option<sim::fields::Species>,
     last_stamp: u64,
     next_paint: f32,
-    painting: Option<bevy::tasks::Task<(Image, EcologyField)>>,
+    painting: Option<LensPaint>,
+    growing: Option<bevy::tasks::Task<EcologyField>>,
     ecology: EcologyField,
     ready: bool,
-}
-
-fn make_lens_image(w: usize, d: usize) -> Image {
-    let mut img = Image::new_fill(
-        Extent3d { width: w.max(1) as u32, height: d.max(1) as u32, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        &[0, 0, 0, 255],
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    );
-    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::linear());
-    img
 }
 
 pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, PlumShadow>;
@@ -801,26 +783,16 @@ pub fn spawn_terrain(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<TerrainMaterial>>,
     season: Res<Season>,
-    active: Option<Res<crate::hud::ActiveLens>>,
     cam: Query<&Transform, With<MainCamera>>,
 ) {
     let (mw, md) = (sim.0.height.width(), sim.0.height.height());
-    let tex = images.add(make_lens_image(mw, md));
-    let mut gimg = make_data_image(mw, md, [0, 0, 0, 0]);
-    if let Some(data) = gimg.data.as_mut() {
-        paint_ground_tex(&sim.0, data);
+    let tex = images.add(map_image(mw, md, TextureFormat::Rgba8UnormSrgb));
+    gt.ground = images.add(map_image(mw, md, TextureFormat::Rgba8Unorm));
+    gt.strata = images.add(map_image(mw, md, TextureFormat::Rgba8Unorm));
+    loop {
+        gt.refresh(&sim.0, 0.0, &mut images);
+        if gt.row == 0 { break; }
     }
-    let mut simg = make_data_image(mw, md, [0, 0, 0, 0]);
-    if let Some(data) = simg.data.as_mut() {
-        paint_strata_tex(&sim.0, data);
-    }
-    let ground_tex = images.add(gimg);
-    let strata_tex = images.add(simg);
-    gt.ground = ground_tex.clone();
-    gt.strata = strata_tex.clone();
-    gt.dims = (mw, md);
-    gt.ground_key = Some((sim.0.instance, sim.0.water.depth.marked_stamp(), sim.0.water.riverbed.marked_stamp(), sim.0.forestry.flood_days.stamp(), sim.0.water.canal.stamp()));
-    gt.strata_key = Some((sim.0.instance, sim.0.height.stamp(), sim.0.water.revision));
     overlay.tex = tex.clone();
     overlay.dims = (mw, md);
     overlay.instance = 0;
@@ -829,8 +801,8 @@ pub fn spawn_terrain(
     ext.env.x = Palette::at(season.phase).winter;
     ext.lens_info = Vec4::new(0.0, mw as f32 * CELL_SIZE, md as f32 * CELL_SIZE, 0.0);
     ext.lens_tex = tex;
-    ext.ground_tex = ground_tex;
-    ext.strata_tex = strata_tex;
+    ext.ground_tex = gt.ground.clone();
+    ext.strata_tex = gt.strata.clone();
     chunks.material = materials.add(TerrainMaterial {
         base: StandardMaterial { perceptual_roughness: 1.0, reflectance: 0.05, ..default() },
         extension: ext,
@@ -847,17 +819,18 @@ pub fn spawn_terrain(
     let (cols, rows) = chunk_dims(&sim.0);
     chunks.slots = (0..cols * rows).map(|_| Slot::default()).collect();
     let campos = cam.iter().next().map(|t| t.translation).unwrap_or(Vec3::new(0.0, 100.0, 100.0));
-    let show_detail = active.is_none_or(|l| l.0.code() == 0);
     let maxh = max_height(&sim.0);
     let bucket = season.bucket();
     for idx in 0..cols * rows {
         let (cx, cy) = (idx % cols, idx / cols);
         let slot = &mut chunks.slots[idx];
         slot.wet = wet_ground(&sim.0, cx, cy);
-        slot.step = if slot.wet { 1 } else { lod_step(campos, chunk_centre(&sim.0, cx, cy)) };
+        let centre = chunk_centre(&sim.0, cx, cy);
+        slot.step = if slot.wet { 1 } else { lod_step(campos, centre) };
+        slot.detail = campos.distance_squared(centre) < 60.0 * 60.0;
         slot.hash = region_hash(&sim.0, cx, cy, 2, bucket as u64, true);
         slot.seen = Some((ground_stamp(&sim.0, cx, cy), bucket));
-        build_chunk(&mut commands, &mut chunks, &mut meshes, &sim.0, &season, cx, cy, cols, maxh, show_detail);
+        build_chunk(&mut commands, &mut chunks, &mut meshes, &sim.0, &season, cx, cy, cols, maxh);
     }
 }
 
@@ -872,30 +845,23 @@ fn build_chunk(
     cy: usize,
     cols: usize,
     maxh: f32,
-    show_detail: bool,
 ) {
     let idx = cy * cols + cx;
-    let (mesh, detail) = build_chunk_mesh(s, &Palette::at(season.phase), cx, cy, chunks.slots[idx].step, maxh);
     let material = chunks.material.clone();
     let slot = &mut chunks.slots[idx];
-    slot.mesh = meshes.add(mesh);
-    match slot.entity {
-        Some(e) => {
-            commands.entity(e).insert(Mesh3d(slot.mesh.clone())).remove::<bevy::camera::primitives::Aabb>();
-        }
-        None => {
-            slot.entity = Some(commands.spawn((Mesh3d(slot.mesh.clone()), MeshMaterial3d(material.clone()), Transform::default())).id());
-        }
+    let (mesh, detail) = build_chunk_mesh(s, &Palette::at(season.phase), cx, cy, slot.step, slot.detail, maxh);
+    let surface = Mesh3d(meshes.add(mesh));
+    if let Some(e) = slot.entity {
+        commands.entity(e).insert(surface).remove::<bevy::camera::primitives::Aabb>();
+    } else {
+        slot.entity = Some(commands.spawn((surface, MeshMaterial3d(material.clone()))).id());
     }
-    let dvis = if show_detail { Visibility::Inherited } else { Visibility::Hidden };
     match (detail, slot.detail_entity) {
         (Some(dm), Some(e)) => {
-            slot.detail_mesh = meshes.add(dm);
-            commands.entity(e).insert(Mesh3d(slot.detail_mesh.clone())).remove::<bevy::camera::primitives::Aabb>();
+            commands.entity(e).insert(Mesh3d(meshes.add(dm))).remove::<bevy::camera::primitives::Aabb>();
         }
         (Some(dm), None) => {
-            slot.detail_mesh = meshes.add(dm);
-            slot.detail_entity = Some(commands.spawn((TerrainDetail, Mesh3d(slot.detail_mesh.clone()), MeshMaterial3d(material), Transform::default(), dvis, bevy::light::NotShadowCaster)).id());
+            slot.detail_entity = Some(commands.spawn((TerrainDetail, Mesh3d(meshes.add(dm)), MeshMaterial3d(material), bevy::light::NotShadowCaster)).id());
         }
         (None, Some(e)) => {
             commands.entity(e).despawn();
@@ -905,26 +871,17 @@ fn build_chunk(
     }
 }
 
-#[derive(Resource, Default)]
-pub struct MeshBacklog {
-    pub terrain: bool,
-    pub water: bool,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn update_terrain_chunks(
     mut commands: Commands,
     sim: Res<Sim>,
     season: Res<Season>,
-    active: Option<Res<crate::hud::ActiveLens>>,
     mut chunks: ResMut<TerrainChunks>,
     mut meshes: ResMut<Assets<Mesh>>,
     cam: Query<&Transform, With<MainCamera>>,
-    mut backlog: ResMut<MeshBacklog>,
     mut cursor: Local<usize>,
     mut settled: Local<Option<[(u64, u64); 8]>>,
 ) {
-    backlog.terrain = true;
     let Some(campos) = cam.iter().next().map(|t| t.translation) else { return };
     let (cols, rows) = chunk_dims(&sim.0);
     if chunks.slots.len() != cols * rows {
@@ -937,7 +894,6 @@ fn update_terrain_chunks(
         *cursor = 0;
     }
     let s = &sim.0;
-    let show_detail = active.is_none_or(|l| l.0.code() == 0);
     let bucket = season.bucket();
     let locks = locks_hash(s);
     let stamps = ground_stamps(s, locks);
@@ -957,31 +913,30 @@ fn update_terrain_chunks(
         if slot.seen.map(|seen| seen.0) != Some(stamp) {
             slot.wet = wet_ground(s, cx, cy);
         }
-        let step = if slot.wet { 1 } else { lod_step(campos, chunk_centre(s, cx, cy)) };
+        let centre = chunk_centre(s, cx, cy);
+        let step = if slot.wet { 1 } else { lod_step(campos, centre) };
+        let detail = campos.distance_squared(centre) < if slot.detail { 68.0 * 68.0 } else { 60.0 * 60.0 };
+        let same_lod = slot.step == step && slot.detail == detail;
         let known = slot.seen == Some((stamp, bucket));
-        if known && slot.step == step {
+        if known && same_lod {
             continue;
         }
-        if budget < REBUILD_BUDGET && started.elapsed().as_secs_f32() > 0.0025 {
+        if budget == 0 || (k > 0 && started.elapsed().as_micros() >= 1500) {
             *cursor = idx;
             return;
         }
         let hash = if known { slot.hash } else { region_hash(s, cx, cy, 2, bucket as u64, true) };
-        if slot.entity.is_some() && slot.hash == hash && slot.step == step {
+        if slot.entity.is_some() && slot.hash == hash && same_lod {
             slot.seen = Some((stamp, bucket));
             continue;
         }
-        if budget == 0 {
-            *cursor = idx;
-            return;
-        }
         budget -= 1;
+        slot.detail = detail;
         (slot.hash, slot.step, slot.seen) = (hash, step, Some((stamp, bucket)));
         let maxh = *maxh.get_or_insert_with(|| max_height(s));
-        build_chunk(&mut commands, &mut chunks, &mut meshes, s, &season, cx, cy, cols, maxh, show_detail);
+        build_chunk(&mut commands, &mut chunks, &mut meshes, s, &season, cx, cy, cols, maxh);
     }
     *settled = Some(stamps);
-    backlog.terrain = budget < REBUILD_BUDGET;
 }
 
 fn lens_stamp(s: &SimState, lens: u8) -> u64 {
@@ -1012,8 +967,8 @@ fn lens_stamp(s: &SimState, lens: u8) -> u64 {
 fn update_lens_overlay(
     time: Res<Time>,
     sim: Res<Sim>,
-    active: Option<Res<crate::hud::ActiveLens>>,
-    hud: Option<Res<crate::hud::HudState>>,
+    active: Res<crate::hud::ActiveLens>,
+    hud: Res<crate::hud::HudState>,
     chunks: Res<TerrainChunks>,
     mut overlay: ResMut<LensOverlay>,
     mut images: ResMut<Assets<Image>>,
@@ -1023,8 +978,8 @@ fn update_lens_overlay(
     mut last_detail: Local<Option<bool>>,
 ) {
     let s = &sim.0;
-    let lens = active.map_or(0, |l| l.0.code());
-    let show_detail = lens == 0;
+    let lens = active.0.code();
+    let show_detail = lens == 0 && hud.tool == crate::hud::Tool::None;
     if *last_detail != Some(show_detail) || !added_detail.is_empty() {
         *last_detail = Some(show_detail);
         let want = if show_detail { Visibility::Inherited } else { Visibility::Hidden };
@@ -1033,113 +988,122 @@ fn update_lens_overlay(
         }
     }
     let (w, d) = (s.height.width(), s.height.height());
-    let only = hud.as_ref().and_then(|h| h.ecology_only);
+    let only = hud.ecology_only;
     let switched = overlay.last_lens != lens || overlay.last_only != only || overlay.dims != (w, d) || overlay.instance != s.instance;
     if switched {
         overlay.painting = None;
+        overlay.growing = None;
         overlay.ready = false;
         overlay.last_lens = lens;
         overlay.last_only = only;
         overlay.dims = (w, d);
         overlay.instance = s.instance;
     }
-    if let Some(task) = &mut overlay.painting
-        && let Some((image, field)) = bevy::tasks::block_on(bevy::tasks::futures_lite::future::poll_once(task))
+    if let Some(task) = &mut overlay.growing
+        && let Some(field) = bevy::tasks::block_on(bevy::tasks::futures_lite::future::poll_once(task))
     {
-        if let Some(mut img) = images.get_mut(&overlay.tex) {
-            *img = image;
-            overlay.ready = true;
-        }
         overlay.ecology = field;
-        overlay.painting = None;
+        overlay.growing = None;
+    }
+    let overlay = &mut *overlay;
+    let now = time.elapsed_secs();
+    if lens != 0 && overlay.painting.is_none() && (!overlay.ready || now >= overlay.next_paint) {
+        let stamp = lens_stamp(s, lens);
+        if !overlay.ready || overlay.last_stamp != stamp {
+            overlay.last_stamp = stamp;
+            overlay.next_paint = now + 0.25;
+            if lens == ECOLOGY_LENS {
+                let key = (s.instance, s.time_days.floor() as i64, s.resources.items().len(), s.fields.revision, only);
+                if overlay.ecology.key != Some(key) {
+                    let samples = EcologyField::samples(s, only);
+                    overlay.growing = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+                        EcologyField::build(key, w, samples)
+                    }));
+                }
+            }
+            overlay.painting = Some(LensPaint::new(s, lens));
+        }
+    }
+    if overlay.growing.is_none() && let Some(paint) = &mut overlay.painting
+        && paint.advance(s, lens, &overlay.ecology) && let Some(mut img) = images.get_mut(&overlay.tex)
+    {
+        *img = overlay.painting.take().unwrap().image;
+        overlay.ready = true;
     }
     let want_info = Vec4::new(if overlay.ready { 1.0 } else { 0.0 }, w as f32 * CELL_SIZE, d as f32 * CELL_SIZE, 0.0);
     if materials.get(&chunks.material).is_some_and(|m| m.extension.lens_info != want_info) {
         materials.get_mut(&chunks.material).unwrap().extension.lens_info = want_info;
     }
-    let now = time.elapsed_secs();
-    if lens == 0 || overlay.painting.is_some() || (overlay.ready && now < overlay.next_paint) { return; }
-    let stamp = lens_stamp(s, lens);
-    if overlay.ready && overlay.last_stamp == stamp { return; }
-    overlay.last_stamp = stamp;
-    overlay.next_paint = now + 0.25;
-    let snapshot = s.clone();
-    let mut field = std::mem::take(&mut overlay.ecology);
-    overlay.painting = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
-        if lens == ECOLOGY_LENS { field.ensure(&snapshot, only); }
-        let mut image = make_lens_image(w, d);
-        paint_lens(&snapshot, lens, &field, image.data.as_mut().unwrap());
-        (image, field)
-    }));
 }
 
-fn paint_lens(s: &SimState, lens: u8, ecology: &EcologyField, data: &mut [u8]) {
-    let (w, d) = (s.height.width(), s.height.height());
-    let range = terrain_range(s, lens);
-    let mut lock_mask = Vec::new();
-    if lens == WATER_LENS {
-        lock_mask.resize(w * d, false);
-        for l in sim::locks::built(s) {
-            for (lx, ly) in sim::locks::lock_cells(s, &l) {
-                if lx < w && ly < d {
-                    lock_mask[ly * w + lx] = true;
+struct LensPaint {
+    image: Image,
+    range: (f32, f32),
+    locks: Vec<bool>,
+    strata: Vec<(sim::jobs::Job, Rgb)>,
+    row: usize,
+}
+
+impl LensPaint {
+    fn new(s: &SimState, lens: u8) -> Self {
+        let (w, d) = (s.height.width(), s.height.height());
+        let mut locks = Vec::new();
+        if lens == WATER_LENS {
+            locks.resize(w * d, false);
+            for l in sim::locks::built(s) {
+                for (x, y) in sim::locks::lock_cells(s, &l) {
+                    if x < w && y < d { locks[y * w + x] = true; }
                 }
             }
         }
+        let strata = if lens == DEPOSIT_LENS {
+            sim::jobs::Job::all().filter_map(|j| j.strata().map(|st| (j, st.lens_colour))).collect()
+        } else { Vec::new() };
+        Self { image: map_image(w, d, TextureFormat::Rgba8UnormSrgb), range: terrain_range(s, lens), locks, strata, row: 0 }
     }
-    let put = |buf: &mut [u8], idx: usize, c: Rgb| {
-        let p = idx * 4;
-        buf[p] = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        buf[p + 1] = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        buf[p + 2] = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        buf[p + 3] = 255;
-    };
-    for y in 0..d {
-        let row = y * w;
-        for x in 0..w {
-            let (ix, iy) = (x as i32, y as i32);
-            let c = match lens {
-                ECOLOGY_LENS => ecology_lens_color(s, range.1, ix, iy, ecology),
-                ELEVATION_LENS => elevation_color(s, range.0, range.1, ix, iy),
-                WATER_LENS => water_lens_color(s, range.1, ix, iy, lock_mask[row + x]),
-                RAFT_LENS => raft_lens_color(s, range.1, ix, iy),
-                GROUNDWATER_LENS => groundwater_lens_color(s, ix, iy),
-                SOIL_LENS => soil_lens_color(s, ix, iy),
-                EROSION_LENS => erosion_lens_color(s, range.1, ix, iy),
-                _ => lens_color(s, range.1, ix, iy),
-            };
-            put(data, row + x, c);
-        }
-    }
-    if lens == DEPOSIT_LENS {
-        let strata_jobs: Vec<(sim::jobs::Job, Rgb)> = sim::jobs::Job::all()
-            .filter_map(|j| j.strata().map(|st| (j, st.lens_colour)))
-            .collect();
-        for y in 0..d {
-            let row = y * w;
-            for x in 0..w {
-                let mut best: Option<(f32, Rgb)> = None;
-                for &(role, col) in &strata_jobs {
-                    let amt = sim::agents::strata_raw_amount(s, (x, y), role);
-                    if amt > 0.0 {
-                        let wgt = (amt / 6.0).clamp(0.35, 1.0);
-                        if best.is_none_or(|b| wgt > b.0) {
-                            best = Some((wgt, col));
+
+    fn advance(&mut self, s: &SimState, lens: u8, ecology: &EcologyField) -> bool {
+        let data = self.image.data.as_mut().unwrap();
+        let put = |buf: &mut [u8], i: usize, c: Rgb| {
+            buf[4 * i..4 * i + 4].copy_from_slice(&[to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), 255]);
+        };
+        let (w, d) = (s.height.width(), s.height.height());
+        let (lo, hi) = self.range;
+        let done = paint_rows(&mut self.row, d, |row| {
+            let y = row as i32;
+            for x in 0..w as i32 {
+                let i = row * w + x as usize;
+                let c = match lens {
+                    ECOLOGY_LENS => ecology_lens_color(s, hi, x, y, ecology),
+                    ELEVATION_LENS => elevation_color(s, lo, hi, x, y),
+                    WATER_LENS => water_lens_color(s, hi, x, y, self.locks[i]),
+                    RAFT_LENS => raft_lens_color(s, hi, x, y),
+                    GROUNDWATER_LENS => groundwater_lens_color(s, x, y),
+                    SOIL_LENS => soil_lens_color(s, x, y),
+                    EROSION_LENS => erosion_lens_color(s, hi, x, y),
+                    _ => {
+                        let base = lens_color(s, hi, x, y);
+                        let mut best = (0.0, base);
+                        for &(role, col) in &self.strata {
+                            let amt = sim::agents::strata_raw_amount(s, (x as usize, row), role);
+                            let weight = (amt / 6.0).clamp(0.35, 1.0);
+                            if amt > 0.0 && weight > best.0 { best = (weight, col); }
                         }
+                        mix(base, best.1, best.0)
                     }
-                }
-                if let Some((wgt, col)) = best {
-                    let p = (row + x) * 4;
-                    let base = [data[p] as f32 / 255.0, data[p + 1] as f32 / 255.0, data[p + 2] as f32 / 255.0];
-                    put(data, row + x, mix(base, col, wgt));
+                };
+                put(data, i, c);
+            }
+        });
+        if !done { return false; }
+        if lens == DEPOSIT_LENS {
+            for r in shown_deposits(s) {
+                if r.cell.0 < w && r.cell.1 < d {
+                    put(data, r.cell.1 * w + r.cell.0, deposit_color(r.kind));
                 }
             }
         }
-        for r in shown_deposits(s) {
-            if r.cell.0 < w && r.cell.1 < d {
-                put(data, r.cell.1 * w + r.cell.0, deposit_color(r.kind));
-            }
-        }
+        true
     }
 }
 
@@ -1701,7 +1665,7 @@ fn canal_blend(s: &SimState, x: f32, y: f32, base: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: usize, maxh: f32) -> (Mesh, Option<Mesh>) {
+fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: usize, detail: bool, maxh: f32) -> (Mesh, Option<Mesh>) {
     let (w, d) = (s.height.width() as i32, s.height.height() as i32);
     let subdivisions = canal_subdivisions(s, cx, cy);
     let n = CHUNK / step * subdivisions;
@@ -1792,7 +1756,7 @@ pub fn build_chunk_mesh(s: &SimState, p: &Palette, cx: usize, cy: usize, step: u
             }
         }
     }
-    let detail = if step == 1 {
+    let detail = if detail {
         let (mut dp, mut dn, mut dc, mut du0, mut du1, mut di) = (vec![], vec![], vec![], vec![], vec![], vec![]);
         let mut d = Detail { pos: &mut dp, nor: &mut dn, col: &mut dc, uv: &mut du0, uv1: &mut du1, idx: &mut di };
         scatter_detail(s, p, maxh, x0, y0, &field, &mut d);
@@ -1993,14 +1957,38 @@ mod tests {
     #[test]
     fn ecology_texture_updates_on_day_change() {
         let mut s = test_flat_sim(32);
-        let mut field = EcologyField::default();
-        field.ensure(&s, None);
-        let mut pixels = vec![0; 32 * 32 * 4];
-        paint_lens(&s, ECOLOGY_LENS, &field, &mut pixels);
-        assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
+        let field = EcologyField::build((s.instance, 0, s.resources.items().len(), s.fields.revision, None), 32, EcologyField::samples(&s, None));
+        for lens in [ECOLOGY_LENS, WATER_LENS, RAFT_LENS] {
+            let mut paint = LensPaint::new(&s, lens);
+            while !paint.advance(&s, lens, &field) {}
+            assert_eq!(paint.row, 32);
+            let pixels = paint.image.data.unwrap();
+            assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
+            assert!(pixels.chunks_exact(4).any(|p| p[0] != 0));
+        }
         let stamp = lens_stamp(&s, ECOLOGY_LENS);
         s.time_days += 1.0;
         assert_ne!(stamp, lens_stamp(&s, ECOLOGY_LENS));
+    }
+
+    #[test]
+    fn texture_refresh_restarts_on_map_change() {
+        let mut images = Assets::<Image>::default();
+        let mut gt = GroundTextures {
+            ground: images.add(map_image(32, 32, TextureFormat::Rgba8Unorm)),
+            strata: images.add(map_image(32, 32, TextureFormat::Rgba8Unorm)),
+            ..default()
+        };
+        for n in [32, 48, 32] {
+            let s = test_flat_sim(n);
+            gt.refresh(&s, 0.0, &mut images);
+            while gt.row != 0 { gt.refresh(&s, 0.0, &mut images); }
+            let mut expected = vec![0; n * n * 4];
+            paint_ground_tex(&s, &mut expected, 0..n * n);
+            assert_eq!(images.get(&gt.ground).unwrap().data.as_ref().unwrap(), &expected);
+            paint_strata_tex(&s, &mut expected, 0..n * n);
+            assert_eq!(images.get(&gt.strata).unwrap().data.as_ref().unwrap(), &expected);
+        }
     }
 
     #[test]
@@ -2011,13 +1999,13 @@ mod tests {
         s.water.riverbed[i] = 0.0;
         s.water.depth[i] = 0.025;
         assert_eq!(river_cell(&s, 4, 16), 0.0);
-        let mut gdata = Vec::new();
-        paint_ground_tex(&s, &mut gdata);
+        let mut gdata = vec![0; 32 * 32 * 4];
+        paint_ground_tex(&s, &mut gdata, 0..32 * 32);
         assert_eq!(gdata[i * 4], 0);
         assert_eq!(gdata[i * 4 + 1], 0);
         assert!(gdata[i * 4 + 2] > 100);
         s.forestry.flood_days[i] = 14.0;
-        paint_ground_tex(&s, &mut gdata);
+        paint_ground_tex(&s, &mut gdata, 0..32 * 32);
         assert_eq!(gdata[i * 4], 0);
         assert_eq!(gdata[i * 4 + 1], 255);
     }
@@ -2033,8 +2021,8 @@ mod tests {
             st.sub[m][rock_i] = 0.0;
             st.active[m][sand_i] = if m == 1 { 0.4 } else { 0.0 };
         }
-        let mut sdata = Vec::new();
-        paint_strata_tex(&s, &mut sdata);
+        let mut sdata = vec![0; 32 * 32 * 4];
+        paint_strata_tex(&s, &mut sdata, 0..32 * 32);
         assert_eq!(&sdata[rock_i * 4..rock_i * 4 + 4], &[0, 0, 0, 0]);
         assert_eq!(sdata[sand_i * 4], 0);
         assert_eq!(sdata[sand_i * 4 + 1], 255);

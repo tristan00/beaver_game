@@ -302,7 +302,7 @@ pub fn dam_panel(c: &Ctx, id: BuildingId, d: &Dam) -> VNode {
                         Err(e) => format!("Cannot extend · {e}"),
                     };
                     u.text(format!("Going round ↗ at {}, {} · {advice}", cell.0, cell.1), 12.0, WARN).action(HudAction::TraceSpill(id));
-                    u.text("Forecast uncertain · Raise cannot seal a bank gap", 12.0, INK);
+                    u.text("Drag an end toward high ground. Raise cannot seal a bank gap. Forecast uncertain.", 12.0, INK);
                 }
                 Spill::Over(_) => {
                     u.text("Crest spill ↗ · Raise may store more (uncertain)", 12.0, WARN).action(HudAction::TraceSpill(id));

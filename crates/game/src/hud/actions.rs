@@ -1,33 +1,22 @@
 use super::*;
 
 pub(super) fn commit_line(sim: &mut sim::SimState, hud: &mut HudState) -> Option<BuildingId> {
-    if hud.line.is_empty() || !hud.tool.is_line() {
-        return None;
-    }
-    let extending = hud.extending;
-    let res: Result<(), String> = match (hud.tool, extending) {
-        (Tool::Place(kind), Some(id)) if kind.is_dam() => sim.apply(sim::Command::GrowDam { dam: id, growth: sim::DamGrowth::Extend, cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
-        (Tool::Place(_), Some(canal)) => sim.apply(sim::Command::GrowCanal { canal, growth: sim::CanalGrowth::Extend, cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
-        (Tool::Place(kind), None) => sim.apply(sim::Command::PlaceLine { kind, cells: hud.line.clone() }).map(|_| ()).map_err(|e| sim_error(&e.to_string())),
+    if hud.line.is_empty() || !hud.tool.is_line() { return None; }
+    let cells = hud.line.clone();
+    let command = match (hud.tool, hud.extending) {
+        (Tool::Place(kind), Some(dam)) if kind.is_dam() => sim::Command::GrowDam { dam, growth: sim::DamGrowth::Extend, cells },
+        (Tool::Place(_), Some(canal)) => sim::Command::GrowCanal { canal, growth: sim::CanalGrowth::Extend, cells },
+        (Tool::Place(kind), None) => sim::Command::PlaceLine { kind, cells },
         _ => return None,
     };
-    match res {
-        Ok(()) => {
-            let id = extending.or_else(|| sim.buildings.buildings.last().map(|b| b.id));
-            if extending.is_none() {
-                hud.undo.extend(id);
-                hud.dam_cells.clear();
-            } else {
-                hud.dam_ghost = None;
-            }
-            hud.finish_placement();
-            id
-        }
-        Err(msg) => {
-            hud.refuse(msg);
-            None
-        }
+    if !cmd(sim, hud, command) { return None; }
+    let id = hud.extending.or_else(|| sim.buildings.buildings.last().map(|b| b.id));
+    if hud.extending.is_none() {
+        hud.undo.extend(id);
+        hud.dam_cells.clear();
     }
+    hud.finish_placement();
+    id
 }
 
 pub(super) fn undo_last(sim: &mut sim::SimState, hud: &mut HudState, sel: &mut Selection) {
@@ -76,7 +65,7 @@ pub(super) fn button_actions(
     mut flow: ResMut<Flow>,
     mut sel: ResMut<Selection>,
     mut lens: ResMut<MapLens>,
-    orbit: Res<crate::camera::OrbitCamera>,
+    mut orbit: ResMut<crate::camera::OrbitCamera>,
 ) {
     let now = time.elapsed_secs();
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -151,7 +140,6 @@ pub(super) fn button_actions(
             HudAction::GrowDam(dam, growth) => {
                 let cells = if growth == sim::DamGrowth::Raise { picks_on(s, dam, &hud.dam_cells) } else { Vec::new() };
                 cmd(s, &mut hud, sim::Command::GrowDam { dam, growth, cells });
-                hud.dam_ghost = None;
                 hud.dam_cells.clear();
             }
             HudAction::Opening(dam, o) => {
@@ -218,17 +206,18 @@ pub(super) fn button_actions(
             HudAction::Capacity(pid, wet) => {
                 hud.capacity_detail = hud.capacity_detail.is_none_or(|(id, _)| id != pid).then_some((pid, wet));
             }
-            HudAction::TraceRaft(..) | HudAction::TraceSpill(_) | HudAction::RevisitProbe => {
+            HudAction::TraceApproach(_) | HudAction::TraceRaft(..) | HudAction::TraceSpill(_) | HudAction::RevisitProbe => {
                 if a != HudAction::RevisitProbe {
                     let Some(probe) = world::Probe::new(s, a) else { continue };
                     hud.probe = Some(probe);
                 }
-                let Some(probe) = &hud.probe else { continue };
+                let Some(probe) = &mut hud.probe else { continue };
                 *lens = probe.lens;
-                let (x, y) = probe.cell;
+                flow.focus = Some(probe.focus(s, &mut orbit));
+                let dam = probe.dam_id();
                 hud.set_overlay(None);
                 hud.follow = None;
-                flow.focus = Some(cell_world(&s.height, (x as f32 + 0.5, y as f32 + 0.5)).with_y(world::works_top(s, (x, y))));
+                if let Some(id) = dam { hud.select(&mut sel, Selection::Site(id)); }
             }
             HudAction::SetLens(l) => {
                 if hud.overlay.is_some() { hud.set_overlay(None); }
@@ -404,11 +393,17 @@ fn picks_on(s: &sim::SimState, id: sim::buildings::BuildingId, picks: &[Cell]) -
 }
 
 fn cmd(s: &mut sim::SimState, hud: &mut HudState, c: sim::Command) -> bool {
-    match s.apply(c) {
-        Ok(()) => true,
-        Err(e) => {
-            hud.refuse(sim_error(&e.to_string()));
-            false
-        }
+    let order = match c {
+        sim::Command::GrowDam { dam, growth, .. } => Some((dam, growth)),
+        _ => None,
+    };
+    if let Err(e) = s.apply(c) {
+        hud.refuse(sim_error(&e.to_string()));
+        return false;
     }
+    if let Some((id, growth)) = order {
+        hud.dam_ghost = None;
+        if let Some(pin) = &mut hud.probe { pin.ordered(s, id, growth); }
+    }
+    true
 }

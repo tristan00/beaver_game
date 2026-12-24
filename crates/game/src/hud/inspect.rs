@@ -233,7 +233,6 @@ fn toggle_row(u: &mut Ui, icon: Icon, on: bool, tip: Tip, action: HudAction, off
 
 fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Building) {
     let s = c.s;
-    let pid = sim::ponds::pond_of_building(s, id);
     let docks = sim::raft_landing::docks(s, b);
     let rafts: Vec<_> = s.fleet.rafts.iter().filter(|r| r.raft_landing == id).collect();
     let active = rafts.iter().filter(|r| r.hauler.is_some()).count();
@@ -241,13 +240,17 @@ fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Buildin
     u.row(8.0, |r| {
         r.icon(Icon::Raft, 15.0, if docks.is_empty() { WARN } else { WATER });
         r.bold(format!("{active}/{} sailing", rafts.len()), 12.0, if docks.is_empty() { WARN } else { INK });
-        if docks.is_empty() { r.bold("No deep water ↗", 12.0, WARN).action(HudAction::TraceRaft(id, None)); }
     });
-    for other in s.buildings.buildings.iter().filter(|o| o.is_complete() && o.kind.docks_rafts()
-        && sim::ponds::pond_of_building(s, o.id) != pid) {
+    super::world::approach_row(s, u, b);
+    if let Some(pin) = &c.hud.probe { pin.revisit(s, u, None); }
+    let mut peers = super::world::peers(s, id).peekable();
+    if peers.peek().is_none() && !docks.is_empty() {
+        u.bold("No operating route ↗", 12.0, WARN).action(HudAction::TraceRaft(id, None));
+    }
+    for other in peers {
         let connected = sim::raft_landing::route_operational(s, id, other.id);
         let status = if !connected {
-            "Blocked"
+            "No operating route ↗"
         } else if sim::raft_landing::route_staffed(s, id) || sim::raft_landing::route_staffed(s, other.id) {
             "Operating"
         } else { "Needs rafter and balancing" };
@@ -275,6 +278,7 @@ fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Buildin
             }).action(HudAction::GoTo(super::NoticeAt::Beaver(who)));
         }
     }
+    let pid = sim::ponds::pond_of_building(s, id);
     for f in sim::raft_landing::flow_edges(s).into_iter().filter(|f| f.from_pond == pid || f.to_pond == pid).take(5) {
         let (dir, other, col) = if f.from_pond == pid { ("→", f.to_pond, WARN) } else { ("←", f.from_pond, GOOD) };
         u.row(5.0, |r| {

@@ -62,7 +62,7 @@ fn orbit_input(
     }
     use crate::flow::Selection;
     let placing = hud.as_ref().is_some_and(|h| h.tool != crate::hud::Tool::None);
-    let inspecting = matches!(selection.as_deref(), Some(Selection::Site(_) | Selection::Beaver(_)));
+    let inspecting = matches!(selection.as_deref(), Some(Selection::Site(_) | Selection::Beaver(_) | Selection::Animal(_) | Selection::Wolf(_)));
     let mut next = *orbit;
     if buttons.pressed(MouseButton::Middle) {
         next.yaw -= motion.delta.x * 0.006;

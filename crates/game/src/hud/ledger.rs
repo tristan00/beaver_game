@@ -616,7 +616,7 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
     let s = c.s;
     let landings: Vec<_> = s.buildings.buildings.iter().filter(|b| b.kind.docks_rafts()).collect();
     let active_rafts = s.fleet.rafts.iter().filter(|r| r.hauler.is_some()).count();
-    let routes = sim::raft_landing::potential_routes(s);
+    let routes = super::world::channels(s);
     u.row(10.0, |r| {
         r.icon(Icon::Raft, 16.0, WATER);
         r.bold(format!("{} landings · {}/{} rafts sailing · {} trips", landings.len(), active_rafts, s.fleet.rafts.len(), s.run.raft_trips), 14.0, INK);
@@ -690,11 +690,9 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                         .action(HudAction::GoTo(NoticeAt::Building(b.id))).tip(Tip::name("Inspect landing"));
                     if !b.is_complete() {
                         r.text("Under construction", 11.0, WARN);
-                    } else if docks.is_empty() {
-                        r.bold("No deep water ↗", 13.0, WARN).action(HudAction::TraceRaft(b.id, None));
-                    } else if linked_ponds.is_empty() {
+                    } else if !docks.is_empty() && linked_ponds.is_empty() {
                         r.bold("No operating route ↗", 13.0, WARN).action(HudAction::TraceRaft(b.id, None));
-                    } else {
+                    } else if !linked_ponds.is_empty() {
                         let names: Vec<_> = linked_ponds.iter().map(|&p| sim::ponds::pond_label(s, p)).collect();
                         r.text(format!("Operating routes · {}", names.join(", ")), 11.0, GOOD);
                     }
@@ -708,6 +706,7 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                     r.pebble(Icon::Focus, 11.0, HudAction::GoTo(NoticeAt::Building(b.id)), Peb::Idle).tip(Tip::name("Locate"));
                 });
                 if b.is_complete() {
+                    super::world::approach_row(s, k, b);
                     if let Some(pl) = s.work.place(b.id).filter(|p| !p.slots.is_empty() && p.site.is_none()) {
                         k.row(6.0, |r| {
                             r.text("Rafter", 11.0, MUTED);
@@ -747,15 +746,10 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                     }
                     for rt in blocked {
                         let other = if rt.from == b.id { rt.to } else { rt.from };
-                        let mut parts = Vec::new();
-                        if rt.shallow > 0 { parts.push(format!("{} shallow", rt.shallow)); }
-                        if rt.land > 0 { parts.push(format!("{} land", rt.land)); }
-                        if rt.locks > 0 { parts.push(format!("{} dam/lock", rt.locks)); }
-                        let why = if parts.is_empty() { "Blocked".into() } else { parts.join(", ") };
                         k.row(6.0, |r| {
                             r.icon(Icon::Blocked, 12.0, WARN);
-                            r.text(format!("To {}:", sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, other))), 11.0, MUTED);
-                            r.bold(why, 12.0, WARN).action(HudAction::TraceRaft(b.id, Some(other)));
+                            r.text(format!("Channel to {}", sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, other))), 12.0, MUTED);
+                            r.bold(rt.summary(s), 12.0, WARN).action(HudAction::TraceRaft(b.id, Some(other)));
                         });
                     }
                 }
@@ -821,7 +815,11 @@ fn dams_view(c: &Ctx, u: &mut Ui) {
                                 sim::dams::Spill::Around(_) => (Icon::Flood, "Running round an end"),
                                 sim::dams::Spill::Gate(_) => (Icon::Lock, "Let out by a gate"),
                             };
-                            r.icon(icon, 15.0, if matches!(p.spill, sim::dams::Spill::Around(_)) { WARN } else { MUTED }).tip(Tip::name(word));
+                            let badge = r.icon(icon, 15.0, if matches!(p.spill, sim::dams::Spill::Around(_)) { WARN } else { MUTED });
+                            badge.tip(Tip::name(word));
+                            if matches!(p.spill, sim::dams::Spill::Around(_) | sim::dams::Spill::Over(_)) {
+                                badge.action(HudAction::TraceSpill(b.id));
+                            }
                         }
                         None => { r.icon(Icon::Drop, 15.0, MUTED).tip(Tip::name("No pond yet")); }
                     }

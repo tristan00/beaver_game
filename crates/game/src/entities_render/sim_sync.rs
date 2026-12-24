@@ -438,6 +438,7 @@ pub(super) fn sync_sim_beavers(
             if ag.inside { Visibility::Hidden } else { Visibility::Inherited },
         ));
         if age < 2.0 { e.insert(Newborn(t)); }
+        if !ag.inside { drawn.0.insert(ag.id.0, at); }
     }
 }
 
@@ -533,7 +534,7 @@ fn hash01(x: usize, y: usize, salt: u32) -> f32 {
 
 #[derive(Default)]
 struct Plants {
-    at: Vec<(ResourceId, usize, bool)>,
+    at: Vec<(ResourceId, usize)>,
     known: HashSet<ResourceId>,
     tiles: Vec<(u64, u64)>,
     grids: Option<[(u64, u64); 3]>,
@@ -617,13 +618,8 @@ fn material_for(models: &Models, r: &sim::resources::Resource) -> Handle<Standar
     } else { models.white.clone() }
 }
 
-fn hidden(sim: &sim::SimState, r: &sim::resources::Resource) -> bool {
-    if (r.kind.is_food_plant() || r.kind.is_tree()) && (sim.water.dam_height.get(r.cell.0, r.cell.1).is_some_and(|&h| h > 0.01) || sim.buildings.buildings.iter().any(|b| {
-        !b.kind.is_waterworks() && {
-            let (w, h) = b.kind.spec().footprint;
-            r.cell.0 >= b.pos.0 && r.cell.0 < b.pos.0 + w && r.cell.1 >= b.pos.1 && r.cell.1 < b.pos.1 + h
-        }
-    })) {
+fn hidden(sim: &sim::SimState, r: &sim::resources::Resource, occupied: &HashSet<sim::water::Cell>) -> bool {
+    if (r.kind.is_food_plant() || r.kind.is_tree()) && (occupied.contains(&r.cell) || sim.water.dam_height.get(r.cell.0, r.cell.1).is_some_and(|&h| h > 0.01)) {
         return true;
     }
     let stands = r.plant.map_or(0.0, |p| p.spec().max_depth);
@@ -707,7 +703,8 @@ pub(super) fn sync_sim_resources(
         st.drawn = None;
     }
     let st = &mut *st;
-    let shown = |r: &sim::resources::Resource| !hidden(sim, r) && !crate::fog_render::unexplored(sim, r.cell);
+    let occupied = std::cell::LazyCell::new(|| sim.buildings.buildings.iter().filter(|b| !b.kind.is_waterworks()).flat_map(|b| b.cells()).collect());
+    let shown = |r: &sim::resources::Resource| sim.fog.explored(r.cell) && !hidden(sim, r, &occupied);
     let tile_of = |r: &sim::resources::Resource| (r.cell.1 / sim::grid::TILE) * sim.water.depth.width().div_ceil(sim::grid::TILE) + r.cell.0 / sim::grid::TILE;
     let changes = sim.resources.changes();
     let water = [sim.water.depth.marked_stamp(), sim.water.shore.marked_stamp(), sim.water.riverbed.marked_stamp()];
@@ -716,7 +713,7 @@ pub(super) fn sync_sim_resources(
             st.plants = Plants::default();
             let mut live = HashSet::with_capacity(sim.resources.items().len());
             for r in sim.resources.items() {
-                if rides_water(r) { st.plants.known.insert(r.id); st.plants.at.push((r.id, tile_of(r), r.kind.aquatic())); }
+                if rides_water(r) { st.plants.known.insert(r.id); st.plants.at.push((r.id, tile_of(r))); }
                 if shown(r) { live.insert(r.id); show_resource(&mut commands, &mut st.res.map, &mut models, &mut meshes, sim, r, season, clock.0, &felled_hidden); }
             }
             st.res.retain_live(&live, &mut commands, |c, (e, _)| c.entity(e).despawn());
@@ -727,7 +724,7 @@ pub(super) fn sync_sim_resources(
             if st.plants.grids != Some(water) {
                 let now = plant_water(sim);
                 let was = &st.plants.tiles;
-                look.extend(st.plants.at.iter().filter(|(_, t, _)| now.len() != was.len() || now[*t] != was[*t]).map(|(id, _, _)| *id));
+                look.extend(st.plants.at.iter().filter(|(_, t)| now.len() != was.len() || now[*t] != was[*t]).map(|(id, _)| *id));
                 st.plants.tiles = now;
             }
             look.sort_unstable();
@@ -736,7 +733,7 @@ pub(super) fn sync_sim_resources(
             for id in look {
                 let r = sim.resources.get(id);
                 match r {
-                    Some(r) if rides_water(r) => if st.plants.known.insert(id) { st.plants.at.push((id, tile_of(r), r.kind.aquatic())); },
+                    Some(r) if rides_water(r) => if st.plants.known.insert(id) { st.plants.at.push((id, tile_of(r))); },
                     _ => lost |= st.plants.known.remove(&id),
                 }
                 match r.filter(|r| shown(r)) {
@@ -744,12 +741,14 @@ pub(super) fn sync_sim_resources(
                     None => if let Some((e, _)) = st.res.map.remove(&id) { commands.entity(e).despawn(); },
                 }
             }
-            if lost { let known = &st.plants.known; st.plants.at.retain(|(id, _, _)| known.contains(id)); }
+            if lost { let known = &st.plants.known; st.plants.at.retain(|(id, _)| known.contains(id)); }
             if st.fog != sim.fog.revision {
                 for r in sim.resources.items() {
-                    if !st.res.map.contains_key(&r.id) && shown(r) {
-                        show_resource(&mut commands, &mut st.res.map, &mut models, &mut meshes, sim, r, season, clock.0, &felled_hidden);
-                    } else if !shown(r) && let Some((e, _)) = st.res.map.remove(&r.id) {
+                    if shown(r) {
+                        if !st.res.map.contains_key(&r.id) {
+                            show_resource(&mut commands, &mut st.res.map, &mut models, &mut meshes, sim, r, season, clock.0, &felled_hidden);
+                        }
+                    } else if let Some((e, _)) = st.res.map.remove(&r.id) {
                         commands.entity(e).despawn();
                     }
                 }

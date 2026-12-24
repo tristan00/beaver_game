@@ -41,7 +41,8 @@ impl Plugin for CameraPlugin {
         app.insert_resource(OrbitCamera { target: Vec3::new(0.0, 6.0, 0.0), yaw: 0.8, pitch: 0.7, distance: 150.0 })
             .insert_resource(ClearColor(Color::srgb(0.55, 0.75, 0.92)))
             .add_systems(Startup, spawn_camera)
-            .add_systems(Update, (apply_orbit, adapt_shadows));
+            .add_systems(Update, adapt_shadows)
+            .add_systems(PostUpdate, apply_orbit.before(bevy::transform::TransformSystems::Propagate));
     }
 
     fn finish(&self, app: &mut App) {
