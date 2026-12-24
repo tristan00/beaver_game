@@ -1,9 +1,9 @@
-use super::{BuildingId, Cell, Job, Kind, LedgerTab, MapLens, Move, NoticeAt, view::View};
+use super::{BeaverId, BuildingId, Cell, Job, Kind, LedgerTab, MapLens, Move, NoticeAt, view::View};
 use sim::{
     calendar::Season,
     hud::{Fix, ProblemKind as Alert},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct Pilot {
@@ -12,6 +12,11 @@ pub struct Pilot {
     stalled: HashMap<BuildingId, (i32, usize)>,
     rest: HashMap<&'static str, usize>,
     visits: usize,
+    cohort: Vec<BeaverId>,
+    vacant: usize,
+    route: Option<(bool, bool, bool)>,
+    trials: HashSet<Cell>,
+    digging: bool,
 }
 
 fn distance(a: Cell, b: Cell) -> usize {
@@ -56,6 +61,20 @@ impl Pilot {
         {
             return m;
         }
+        let pending = v.sites.iter().filter(|b| b.kind.is_home() && b.working).count();
+        let demand = (v.movers.len() + usize::from(v.candidate().is_some())).max(usize::from(alert(Alert::NoFreeLodge)));
+        let moved = self.cohort.iter().any(|id| !v.movers.contains(id));
+        if self.cohort != v.movers || !v.movers.is_empty() && self.vacant != v.vacant {
+            self.cohort.clone_from(&v.movers);
+            self.vacant = v.vacant;
+            return Move::Housing(v.capacity, moved);
+        }
+        if demand > v.vacant + pending
+            && active < 2
+            && let Some(m) = self.build(v, home, "Lodge")
+        {
+            return m;
+        }
         let maintenance = alert(Alert::Maintenance) || alert(Alert::WeakDam);
         if !self.rest.contains_key("repair")
             && let Some(id) = v.alerts.iter().find_map(|p| match p.1 {
@@ -66,6 +85,7 @@ impl Pilot {
             self.rest.insert("repair", 8);
             return Move::Repair(id);
         }
+        let operating = matches!(v.link, Some((_, _, true)));
         for crew in &v.crews {
             let filled = |key: &str| crew.roles.iter().find(|r| r.0.key() == key).map_or(0, |r| r.1);
             let workers = crew.free + crew.roles.iter().map(|r| r.1).sum::<usize>();
@@ -85,8 +105,8 @@ impl Pilot {
             if hungry && (cold || food < population) && (active == 0 || cold || workers > 4) {
                 wants.insert(1, "Forager");
             }
-            if v.divided && count("RaftLanding") >= 2 {
-                wants.push("Rafter");
+            if operating {
+                wants.insert(if hungry || pending > 0 { wants.len() } else { 1 }, "Rafter");
             }
             if alert(Alert::Wolf) {
                 wants.push("Sentry");
@@ -122,7 +142,8 @@ impl Pilot {
                 return Move::Adjust(crew.pond, role, -1);
             }
         }
-        if food >= population * 2
+        if v.vacant > v.movers.len()
+            && food >= population * 2
             && !self.rest.contains_key("join")
             && let Some(id) = v.candidate()
         {
@@ -135,9 +156,14 @@ impl Pilot {
             self.rest.insert("leader", 10);
             return Move::Leader(pond, id);
         }
+        if let Some(m) = self.transport(v, active == 0 && !cold && !hungry && demand <= v.vacant) {
+            return m;
+        }
         if !self.rest.contains_key("balance")
-            && let Some(b) =
-                v.sites.iter().find(|b| !b.working && !b.balanced && (b.kind.balances() || b.kind.balances_rafts()))
+            && let Some(b) = v
+                .sites
+                .iter()
+                .find(|b| !b.working && !b.balanced && (b.kind.balances() || operating && b.kind.balances_rafts()))
         {
             self.rest.insert("balance", 6);
             return Move::Balance(b.id);
@@ -153,7 +179,7 @@ impl Pilot {
         {
             return m;
         }
-        if active < 2 {
+        if active < 2 && (demand <= v.vacant || pending == 0) {
             let mut goals = vec![];
             if count("Stockpile") < 2 && (v.stock("Sticks") >= 18 || food >= 18) {
                 goals.push("Stockpile");
@@ -163,11 +189,6 @@ impl Pilot {
             }
             if count("StickPile") == 0 {
                 goals.push("StickPile");
-            }
-            if (alert(Alert::NoFreeLodge) || alert(Alert::Overcrowded) || v.candidate().is_some())
-                && count("Lodge") < v.people.len()
-            {
-                goals.push("Lodge");
             }
             if count("Dam") == 0 && count("Lodge") > 0 && (active == 0 || v.stock("Sticks") >= 15) {
                 goals.push("Dam");
@@ -206,7 +227,6 @@ impl Pilot {
         let i = self.visits;
         let beaver = v.people[(i / 2) % v.people.len()].0;
         match i % 7 {
-            0 if count("RaftLanding") > 0 => Move::Routes,
             0 => Move::Ledger(LedgerTab::Charts),
             1 => Move::Visit(NoticeAt::Beaver(beaver), MapLens::World),
             2 => Move::Ledger(if hungry { LedgerTab::Stores } else { LedgerTab::Beavers }),
@@ -218,6 +238,62 @@ impl Pilot {
                 if cold { MapLens::Elevation } else { MapLens::Water },
             ),
         }
+    }
+
+    fn transport(&mut self, v: &View, can_dig: bool) -> Option<Move> {
+        let (a, b, open) = v.link?;
+        let state = (open, v.sailing && v.trips == 0, v.trips > 0);
+        let changed = self.route.replace(state) != Some(state);
+        let finished = self.digging && !v.sites.iter().any(|b| b.kind.is_canal() && b.working);
+        if finished {
+            self.digging = false;
+            self.rest.insert("channel", 24);
+        }
+        let cut = if !open && can_dig && v.available(Kind::of("Canal")) && !self.rest.contains_key("channel") {
+            self.rest.insert("channel", 24);
+            v.obstruction().and_then(|r| self.channel(v, &r))
+        } else {
+            None
+        };
+        if let Some((p, q)) = cut {
+            self.trials.extend(sim::canals::canal_line(&[p, q]));
+            self.digging = true;
+        }
+        if changed || finished || cut.is_some() {
+            let shallow = [a, b].into_iter().find(|&id| v.dock(id).is_empty());
+            return Some(Move::Routes(a, b, shallow, cut));
+        }
+        None
+    }
+
+    fn channel(&self, v: &View, r: &sim::raft_landing::PotentialRoute) -> Option<(Cell, Cell)> {
+        let canal = Kind::of("Canal");
+        let clear = |c| !v.sites.iter().any(|s| s.kind.docks_rafts() && distance(c, s.at) <= 2);
+        let mut options = Vec::new();
+        for &block in r.blocked.iter().filter(|&&c| clear(c) && !self.trials.contains(&c)) {
+            for x in block.0.saturating_sub(6)..=block.0 + 6 {
+                for y in block.1.saturating_sub(6)..=block.1 + 6 {
+                    let p = (x, y);
+                    if !v.raftable(p) {
+                        continue;
+                    }
+                    for &q in &r.cells {
+                        if p == q || distance(p, q) > 225 || !clear(q) {
+                            continue;
+                        }
+                        if sim::canals::canal_line(&[p, q]).contains(&block)
+                            && let Some(cost) = v.line(canal, p, q)
+                        {
+                            options.push((!v.raftable(q), cost, p, q));
+                        }
+                    }
+                }
+            }
+            if !options.is_empty() {
+                break;
+            }
+        }
+        options.into_iter().min().map(|(_, _, p, q)| (p, q))
     }
 
     fn expand(&mut self, v: &View) -> Option<Move> {
@@ -253,6 +329,10 @@ impl Pilot {
         None
     }
 
+    pub fn host<'a>(v: &'a View) -> Option<&'a super::view::Host> {
+        v.hosts.iter().max_by_key(|h| (h.stocked, h.spare))
+    }
+
     fn build(&mut self, v: &View, home: Cell, key: &'static str) -> Option<Move> {
         let k = Kind::of(key);
         if self.rest.contains_key(key) || !v.available(k) {
@@ -260,12 +340,39 @@ impl Pilot {
         }
         self.rest.insert(key, 5);
         let attempt = self.attempts.entry(k).or_default();
+        let home = if k.is_home() { Self::host(v).map_or(home, |h| h.at) } else { home };
         let mut cells: Vec<_> = (home.0.saturating_sub(28)..=home.0 + 28)
             .flat_map(|x| (home.1.saturating_sub(28)..=home.1 + 28).map(move |y| (x, y)))
             .filter(|&p| v.water(p).is_some())
             .collect();
         cells.sort_by_key(|&c| distance(c, home));
-        let result = if k.is_waterworks() {
+        let result = if k.docks_rafts() {
+            let first = v.sites.iter().find(|s| s.kind.docks_rafts());
+            let mut water = HashSet::new();
+            let mut stack = first.map_or_else(Vec::new, |s| v.dock(s.id));
+            while let Some((x, y)) = stack.pop() {
+                if !water.insert((x, y)) {
+                    continue;
+                }
+                for p in [(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))] {
+                    if v.raftable(p) && distance(p, home) <= 32 * 32 && !water.contains(&p) {
+                        stack.push(p);
+                    }
+                }
+            }
+            cells
+                .into_iter()
+                .filter(|&c| first.is_none_or(|s| distance(s.at, c) >= 36) && v.site(k, c))
+                .min_by_key(|&c| {
+                    let edge = v.approach(c);
+                    (
+                        !edge.iter().any(|p| water.contains(p)),
+                        edge.is_empty(),
+                        distance(c, home) as i32 - 4 * edge.len() as i32,
+                    )
+                })
+                .map(|a| Move::Build(k, a, a))
+        } else if k.is_waterworks() {
             let mut lines = Vec::new();
             for a in cells {
                 if v.water(a) != Some(k.is_canal()) {
@@ -302,5 +409,101 @@ impl Pilot {
         };
         *attempt += 1;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sim::buildings::{Building, Status};
+
+    #[test]
+    fn forecast_distinguishes_sites_vacancies_and_move_outs() {
+        let mut s = crate::terrain_render::test_flat_sim(32);
+        s.colony = sim::colony::Colony::new(1);
+        s.colony.spawn_founders(&[(6, 6)]);
+        let home = Kind::home();
+        s.buildings.buildings = vec![
+            Building::new(BuildingId(1), home, (5, 5), Status::Complete),
+            Building::new(BuildingId(2), home, (8, 5), Status::Site),
+            Building::new(BuildingId(3), Kind::of("Stockpile"), (5, 9), Status::Complete),
+        ];
+        s.colony.house_homeless(&s.buildings.buildings);
+        for b in &mut s.colony.beavers[2..] {
+            b.age_days = 1.5 * sim::calendar::YEAR_DAYS as f32;
+        }
+        let mut pilot = Pilot::default();
+        let v = View::new(&s, &[]);
+        assert_eq!((v.movers.len(), v.vacant), (2, 0));
+        assert!(matches!(pilot.decide(&v), Move::Housing(_, false)));
+        s.buildings.buildings[1].status = Status::Complete;
+        let v = View::new(&s, &[]);
+        assert_eq!(v.vacant, 1);
+        assert!(matches!(pilot.decide(&v), Move::Housing(_, false)));
+        s.colony.beavers[2].lodge = Some(BuildingId(2));
+        s.colony.beavers.pop();
+        let v = View::new(&s, &[]);
+        assert_eq!((v.movers.len(), v.vacant), (0, 0));
+        assert!(matches!(pilot.decide(&v), Move::Housing(_, true)));
+    }
+
+    #[test]
+    fn canal_needs_explored_water_and_a_new_obstacle() {
+        let mut s = crate::terrain_render::test_flat_sim(32);
+        let source = (14, 16);
+        let block = (15, 16);
+        let i = 16 * 32 + 14;
+        s.nav.surface[i] = sim::nav::Surface::Water;
+        s.water.depth[i] = 1.;
+        s.water.depth[i + 1] = 0.;
+        let r = sim::raft_landing::PotentialRoute {
+            from: BuildingId(1),
+            to: BuildingId(2),
+            cells: vec![source, block],
+            blocked: vec![block],
+            land: 1,
+            shallow: 0,
+            locks: 0,
+        };
+        let mut pilot = Pilot::default();
+        for (i, key) in ["Dam", "Stockpile", "Lodge"].into_iter().enumerate() {
+            s.buildings.buildings.push(Building::new(
+                BuildingId(i as u64 + 1),
+                Kind::of(key),
+                (2, 2 + i * 4),
+                Status::Complete,
+            ));
+        }
+        s.fog = sim::fog::Fog::unseen(32);
+        assert!(pilot.channel(&View::new(&s, &[]), &r).is_none());
+        s.fog.reveal((14., 16.), 8.);
+        let v = View::new(&s, &[]);
+        assert!(v.available(Kind::of("Canal")) && v.raftable(source));
+        let (p, q) = pilot.channel(&v, &r).unwrap();
+        assert!(v.raftable(p) && sim::canals::canal_line(&[p, q]).contains(&block));
+        pilot.trials.insert(block);
+        assert!(pilot.channel(&v, &r).is_none());
+    }
+
+    #[test]
+    fn route_review_tracks_first_sailing_and_delivery() {
+        let mut s = crate::terrain_render::test_flat_sim(32);
+        let k = Kind::of("RaftLanding");
+        s.buildings.buildings = vec![
+            Building::new(BuildingId(1), k, (10, 5), Status::Complete),
+            Building::new(BuildingId(2), k, (10, 15), Status::Complete),
+        ];
+        let mut v = View::new(&s, &[]);
+        let mut pilot = Pilot::default();
+        assert!(pilot.transport(&v, false).is_none());
+        v.link = Some((BuildingId(1), BuildingId(2), true));
+        assert!(pilot.transport(&v, false).is_some());
+        assert!(pilot.transport(&v, false).is_none());
+        v.sailing = true;
+        assert!(pilot.transport(&v, false).is_some());
+        v.trips = 1;
+        assert!(pilot.transport(&v, false).is_some());
+        v.sailing = false;
+        assert!(pilot.transport(&v, false).is_none());
     }
 }

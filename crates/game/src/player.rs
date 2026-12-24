@@ -111,21 +111,37 @@ enum Move {
     Leader(PondId, BeaverId),
     Visit(NoticeAt, MapLens),
     Ledger(LedgerTab),
-    Routes,
+    Housing(Option<(PondId, usize)>, bool),
+    Routes(BuildingId, BuildingId, Option<BuildingId>, Option<(Cell, Cell)>),
 }
+
+type Steps = std::collections::VecDeque<(f32, Step)>;
 
 #[derive(Default)]
 struct Playback {
     pilot: pilot::Pilot,
     next: f32,
-    steps: std::collections::VecDeque<(f32, Step)>,
+    steps: Steps,
 }
 enum Step {
     Button(H),
+    Show(H),
+    Place(Kind, Cell, Cell),
     Mouse(Cell, bool),
     ToolbarClick,
     Accept(sim::society::RequestId),
     Resume,
+}
+
+fn focus(a: Cell, b: Cell) -> H {
+    H::GoTo(NoticeAt::Spot(((a.0 + b.0) as f32 * 0.5 + 0.5, (a.1 + b.1) as f32 * 0.5 + 0.5)))
+}
+
+fn place(q: &mut Steps, k: Kind, a: Cell, b: Cell) {
+    q.extend([(1.6, Step::Place(k, a, b)), (0.4, Step::Mouse(a, true)), (1.6, Step::Mouse(b, false))]);
+    if a != b {
+        q.push_back((1.8, Step::Button(H::ConfirmLine)));
+    }
 }
 
 fn play(
@@ -152,6 +168,11 @@ fn play(
     if let Some((delay, step)) = p.steps.pop_front() {
         p.next = now + delay;
         match step {
+            Step::Show(b) => out.push(b),
+            Step::Place(k,a,b) => {
+                point.0 = Some(a);
+                out.extend([focus(a,b), H::Pick(k)]);
+            }
             Step::Button(b) => {
                 if actions.iter().any(|a| *a == b) {
                     out.push(b);
@@ -185,6 +206,7 @@ fn play(
     let action = p.pilot.decide(&view);
     let lens = match action {
         Move::Visit(_, lens) => lens,
+        Move::Build(k, _, _) if k.docks_rafts() => MapLens::Rafts,
         _ => MapLens::World,
     };
     out.extend([H::SetLens(lens), H::Speed(Speed::X1)]);
@@ -192,22 +214,33 @@ fn play(
     let mut wait = 2.;
     p.next = now + 1.6;
     let q = &mut p.steps;
+    let ledger = |tab| H::Overlay(Some(Overlay::Ledger(LedgerView::tab(tab))));
+    let ponds = |q: &mut Steps, capacity: Option<(PondId, usize)>| {
+        q.push_back((2., Show(ledger(LedgerTab::Ponds))));
+        if let Some((id, wet)) = capacity {
+            q.push_back((5., Button(H::Capacity(id, wet))));
+            q.push_back((0.3, Button(H::Capacity(id, wet))));
+        }
+    };
     match action {
-        Move::Build(_, a, b) | Move::District(a, b) => {
-            let mid = ((a.0 + b.0) as f32 * 0.5 + 0.5, (a.1 + b.1) as f32 * 0.5 + 0.5);
-            out.push(H::GoTo(NoticeAt::Spot(mid)));
-            let building = if let Move::Build(k, _, _) = action { Some(k) } else { None };
-            out.push(building.map_or(H::DrawDistrict(None), H::Pick));
-            if building.is_none() {
-                p.next = now + 0.1;
-                q.push_back((1.5, ToolbarClick));
+        Move::Build(k, a, b) => {
+            p.next = now;
+            if k.is_home()
+                && let Some(host) = pilot::Pilot::host(&view)
+            {
+                out.push(H::Pause);
+                ponds(q, Some(host.capacity));
+                q.push_back((0.3, Show(H::Overlay(None))));
             }
+            place(q, k, a, b);
+        }
+        Move::District(a, b) => {
+            out.extend([focus(a, b), H::DrawDistrict(None)]);
             point.0 = Some(a);
+            p.next = now + 0.1;
+            q.push_back((1.5, ToolbarClick));
             q.push_back((0.4, Mouse(a, true)));
             q.push_back((1.6, Mouse(b, false)));
-            if a != b && building.is_some() {
-                q.push_back((1.8, Button(H::ConfirmLine)));
-            }
         }
         Move::Adjust(pond, role, delta) => {
             out.extend([H::SelectPond(pond), H::Overlay(Some(Overlay::Colony(ColonyTab::Work)))]);
@@ -251,12 +284,33 @@ fn play(
             wait = 5.;
         }
         Move::Ledger(tab) => {
-            out.push(H::Overlay(Some(Overlay::Ledger(LedgerView::tab(tab)))));
+            out.push(ledger(tab));
             p.next = now + 4.;
         }
-        Move::Routes => {
-            out.push(H::OpenRafts);
+        Move::Housing(capacity, moved) => {
+            out.extend([H::Pause, H::Overlay(Some(Overlay::Colony(ColonyTab::Families)))]);
+            p.next = now + 3.;
+            q.push_back((3., Show(H::Overlay(Some(Overlay::Colony(ColonyTab::Pairing))))));
+            q.push_back((4., Show(ledger(LedgerTab::Lodges))));
+            ponds(q, capacity);
+            if moved {
+                q.push_back((0.3, Show(H::Overlay(None))));
+                q.push_back((5., Show(H::Journal(true))));
+                q.push_back((0.3, Show(H::Journal(false))));
+            }
+        }
+        Move::Routes(a, b, shallow, cut) => {
+            out.extend([H::Pause, H::OpenRafts]);
             p.next = now + 4.;
+            if let Some(id) = shallow {
+                q.push_back((4., Button(H::TraceRaft(id, None))));
+            }
+            q.push_back((0.3, Show(H::SetLens(MapLens::Rafts))));
+            q.push_back((3., Show(H::GoTo(NoticeAt::Building(a)))));
+            q.push_back((4., Button(H::TraceRaft(a, Some(b)))));
+            if let Some((x, y)) = cut {
+                place(q, Kind::of("Canal"), x, y);
+            }
         }
     }
     q.push_back((wait, Resume));

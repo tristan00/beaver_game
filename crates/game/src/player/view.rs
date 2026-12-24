@@ -16,6 +16,13 @@ pub struct Site {
     pub preparing: bool,
 }
 
+pub struct Host {
+    pub at: Cell,
+    pub stocked: bool,
+    pub spare: i32,
+    pub capacity: (PondId, usize),
+}
+
 pub struct Crew {
     pub pond: PondId,
     pub free: usize,
@@ -31,6 +38,13 @@ pub struct View<'a> {
     pub leaders: Vec<(PondId, BeaverId, i32, i32)>,
     pub alerts: Vec<(sim::hud::ProblemKind, Fix)>,
     pub divided: bool,
+    pub movers: Vec<BeaverId>,
+    pub vacant: usize,
+    pub capacity: Option<(PondId, usize)>,
+    pub hosts: Vec<Host>,
+    pub sailing: bool,
+    pub trips: u32,
+    pub link: Option<(BuildingId, BuildingId, bool)>,
 }
 
 impl<'a> View<'a> {
@@ -61,6 +75,49 @@ impl<'a> View<'a> {
             })
             .collect();
         let ponds = sim::ponds::list(s);
+        let movers: Vec<_> = s
+            .colony
+            .beavers
+            .iter()
+            .filter(|b| {
+                b.lodge.is_some()
+                    && b.mate.is_none()
+                    && s.colony.lives_with_parent(b)
+                    && b.age_years() >= sim::colony::LEAVE_HOME_AGE_YEARS - 1.
+            })
+            .map(|b| b.id)
+            .collect();
+        let vacant = s
+            .buildings
+            .buildings
+            .iter()
+            .filter(|b| b.is_home_ready() && !s.colony.beavers.iter().any(|x| x.lodge == Some(b.id)))
+            .count();
+        let capacity = movers
+            .first()
+            .and_then(|&id| ponds.iter().find(|p| p.id == sim::ponds::pond_of_beaver(s, id)))
+            .or_else(|| ponds.iter().max_by_key(|p| p.population))
+            .map(|p| (p.id, p.water_cells));
+        let hosts = ponds
+            .iter()
+            .filter(|p| p.workers > 0)
+            .filter_map(|p| {
+                let b = s.buildings.building(*p.lodges.first()?)?;
+                let stocked =
+                    Kind::home().row().cost.iter().all(|&(g, n)| sim::ponds::pond_stock(s, p.id, g).0.round() >= n);
+                Some(Host {
+                    at: (b.centre().0 as usize, b.centre().1 as usize),
+                    stocked,
+                    spare: p.capacity.round() as i32 - p.population as i32,
+                    capacity: (p.id, p.water_cells),
+                })
+            })
+            .collect();
+        let mut docks = s.buildings.buildings.iter().filter(|b| b.kind.docks_rafts() && b.is_complete());
+        let link = docks.next().zip(docks.next()).and_then(|(a, b)| {
+            (sim::ponds::pond_of_building(s, a.id) != sim::ponds::pond_of_building(s, b.id))
+                .then(|| (a.id, b.id, sim::raft_landing::route_operational(s, a.id, b.id)))
+        });
         let crews = std::iter::once(PondId::NONE)
             .chain(ponds.iter().map(|p| p.id))
             .filter_map(|pond| {
@@ -93,6 +150,13 @@ impl<'a> View<'a> {
         let alerts = alerts.iter().map(|p| (p.kind, p.fix)).collect();
         Self {
             state: s,
+            movers,
+            vacant,
+            capacity,
+            hosts,
+            link,
+            sailing: s.fleet.rafts.iter().any(|r| r.hauler.is_some()),
+            trips: s.run.raft_trips,
             date: Date::at(s.time_days),
             sites,
             people,
@@ -122,6 +186,34 @@ impl<'a> View<'a> {
         let area = sim::work::Area { min: a, max: b };
         let (homes, stores, residents) = sim::ponds::district_preview(self.state, None, area).ok()?;
         Some((homes, stores, residents, sim::ponds::district_food(self.state, area).round() as i32))
+    }
+
+    pub fn raftable(&self, c: Cell) -> bool {
+        self.state.fog.explored(c) && sim::raft_landing::raft_water(self.state, c)
+    }
+
+    pub fn dock(&self, id: BuildingId) -> Vec<Cell> {
+        self.state
+            .buildings
+            .building(id)
+            .into_iter()
+            .flat_map(|b| sim::raft_landing::approaches(self.state, b))
+            .filter(|&p| self.raftable(p))
+            .collect()
+    }
+
+    pub fn approach(&self, c: Cell) -> Vec<Cell> {
+        let k = Kind::of("RaftLanding");
+        let cells = build_logic::footprint(k, build_logic::anchor(k, c));
+        cells
+            .iter()
+            .flat_map(|&(x, y)| [(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))])
+            .filter(|p| !cells.contains(p) && self.raftable(*p))
+            .collect()
+    }
+
+    pub fn obstruction(&self) -> Option<sim::raft_landing::PotentialRoute> {
+        sim::raft_landing::potential_routes(self.state).into_iter().next()
     }
 
     pub fn water(&self, c: Cell) -> Option<bool> {
