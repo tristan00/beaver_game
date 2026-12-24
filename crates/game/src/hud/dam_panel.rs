@@ -224,7 +224,11 @@ fn side_cut(c: &Ctx, u: &mut Ui, id: BuildingId, d: &Dam, state: (&str, Color, &
             }
         }
         v.node(Node { position_type: PositionType::Absolute, left: Val::Px(8.0), top: Val::Px(6.0), flex_direction: FlexDirection::Row, column_gap: Val::Px(6.0), align_items: AlignItems::Center, ..default() }, |r| {
-            r.bold(state.0, 13.0, state.1).tip(Tip::name(state.0).line(state.2, ""));
+            let badge = r.bold(state.0, 13.0, state.1);
+            badge.tip(Tip::name(state.0).line(state.2, ""));
+            if let Some(Spill::Around(cell) | Spill::Over(cell)) = pond.map(|p| p.spill) {
+                badge.action(HudAction::TraceSpill(cell));
+            }
             if picks > 0 {
                 let word = format!("{picks} picked");
                 r.small_button(Some(Icon::Focus), Some(&word), Some(HudAction::ClearPicks), Tip::name("Unpick all"), Small::On).style(|n| n.height = Val::Px(22.0));
@@ -289,6 +293,21 @@ pub fn dam_panel(c: &Ctx, id: BuildingId, d: &Dam) -> VNode {
             return;
         }
         side_cut(c, u, id, d, (word, col, why), o.picks.len());
+        if let Some(p) = &d.pond {
+            match p.spill {
+                Spill::Around(cell) => {
+                    let advice = match &o.extend {
+                        Ok(_) => "Extend may close the bank gap".to_string(),
+                        Err(e) => format!("Cannot extend · {e}"),
+                    };
+                    u.text(format!("Bank escape ↗ · {advice}"), 12.0, WARN).action(HudAction::TraceSpill(cell));
+                }
+                Spill::Over(cell) => {
+                    u.text("Crest spill ↗ · raising may hold more water", 12.0, WARN).action(HudAction::TraceSpill(cell));
+                }
+                _ => {}
+            }
+        }
         build(c, u, id, &o, fix);
         if let Some(g) = c.hud.gate_sel.filter(|g| g.0 == id).and_then(|(_, cell)| d.gates.iter().find(|g| g.cell == cell)) {
             works::gate_row(u, s, id, g, d.pond.as_ref().map(|p| p.level), true, Ok(()));

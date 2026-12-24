@@ -136,6 +136,8 @@ pub struct Msg { pub icon: Option<(Icon, Color)>, pub icon2: Option<(Icon, Color
 
 #[derive(Resource, Default)]
 pub struct HudState {
+    probe: Option<world::Probe>,
+    capacity_detail: Option<(sim::ponds::PondId, usize)>,
     pub open_badge: Option<String>,
     pub snoozed: HashMap<sim::hud::ProblemKind, f64>,
     pub snooze_instance: u64,
@@ -266,6 +268,9 @@ pub enum HudAction {
     ConfirmLine,
     ToggleLenses,
     SetLens(MapLens),
+    TraceRaft(BuildingId, Option<BuildingId>),
+    TraceSpill(Cell),
+    Capacity(sim::ponds::PondId, usize),
     PathsOnly(Option<Job>),
     EcologyOnly(sim::fields::Species),
     Span(Span),
@@ -567,7 +572,7 @@ impl Plugin for HudPlugin {
             .init_resource::<PointerOverPin>().init_resource::<CursorUi>().init_resource::<MapLens>()
             .init_resource::<MenuOpen>().init_resource::<Tips>()
             .init_resource::<Pops>().init_resource::<Floods>().init_resource::<LastProblems>()
-            .init_resource::<elevation::Contours>().init_resource::<world::WaterContours>().init_resource::<DamSettle>().init_resource::<scrollbar::ScrollDrag>()
+            .init_resource::<elevation::Contours>().init_resource::<world::WaterContours>().init_resource::<world::RaftRouteCache>().init_resource::<DamSettle>().init_resource::<scrollbar::ScrollDrag>()
             .insert_resource(RefreshTimer(Timer::from_seconds(REFRESH_SECS, TimerMode::Repeating)))
             .add_systems(Startup, (spawn_hosts, ui::spawn_tip_hosts, setup_minimap))
             .add_systems(Update, (notice_wolf, notice_buildings, notice_floods))
@@ -775,6 +780,7 @@ fn refresh_fast(
     scale: Res<UiScale>, menu: Res<MenuOpen>, (lens, active_lens): (Res<MapLens>, Res<ActiveLens>), sel: Res<Selection>,
     (windows, pops, problems, time, wolf_drawn, orbit, beaver_drawn): (Query<&Window, With<bevy::window::PrimaryWindow>>, Res<Pops>, Res<LastProblems>, Res<Time>, Option<Res<crate::entities_render::WolfDrawn>>, Res<crate::camera::OrbitCamera>, Option<Res<crate::entities_render::BeaverDrawn>>),
     mut hosts: Query<(Entity, &Panel, &mut Mounted)>,
+    mut routes: ResMut<world::RaftRouteCache>,
 ) {
     let s = &sim.0;
     for (e, p, mut m) in &mut hosts {
@@ -810,7 +816,7 @@ fn refresh_fast(
             }
             _ => match cams.single() {
                 Ok((cam, gt)) => {
-                    let mut tree = world::water_labels(s, cam, gt, scale.0, hover.cell(), &orbit, active_lens.0);
+                    let mut tree = world::water_labels(s, cam, gt, scale.0, hover.cell(), &orbit, active_lens.0, &mut routes);
                     let pins = world::markers(s, beaver_drawn.as_deref(), cam, gt, scale.0, &hud, *sel, &problems.0, &pops.0, time.elapsed_secs(), wolf_drawn.as_ref().and_then(|w| w.at(sim::predators::nearest_seen(s)?.id)));
                     let pin_xy: Vec<(f32, f32)> = pins.iter().filter_map(|p| match (p.node.left, p.node.top) { (Val::Px(x), Val::Px(y)) => Some((x + 17.0, y + 17.0)), _ => None }).collect();
                     for lbl in &mut tree {
@@ -821,6 +827,9 @@ fn refresh_fast(
                         }
                     }
                     tree.extend(pins);
+                    if let Some(probe) = &hud.probe {
+                        probe.draw(s, cam, gt, scale.0, active_lens.0, &mut tree);
+                    }
                     tree
                 }
                 Err(_) => Vec::new(),

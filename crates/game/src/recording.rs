@@ -24,7 +24,7 @@ pub fn end_reason(s: &sim::SimState) -> Option<&'static str> {
 #[derive(Resource)]
 pub(crate) struct Movie {
     path: PathBuf,
-    encoder: Option<Child>,
+    encoder: Option<Encoder>,
     start: Option<f64>,
     frames: u64,
     pending: bool,
@@ -57,6 +57,36 @@ fn encode(path: &PathBuf, format: bevy::render::render_resource::TextureFormat) 
     ]).arg(path).stdin(Stdio::piped()).spawn().expect("FFmpeg with libx264 required")
 }
 
+struct Encoder {
+    queue: std::sync::mpsc::SyncSender<(u64, Vec<u8>)>,
+    worker: std::thread::JoinHandle<bool>,
+}
+
+impl Encoder {
+    fn start(mut child: Child) -> Self {
+        let (queue, frames) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(2);
+        let worker = std::thread::spawn(move || {
+            let mut written = 0;
+            for (target, bytes) in frames {
+                while written < target {
+                    if child.stdin.as_mut().unwrap().write_all(&bytes).is_err() {
+                        let _ = child.wait();
+                        return false;
+                    }
+                    written += 1;
+                }
+            }
+            child.wait().is_ok_and(|s| s.success())
+        });
+        Self { queue, worker }
+    }
+
+    fn finish(self) -> bool {
+        drop(self.queue);
+        self.worker.join().unwrap_or(false)
+    }
+}
+
 fn capture(mut commands: Commands, mut movie: ResMut<Movie>, time: Res<Time<Real>>, sim: Res<Sim>) {
     let now = time.elapsed_secs_f64();
     let days = sim.0.time_days;
@@ -73,19 +103,22 @@ fn capture(mut commands: Commands, mut movie: ResMut<Movie>, time: Res<Time<Real
     commands.spawn(Screenshot::primary_window()).observe(move |event: On<ScreenshotCaptured>, mut movie: ResMut<Movie>, mut exit: MessageWriter<AppExit>| {
         movie.pending = false;
         let movie = &mut *movie;
-        let encoder = movie.encoder.get_or_insert_with(||encode(&movie.path, event.image.texture_descriptor.format));
+        let encoder = movie.encoder.get_or_insert_with(|| Encoder::start(encode(&movie.path, event.image.texture_descriptor.format)));
         let bytes = event.image.data.as_deref().unwrap_or_default();
         let mut reason = end;
-        while movie.frames < target {
-            if bytes.len() != 1280*720*4 || encoder.stdin.as_mut().unwrap().write_all(bytes).is_err() {
-                reason = Some("encoder_error");
-                break;
+        if bytes.len() != 1280*720*4 {
+            reason = Some("encoder_error");
+        } else {
+            use std::sync::mpsc::TrySendError;
+            match encoder.queue.try_send((target, bytes.to_vec())) {
+                Ok(()) => movie.frames = target,
+                Err(TrySendError::Full(_)) => return,
+                Err(TrySendError::Disconnected(_)) => reason = Some("encoder_error"),
             }
-            movie.frames += 1;
         }
         if let Some(reason) = reason {
             movie.pending = true;
-            let ok = encoder.wait().is_ok_and(|s| s.success()) && reason != "encoder_error";
+            let ok = movie.encoder.take().unwrap().finish() && reason != "encoder_error";
             let year = sim::calendar::Date::at(days).year;
             let reason = if ok { reason } else { "encoder_error" };
             let json = format!(r#"{{"elapsed_seconds":{elapsed:.3},"elapsed_days":{days:.4},"year":{year},"end_reason":"{reason}","frames":{}}}"#, movie.frames);

@@ -172,7 +172,7 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
     u.row(6.0, |r| {
         r.small_button(Some(Icon::Pond), Some("Draw new pond district"), Some(HudAction::DrawDistrict(None)),
             Tip::name("Separate a local economy").line("Families follow their lodge", "Stores follow their centre"), Small::Idle);
-        r.text("Select a pond name to manage its district", 11.0, MUTED);
+        r.text("Select a name to manage its district or Pop / Cap to inspect housing", 11.0, MUTED);
     });
     let goods: Vec<Good> = Good::all().filter(|&g| {
         super::panels::staple(g) || infos.iter().any(|p| {
@@ -215,7 +215,7 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
                 };
                 name.action(HudAction::ManagePond(pid)).tip(tip);
                 r.text(format!("{}", p.water_cells), 12.0, MUTED).style(|n| n.width = Val::Px(64.0));
-                r.bold(crowd_lbl, 12.0, ccol).style(|n| n.width = Val::Px(104.0));
+                r.bold(crowd_lbl, 12.0, ccol).action(HudAction::Capacity(pid, p.water_cells)).tip(Tip::name("Water capacity and household vacancies")).style(|n| n.width = Val::Px(104.0));
                 r.node(Node { width: Val::Px(136.0), flex_shrink: 0.0, overflow: Overflow::clip(), ..row_node(4.0) }, |x| {
                     match p.leader.and_then(|id| s.colony.beaver(id)) {
                         Some(lb) => {
@@ -234,6 +234,28 @@ fn ponds_tab(c: &Ctx, u: &mut Ui) {
                 r.pebble(Icon::Focus, 10.0, HudAction::GoTo(NoticeAt::Pond(pid)), Peb::Idle).tip(Tip::name("Locate pond"));
             });
             row.node.height = Val::Px(26.0);
+            if let Some((_, wet)) = c.hud.capacity_detail.filter(|&(id, _)| id == pid) {
+                use sim::ponds::{BASE_POND_CAP, CELLS_PER_BEAVER};
+                let empty = super::colony::empty_lodges(s);
+                let local = empty.iter().filter(|e| e.1 == pid).count();
+                let unfinished = s.buildings.buildings.iter().filter(|b| b.kind.is_home() && !b.is_complete() && sim::ponds::pond_of_building(s, b.id) == pid).count();
+                rows.bold(format!("Habitat {:.2} = {BASE_POND_CAP} base + {} wet cells / {CELLS_PER_BEAVER} · shown rounded", p.capacity, p.water_cells), 13.0, INK);
+                if wet != p.water_cells {
+                    rows.text(format!("Since opening · {wet} → {} wet cells · {:+.2} habitat capacity", p.water_cells, (p.water_cells as f32 - wet as f32) / CELLS_PER_BEAVER), 12.0, WATER);
+                }
+                rows.text("Crowding hurts mood, work, rest and conception. Expand flooded area or redraw the district to include more water.", 12.0, MUTED);
+                rows.bold(format!("Empty completed lodges · {local} here · {} colony-wide · {unfinished} unfinished here", empty.len()), 13.0, INK);
+                rows.text("Age / move-out age below. Single adults leaving parents need an empty lodge anywhere in the colony or they leave.", 12.0, MUTED);
+                for lodge in &p.lodges {
+                    let residents: Vec<_> = s.colony.beavers.iter().filter(|b| b.lodge == Some(*lodge)).map(|b| {
+                        if b.mate.is_none() && s.colony.lives_with_parent(b) {
+                            format!("{} (age {:.1} / {})", b.name, b.age_years(), sim::colony::LEAVE_HOME_AGE_YEARS)
+                        } else { b.name.clone() }
+                    }).collect();
+                    let label = if residents.is_empty() { "Vacant".into() } else { format!("Occupied · {}", residents.join(", ")) };
+                    rows.text(format!("Lodge #{} · {label}", lodge.0), 12.0, INK).action(HudAction::GoTo(NoticeAt::Building(*lodge)));
+                }
+            }
         }
     });
 }
@@ -668,9 +690,9 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                     if !b.is_complete() {
                         r.text("Under construction", 11.0, WARN);
                     } else if docks.is_empty() {
-                        r.bold("No deep water", 11.0, WARN);
+                        r.bold("No deep water ↗", 13.0, WARN).action(HudAction::TraceRaft(b.id, None));
                     } else if linked_ponds.is_empty() {
-                        r.text("No operating route", 11.0, MUTED);
+                        r.bold("No operating route ↗", 13.0, WARN).action(HudAction::TraceRaft(b.id, None));
                     } else {
                         let names: Vec<_> = linked_ponds.iter().map(|&p| sim::ponds::pond_label(s, p)).collect();
                         r.text(format!("Operating routes · {}", names.join(", ")), 11.0, GOOD);
@@ -732,7 +754,7 @@ fn rafts_view(c: &Ctx, u: &mut Ui) {
                         k.row(6.0, |r| {
                             r.icon(Icon::Blocked, 12.0, WARN);
                             r.text(format!("To {}:", sim::ponds::pond_name(s, sim::ponds::pond_of_building(s, other))), 11.0, MUTED);
-                            r.text(why, 11.0, WARN);
+                            r.bold(why, 12.0, WARN).action(HudAction::TraceRaft(b.id, Some(other)));
                         });
                     }
                 }

@@ -35,10 +35,10 @@ use std::collections::HashMap;
 
 pub use wolf::{AlarmSlaps, WolfDrawn};
 
-const TREE_LOD0_IN: f32 = 52.0;
-const TREE_LOD0_OUT: f32 = 64.0;
-const TREE_LOD1_IN: f32 = 142.0;
-const TREE_LOD1_OUT: f32 = 170.0;
+const TREE_LOD0_IN: f32 = 36.0;
+const TREE_LOD0_OUT: f32 = 46.0;
+const TREE_LOD1_IN: f32 = 100.0;
+const TREE_LOD1_OUT: f32 = 120.0;
 const STRUCT_FAR_IN: f32 = 185.0;
 const STRUCT_FAR_OUT: f32 = 210.0;
 const PLANT_FAR_IN: f32 = 38.0;
@@ -381,36 +381,27 @@ fn season_at_pos(pos: Vec3, phase: f32) -> Season {
 fn update_tree_lod(
     mut commands: Commands, season: Res<crate::terrain_render::Season>, canopy: Res<CanopyView>, models: Option<ResMut<Models>>, mut meshes: ResMut<Assets<Mesh>>,
     cam: Query<&GlobalTransform, With<MainCamera>>, sim: Res<crate::state::Sim>, hud: Option<Res<crate::hud::HudState>>,
-    hover: Option<Res<crate::hud::Hover>>, selection: Option<Res<crate::flow::Selection>>,
-    mut last: Local<Option<(IVec3, u32, bool, Option<IVec3>, Option<IVec3>)>>,
+    drawn: Option<Res<BeaverDrawn>>, selection: Option<Res<crate::flow::Selection>>,
+    mut last: Local<Option<(IVec3, u32, bool, Option<IVec3>)>>,
     mut trees: ParamSet<(Query<(), Added<TreeLod>>, Query<(Entity, &Transform, &mut TreeLod, &mut Mesh3d)>)>,
 ) {
     let (Some(mut models), Some(cam)) = (models, cam.iter().next()) else { return; };
     let c = cam.translation();
     let (l0_in, l0_out) = (TREE_LOD0_IN * TREE_LOD0_IN, TREE_LOD0_OUT * TREE_LOD0_OUT);
     let (l1_in, l1_out) = (TREE_LOD1_IN * TREE_LOD1_IN, TREE_LOD1_OUT * TREE_LOD1_OUT);
-    let mut clear = Vec::new();
-    let mut clear0 = None;
-    let mut clear1 = None;
-    if let Some(crate::flow::Selection::Site(id)) = selection.as_deref().copied() {
-        if let Some(b) = sim.0.buildings.building(id) {
-            let p = crate::flow::cell_world(&sim.0.height, (b.pos.0 as f32 + 0.5, b.pos.1 as f32 + 0.5));
-            clear.push(p);
-            clear0 = Some((p * 2.0).as_ivec3());
-        }
-    }
-    if hud.as_ref().is_some_and(|h| h.tool != crate::hud::Tool::None) {
-        if let Some(cell) = hover.and_then(|h| h.cell()) {
-            let p = crate::flow::cell_world(&sim.0.height, (cell.0 as f32 + 0.5, cell.1 as f32 + 0.5));
-            clear.push(p);
-            clear1 = Some((p * 2.0).as_ivec3());
-        }
-    }
-    let sig = ((c * 0.5).floor().as_ivec3(), (season.phase * 120.0) as u32, canopy.0, clear0, clear1);
+    use crate::flow::{Selection, cell_world};
+    let cut_all = canopy.0 || hud.is_some_and(|h| h.tool != crate::hud::Tool::None);
+    let subject = match selection.as_deref() {
+        Some(Selection::Site(id)) => sim.0.buildings.building(*id).map(|b| cell_world(&sim.0.height, b.centre())),
+        Some(Selection::Beaver(id)) => drawn.as_ref().and_then(|d| d.at(*id)),
+        _ => None,
+    };
+    let sig = ((c * 0.5).floor().as_ivec3(), (season.phase * 120.0) as u32, cut_all, subject.map(|p| (p * 2.0).as_ivec3()));
     if *last == Some(sig) && trees.p0().is_empty() {
         return;
     }
     *last = Some(sig);
+    let mut budget = 192;
     for (e, t, mut lod, mut mesh) in &mut trees.p1() {
         let d2 = t.translation.distance_squared(c);
         let want = match lod.lod {
@@ -419,14 +410,21 @@ fn update_tree_lod(
             _ => if d2 < l0_in { 0 } else if d2 < l1_in { 1 } else { 2 },
         };
         let tree_season = season_at_pos(t.translation, season.phase);
-        let cutaway = canopy.0 || (!clear.is_empty() && {
-            let (crown, r2) = (t.translation + Vec3::Y * 3.0 * t.scale.y, (1.4 * t.scale.x.max(t.scale.z)).powi(2));
-            clear.iter().any(|p| {
-                let ray = c - *p;
-                crown.distance_squared(*p + ray * ((crown - *p).dot(ray) / ray.length_squared().max(0.01)).clamp(0.0, 1.0)) < r2
-            })
+        let cutaway = cut_all || subject.is_some_and(|p| {
+            let crown = t.translation + Vec3::Y * 3.0 * t.scale.y;
+            let ray = c - p;
+            let k = ((crown - p).dot(ray) / ray.length_squared().max(0.01)).clamp(0.0, 1.0);
+            crown.distance_squared(p + ray * k) < (2.0 * t.scale.x.max(t.scale.z) + 2.2).powi(2)
         });
+        if cutaway && lod.cutaway { continue; }
         if (want, tree_season, cutaway) != (lod.lod, lod.season, lod.cutaway) {
+            if cutaway == lod.cutaway {
+                if budget == 0 {
+                    *last = None;
+                    continue;
+                }
+                budget -= 1;
+            }
             if (want == 2) != (lod.lod == 2) {
                 if want == 2 { commands.entity(e).insert(bevy::light::NotShadowCaster); }
                 else { commands.entity(e).remove::<bevy::light::NotShadowCaster>(); }

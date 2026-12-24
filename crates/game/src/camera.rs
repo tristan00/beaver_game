@@ -56,6 +56,7 @@ const SUN_SHADOWS: bool = true;
 fn spawn_camera(mut commands: Commands, orbit: Res<OrbitCamera>) {
     commands.spawn((
         Camera3d::default(),
+        Msaa::Off,
         bevy::light::cluster::ClusterConfig::None,
         Tonemapping::SomewhatBoringDisplayTransform,
         DebandDither::Enabled,
@@ -65,7 +66,7 @@ fn spawn_camera(mut commands: Commands, orbit: Res<OrbitCamera>) {
     ));
     commands.spawn((
         DirectionalLight { illuminance: 5_200.0, shadow_maps_enabled: SUN_SHADOWS, ..default() },
-        CascadeShadowConfigBuilder { num_cascades: 4, minimum_distance: 1.0, maximum_distance: 380.0, first_cascade_far_bound: 28.0, overlap_proportion: 0.25 }.build(),
+        CascadeShadowConfigBuilder { num_cascades: 2, minimum_distance: 1.0, maximum_distance: 135.0, first_cascade_far_bound: 28.0, overlap_proportion: 0.25 }.build(),
         Transform::from_xyz(-70.0, 90.0, -45.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.insert_resource(GlobalAmbientLight { brightness: crate::terrain_render::AMBIENT_LUX, ..default() });

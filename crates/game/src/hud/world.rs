@@ -447,7 +447,120 @@ fn water_anchor(cells: &[Cell]) -> Option<Cell> {
     cells.iter().copied().min_by(|a, b| ((a.0 as f32 - cx).powi(2) + (a.1 as f32 - cy).powi(2)).total_cmp(&((b.0 as f32 - cx).powi(2) + (b.1 as f32 - cy).powi(2))))
 }
 
-pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale: f32, hover: Option<Cell>, orbit: &crate::camera::OrbitCamera, active_lens: MapLens) -> Vec<VNode> {
+pub(super) struct Probe {
+    instance: u64,
+    pub lens: MapLens,
+    pub cell: Cell,
+    label: &'static str,
+    initial: String,
+}
+
+fn depth_at(s: &sim::SimState, (x, y): Cell) -> f32 {
+    s.water.depth.get(x, y).copied().unwrap_or_default()
+}
+
+fn reading(s: &sim::SimState, cell: Cell, lens: MapLens) -> String {
+    use sim::raft_landing::{water_class, WaterClass, RAFT_DEPTH};
+    let d = depth_at(s, cell);
+    if lens == MapLens::Water { return format!("{d:.2} m deep"); }
+    let kind = match water_class(s, cell) {
+        WaterClass::Raftable => "Passable",
+        _ if sim::dams::built(s, cell) > 0.0 => "Dam",
+        WaterClass::Dry => "Land",
+        WaterClass::Frozen => "Ice",
+        WaterClass::Shallow if d >= RAFT_DEPTH => "Blocked surface",
+        WaterClass::Shallow => "Shallow",
+    };
+    format!("{kind} {d:.2} m")
+}
+
+impl Probe {
+    pub fn new(s: &sim::SimState, action: super::HudAction) -> Option<Self> {
+        use sim::raft_landing as raft;
+        let (lens, cell, label) = match action {
+            super::HudAction::TraceSpill(c) => (MapLens::Water, c, "Spill site"),
+            super::HudAction::TraceRaft(id, other) => {
+                let b = s.buildings.building(id)?;
+                let approach = |b| raft::approaches(s, b).filter(|&c| s.fog.explored(c))
+                    .max_by(|&a, &b| raft::raft_water(s, a).cmp(&raft::raft_water(s, b))
+                        .then_with(|| depth_at(s, a).total_cmp(&depth_at(s, b))));
+                let (cell, label) = if other.is_none() && raft::docks(s, b).is_empty() {
+                    (approach(b)?, "Landing approach")
+                } else {
+                    let peer = |o: &sim::buildings::Building| o.id != id && o.kind.docks_rafts() && o.is_complete()
+                        && other.is_none_or(|to| to == o.id) && sim::ponds::pond_of_building(s, id) != sim::ponds::pond_of_building(s, o.id);
+                    let mut peers = s.buildings.buildings.iter().filter(|o| peer(o));
+                    if let Some(o) = peers.clone().find(|o| raft::route_operational(s, id, o.id)) {
+                        (approach(b)?, if raft::route_staffed(s, id) || raft::route_staffed(s, o.id) { "Operating" } else { "Check rafter and balancing" })
+                    } else if let Some(c) = raft::potential_routes(s).iter().find_map(|r| {
+                        if r.from != id && r.to != id { return None; }
+                        if other.is_some_and(|to| to != r.from && to != r.to) { return None; }
+                        let dest = s.buildings.building(if r.from == id { r.to } else { r.from })?;
+                        let blocked = |c: &Cell| !raft::raft_water(s, *c) && !b.cells().chain(dest.cells()).any(|p| p == *c);
+                        let mut cells = r.cells.iter().copied();
+                        if r.from == id { cells.find(blocked) } else { cells.rfind(blocked) }
+                    }) {
+                        (c, "Route obstacle")
+                    } else if let Some(o) = peers.next() {
+                        if raft::docks(s, o).is_empty() { (approach(o)?, "Far landing approach") }
+                        else if !sim::stock::open_store(s, b) { (approach(b)?, "Landing closed") }
+                        else if !sim::stock::open_store(s, o) { (approach(o)?, "Far landing closed") }
+                        else if s.weather_now().ground_frozen() { (approach(b)?, "Frozen season") }
+                        else { (approach(b)?, "No connected channel found") }
+                    } else {
+                        (approach(b)?, "Need another pond’s landing")
+                    }
+                };
+                (MapLens::Rafts, cell, label)
+            }
+            _ => return None,
+        };
+        Some(Self { instance: s.instance, lens, cell, label, initial: reading(s, cell, lens) })
+    }
+
+    pub fn draw(&self, s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale: f32, lens: MapLens, out: &mut Vec<VNode>) {
+        if self.instance != s.instance || lens != self.lens { return; }
+        let (x, y) = self.cell;
+        let Ok(at) = cam.world_to_viewport(gt, cell_y(&s.height, self.cell, works_top(s, self.cell))) else { return };
+        let at = at / scale.max(0.01);
+        let mut ui = Ui::default();
+        let card = ui.col(2.0, |u| {
+            u.bold(format!("{} · {x}, {y}", self.label), 13.0, WARN);
+            let now = reading(s, self.cell, lens);
+            u.text(format!("Was {} → {now}", self.initial), 12.0, INK);
+            if lens == MapLens::Rafts {
+                u.text(format!("Rafts need {:.2} m · {} trips", sim::raft_landing::RAFT_DEPTH, s.run.raft_trips), 12.0, WATER);
+            }
+            u.bold("▼", 13.0, WARN);
+        });
+        card.node.position_type = PositionType::Absolute;
+        card.node.left = Val::Px(at.x - 132.0);
+        card.node.top = Val::Px(at.y - if lens == MapLens::Rafts { 81.0 } else { 64.0 });
+        card.node.width = Val::Px(264.0);
+        card.node.align_items = AlignItems::Center;
+        card.node.padding = UiRect::all(Val::Px(4.0));
+        card.skin(Skin::Plate).click_through();
+        out.extend(ui.nodes);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_tracks_original_cell() {
+    let mut s = crate::terrain_render::test_flat_sim(32);
+    let cell = (4, 16);
+    let i = 16 * 32 + 4;
+    s.water.depth[i] = 0.0;
+    let pin = Probe::new(&s, super::HudAction::TraceSpill(cell)).unwrap();
+    assert_eq!(pin.cell, cell);
+    assert_eq!(reading(&s, cell, MapLens::Rafts), "Land 0.00 m");
+    s.water.depth[i] = sim::raft_landing::RAFT_DEPTH * 0.75;
+    assert_eq!(pin.initial, "0.00 m deep");
+    assert_ne!(reading(&s, cell, pin.lens), pin.initial);
+    assert!(reading(&s, cell, MapLens::Rafts).starts_with("Shallow"));
+}
+
+pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale: f32, hover: Option<Cell>, orbit: &crate::camera::OrbitCamera, active_lens: MapLens, cache: &mut RaftRouteCache) -> Vec<VNode> {
     let (in_water, in_rafts) = (active_lens == MapLens::Water, active_lens == MapLens::Rafts);
     let cam_h = (orbit.eye().y - orbit.target.y).max(0.0);
     let name_alpha = if in_water || in_rafts { 1.0 } else if active_lens == MapLens::World && cam_h >= WATER_NAME_SHOW_HEIGHT {
@@ -455,7 +568,7 @@ pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale
     } else { 0.0 };
     if !in_water && !in_rafts && name_alpha <= 0.0 { return Vec::new(); }
     let n = s.height.width() as i32;
-    let depth = |c: Cell| s.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
+    let depth = |c| depth_at(s, c);
     let surface = |c: Cell| s.height.get(c.0, c.1).copied().unwrap_or(0.0) + depth(c);
     let wet = |c: Cell| depth(c) > sim::buildings::WET_DEPTH;
     let project_cell = |c: Cell, level: f32| cam.world_to_viewport(gt, cell_y(&s.height, c, level + 1.3)).ok().map(|v| v / scale.max(0.01));
@@ -535,7 +648,13 @@ pub fn water_labels(s: &sim::SimState, cam: &Camera, gt: &GlobalTransform, scale
         out.push(wrap);
     }
     if in_rafts {
-        let routes = sim::raft_landing::connected_routes(s);
+        let key = (s.instance, s.water.revision / 8, s.buildings.buildings.len(), s.fleet.rafts.len());
+        if cache.key != Some(key) {
+            cache.routes = sim::raft_landing::potential_routes(s);
+            cache.connected = sim::raft_landing::connected_routes(s);
+            cache.key = Some(key);
+        }
+        let routes = &cache.connected;
         let mut by_dir: std::collections::BTreeMap<(sim::ponds::PondId, sim::ponds::PondId), (sim::buildings::BuildingId, sim::buildings::BuildingId, Vec<(sim::buildings::Good, f32, u32)>)> = std::collections::BTreeMap::new();
         for f in sim::raft_landing::flow_edges(s) {
             let e = by_dir.entry((f.from_pond, f.to_pond)).or_insert((f.from, f.to, Vec::new()));
@@ -697,7 +816,7 @@ fn footprint_outline(g: &mut Gizmos, s: &sim::SimState, b: &sim::buildings::Buil
 }
 
 fn surface_y(s: &sim::SimState, c: Cell) -> Option<f32> {
-    let d = s.water.depth.get(c.0, c.1).copied().unwrap_or(0.0);
+    let d = depth_at(s, c);
     (d > 0.02).then(|| s.height.get(c.0, c.1).copied().unwrap_or(0.0) + d)
 }
 
@@ -913,7 +1032,7 @@ fn draw_currents(g: &mut Gizmos, s: &sim::SimState, (tx, ty): (f32, f32), distan
     }
 }
 
-#[derive(Default)]
+#[derive(Resource, Default)]
 pub struct RaftRouteCache {
     key: Option<(u64, u64, usize, usize)>,
     routes: Vec<sim::raft_landing::PotentialRoute>,
@@ -950,16 +1069,10 @@ fn draw_directed_route(g: &mut Gizmos, lift: &dyn Fn(Cell, f32) -> Vec3, cells: 
     }
 }
 
-fn draw_raft_lens(g: &mut Gizmos, s: &sim::SimState, cache: &mut RaftRouteCache) {
+fn draw_raft_lens(g: &mut Gizmos, s: &sim::SimState, cache: &RaftRouteCache) {
     let h = &s.height;
-    let key = (s.instance, s.water.revision / 8, s.buildings.buildings.len(), s.fleet.rafts.len());
-    if cache.key != Some(key) {
-        cache.routes = sim::raft_landing::potential_routes(s);
-        cache.connected = sim::raft_landing::connected_routes(s);
-        cache.key = Some(key);
-    }
     let lift = |c: Cell, dy: f32| {
-        let d = s.water.depth.get(c.0, c.1).copied().unwrap_or(0.0).max(0.0);
+        let d = depth_at(s, c).max(0.0);
         let g0 = s.height.get(c.0, c.1).copied().unwrap_or(0.0);
         cell_y(h, c, g0 + d + dy)
     };
@@ -1026,8 +1139,11 @@ fn draw_raft_lens(g: &mut Gizmos, s: &sim::SimState, cache: &mut RaftRouteCache)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Res<HudState>, hover: Res<Hover>, sel: Res<Selection>, active: Res<super::ActiveLens>, orbit: Res<crate::camera::OrbitCamera>, drawn: Option<Res<BeaverDrawn>>, mut water_contours: ResMut<WaterContours>, mut currents: Local<CurrentCache>, mut raft_cache: Local<RaftRouteCache>) {
+pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Res<HudState>, hover: Res<Hover>, sel: Res<Selection>, active: Res<super::ActiveLens>, orbit: Res<crate::camera::OrbitCamera>, drawn: Option<Res<BeaverDrawn>>, mut water_contours: ResMut<WaterContours>, mut currents: Local<CurrentCache>, raft_cache: Res<RaftRouteCache>) {
     let (s, h, lens) = (&sim.0, &sim.0.height, active.0);
+    if let Some(p) = hud.probe.as_ref().filter(|p| p.instance == s.instance && p.lens == lens) {
+        double_ring(&mut g, cell_y(h, p.cell, works_top(s, p.cell)), 0.72, 0.58, 0.05, WARN);
+    }
     let (tx, ty) = crate::flow::world_cell(h, orbit.target);
     let (utx, uty) = (tx.max(0.0) as usize, ty.max(0.0) as usize);
     if lens == MapLens::Water {
@@ -1047,7 +1163,7 @@ pub fn draw_world_overlay(mut g: Gizmos, time: Res<Time>, sim: Res<Sim>, hud: Re
             cell_outline(&mut g, h, d.cell, (depth > 0.03).then(|| h.get(d.cell.0, d.cell.1).copied().unwrap_or(0.0) + depth), Color::srgb(cr, cg, cb));
         }
     } else if lens == MapLens::Rafts {
-        draw_raft_lens(&mut g, s, &mut raft_cache);
+        draw_raft_lens(&mut g, s, &raft_cache);
     } else if lens == MapLens::Erosion {
         let [sr, sg, sb] = crate::terrain_render::EROSION_SCOUR_COL;
         let col = Color::srgb(sr, sg, sb);

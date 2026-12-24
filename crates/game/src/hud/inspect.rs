@@ -241,7 +241,7 @@ fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Buildin
     u.row(8.0, |r| {
         r.icon(Icon::Raft, 15.0, if docks.is_empty() { WARN } else { WATER });
         r.bold(format!("{active}/{} sailing", rafts.len()), 12.0, if docks.is_empty() { WARN } else { INK });
-        if docks.is_empty() { r.text("No deep water", 11.0, WARN); }
+        if docks.is_empty() { r.bold("No deep water ↗", 12.0, WARN).action(HudAction::TraceRaft(id, None)); }
     });
     for other in s.buildings.buildings.iter().filter(|o| o.is_complete() && o.kind.docks_rafts()
         && sim::ponds::pond_of_building(s, o.id) != pid) {
@@ -254,7 +254,7 @@ fn raft_section(c: &Ctx, u: &mut Ui, id: BuildingId, b: &sim::buildings::Buildin
         u.row(7.0, |r| {
             r.text(format!("{} · landing {}", sim::ponds::pond_label(s, sim::ponds::pond_of_building(s, other.id)), other.id.0), 11.0, INK);
             r.spacer();
-            r.text(status, 11.0, if connected { GOOD } else { WARN });
+            r.text(status, 11.0, if connected { GOOD } else { WARN }).action(HudAction::TraceRaft(id, Some(other.id)));
         });
     }
     for rf in &rafts {

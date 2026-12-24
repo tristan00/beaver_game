@@ -377,7 +377,8 @@ fn order(s: &mut sim::SimState, hud: &mut HudState, who: &[BeaverId], t: Selecti
 }
 
 pub(super) fn box_select(mut hud: ResMut<HudState>, sim: Res<Sim>, cams: Query<(&Camera, &GlobalTransform), With<MainCamera>>, scale: Res<UiScale>, keys: Res<ButtonInput<KeyCode>>, mut sel: ResMut<Selection>, drawn: Option<Res<crate::entities_render::BeaverDrawn>>) {
-    let Some((a, b)) = hud.box_done.take() else { return };
+    let Some((a, b)) = hud.box_done else { return };
+    hud.box_done = None;
     let Ok((cam, gt)) = cams.single() else { return };
     let (lo, hi) = (a.min(b), a.max(b));
     let s = &sim.0;
@@ -408,7 +409,8 @@ pub(super) fn box_select(mut hud: ResMut<HudState>, sim: Res<Sim>, cams: Query<(
 }
 
 pub(super) fn frame_camera(mut hud: ResMut<HudState>, sim: Res<Sim>, cams: Query<(&Camera, &GlobalTransform), With<MainCamera>>, windows: Query<&Window, With<PrimaryWindow>>, orbit: Res<crate::camera::OrbitCamera>, mut flow: ResMut<Flow>) {
-    let Some(p) = hud.frame_req.take() else { return };
+    let Some(p) = hud.frame_req else { return };
+    hud.frame_req = None;
     let (Ok((cam, gt)), Ok(w)) = (cams.single(), windows.single()) else { return };
     if let Some(t) = world::frame_target(cam, gt, Vec2::new(w.width(), w.height()), &sim.0, orbit.target, p) {
         flow.focus = Some(t);

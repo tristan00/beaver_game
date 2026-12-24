@@ -155,15 +155,19 @@ pub fn raft_water(sim: &SimState, c: Cell) -> bool {
 }
 
 pub fn docks(sim: &SimState, b: &Building) -> Vec<Cell> {
+    approaches(sim, b).filter(|&c| raft_water(sim, c)).collect()
+}
+
+pub fn approaches(sim: &SimState, b: &Building) -> impl Iterator<Item = Cell> {
     let cells: Vec<Cell> = b.cells().collect();
     let mut out: Vec<Cell> = cells
         .iter()
         .flat_map(|&(x, y)| [(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))])
-        .filter(|c| !cells.contains(c) && raft_water(sim, *c))
+        .filter(|c| !cells.contains(c) && sim.water.depth.get(c.0, c.1).is_some())
         .collect();
     out.sort();
     out.dedup();
-    out
+    out.into_iter()
 }
 
 pub fn route(sim: &SimState, from: Cell, to: &[Cell]) -> Option<Path> {

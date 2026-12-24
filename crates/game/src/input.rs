@@ -54,11 +54,15 @@ fn orbit_input(
     menu: Option<Res<crate::hud::MenuOpen>>,
     cam_cfg: Res<CameraSettings>,
     mut orbit: ResMut<OrbitCamera>,
+    selection: Option<Res<crate::flow::Selection>>,
     (flow, hud): (Option<ResMut<crate::flow::Flow>>, Option<ResMut<crate::hud::HudState>>),
 ) {
     if menu.as_ref().is_some_and(|m| m.0) {
         return;
     }
+    use crate::flow::Selection;
+    let placing = hud.as_ref().is_some_and(|h| h.tool != crate::hud::Tool::None);
+    let inspecting = matches!(selection.as_deref(), Some(Selection::Site(_) | Selection::Beaver(_)));
     let mut next = *orbit;
     if buttons.pressed(MouseButton::Middle) {
         next.yaw -= motion.delta.x * 0.006;
@@ -103,6 +107,10 @@ fn orbit_input(
             MouseScrollUnit::Pixel => scroll.delta.y / 40.0,
         };
         next.distance *= 0.9f32.powf(lines);
+    }
+    if placing || inspecting {
+        next.pitch = next.pitch.max(if placing { 0.85 } else { 0.56 });
+        next.distance = next.distance.max(if placing { 22.0 } else { 12.0 });
     }
     next.clamp();
     if next.yaw != orbit.yaw || next.pitch != orbit.pitch || next.distance != orbit.distance || next.target != orbit.target {
