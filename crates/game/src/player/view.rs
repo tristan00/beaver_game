@@ -18,6 +18,7 @@ pub struct Site {
 
 pub struct Host {
     pub at: Cell,
+    pub lodge: BuildingId,
     pub stocked: bool,
     pub spare: i32,
     pub capacity: (PondId, usize),
@@ -38,10 +39,12 @@ pub struct View<'a> {
     pub leaders: Vec<(PondId, BeaverId, i32, i32)>,
     pub alerts: Vec<(sim::hud::ProblemKind, Fix)>,
     pub divided: bool,
-    pub movers: Vec<BeaverId>,
+    pub movers: Vec<(BeaverId, String)>,
     pub vacant: usize,
+    pub pending: usize,
     pub capacity: Option<(PondId, usize)>,
     pub hosts: Vec<Host>,
+    pub habitats: Vec<String>,
     pub sailing: bool,
     pub trips: u32,
     pub link: Option<(BuildingId, BuildingId, bool)>,
@@ -85,20 +88,26 @@ impl<'a> View<'a> {
                     && s.colony.lives_with_parent(b)
                     && b.age_years() >= sim::colony::LEAVE_HOME_AGE_YEARS - 1.
             })
-            .map(|b| b.id)
+            .map(|b| (b.id, b.name.clone()))
             .collect();
-        let vacant = s
+        let empty: Vec<_> = s
             .buildings
             .buildings
             .iter()
             .filter(|b| b.is_home_ready() && !s.colony.beavers.iter().any(|x| x.lodge == Some(b.id)))
-            .count();
+            .map(|b| b.id)
+            .collect();
         let capacity = movers
             .first()
-            .and_then(|&id| ponds.iter().find(|p| p.id == sim::ponds::pond_of_beaver(s, id)))
+            .and_then(|(id, _)| ponds.iter().find(|p| p.id == sim::ponds::pond_of_beaver(s, *id)))
             .or_else(|| ponds.iter().max_by_key(|p| p.population))
             .map(|p| (p.id, p.water_cells));
-        let hosts = ponds
+        let habitats = ponds.iter().map(|p| {
+            let local = p.lodges.iter().filter(|id| empty.contains(id)).count();
+            format!("{}  {}/{:.0} residents, {} wet cells, {} workers, {local} vacant homes",
+                p.name, p.population, p.capacity, p.water_cells, p.workers)
+        }).collect();
+        let mut hosts: Vec<_> = ponds
             .iter()
             .filter(|p| p.workers > 0)
             .filter_map(|p| {
@@ -106,6 +115,7 @@ impl<'a> View<'a> {
                 let stocked =
                     Kind::home().row().cost.iter().all(|&(g, n)| sim::ponds::pond_stock(s, p.id, g).0.round() >= n);
                 Some(Host {
+                    lodge: b.id,
                     at: (b.centre().0 as usize, b.centre().1 as usize),
                     stocked,
                     spare: p.capacity.round() as i32 - p.population as i32,
@@ -113,6 +123,7 @@ impl<'a> View<'a> {
                 })
             })
             .collect();
+        hosts.sort_by_key(|h| (!h.stocked, -h.spare));
         let mut docks = s.buildings.buildings.iter().filter(|b| b.kind.docks_rafts() && b.is_complete());
         let link = docks.next().zip(docks.next()).and_then(|(a, b)| {
             (sim::ponds::pond_of_building(s, a.id) != sim::ponds::pond_of_building(s, b.id))
@@ -151,9 +162,11 @@ impl<'a> View<'a> {
         Self {
             state: s,
             movers,
-            vacant,
+            vacant: empty.len(),
+            pending: s.buildings.buildings.iter().filter(|b| b.kind.is_home() && !b.is_complete()).count(),
             capacity,
             hosts,
+            habitats,
             link,
             sailing: s.fleet.rafts.iter().any(|r| r.hauler.is_some()),
             trips: s.run.raft_trips,
@@ -165,6 +178,28 @@ impl<'a> View<'a> {
             alerts,
             divided: !s.ponds.districts.is_empty(),
         }
+    }
+
+    pub fn in_district(&self, c: Cell, pond: PondId) -> bool {
+        self.state.ponds.districts.iter().all(|(&id, area)| area.contains(c) == (id == pond))
+    }
+
+    pub fn district_name(&self, id: PondId) -> String {
+        sim::ponds::pond_label(self.state, id)
+    }
+
+    pub fn outcome(&self, id: BeaverId, name: &str, journal: &[crate::hud::Notice], since: f64) -> String {
+        let colony = &self.state.colony;
+        if let Some(b) = colony.beaver(id) {
+            let home = b.lodge.map_or_else(|| "no lodge".into(), |l| format!("Lodge #{}", l.0));
+            let mate = b.mate.and_then(|m| colony.beaver(m)).map_or(String::new(), |m| format!(" with {}", m.name));
+            let pond = self.district_name(sim::ponds::pond_of_beaver(self.state, id));
+            return format!("{}  {home}{mate}  /  {pond}", b.name);
+        }
+        journal.iter().rev().find(|n| {
+            n.day >= since && matches!(n.group.as_deref(), Some("dispersed" | "left" | "starved" | "froze" | "injury" | "exhaustion" | "old_age" | "predator"))
+                && n.text.strip_prefix(name).is_some_and(|s| s.starts_with(' '))
+        }).map_or_else(|| format!("{name} absent, cause unconfirmed"), |n| n.text.clone())
     }
 
     pub fn stock(&self, key: &str) -> i32 {

@@ -101,6 +101,7 @@ fn start(
 
 enum Move {
     Build(Kind, Cell, Cell),
+    Lodge(Cell, Option<(PondId, usize)>, String),
     Adjust(PondId, Job, i32),
     Repair(BuildingId),
     Balance(BuildingId),
@@ -111,7 +112,7 @@ enum Move {
     Leader(PondId, BeaverId),
     Visit(NoticeAt, MapLens),
     Ledger(LedgerTab),
-    Housing(Option<(PondId, usize)>, bool),
+    Housing(Option<(PondId, usize)>, Vec<(BeaverId, String)>),
     Routes(BuildingId, BuildingId, Option<BuildingId>, Option<(Cell, Cell)>),
 }
 
@@ -119,11 +120,14 @@ type Steps = std::collections::VecDeque<(f32, Step)>;
 
 #[derive(Default)]
 struct Playback {
+    last_review: f64,
+    caption: Option<Entity>,
     pilot: pilot::Pilot,
     next: f32,
     steps: Steps,
 }
 enum Step {
+    Note(String),
     Button(H),
     Show(H),
     Place(Kind, Cell, Cell),
@@ -137,14 +141,20 @@ fn focus(a: Cell, b: Cell) -> H {
     H::GoTo(NoticeAt::Spot(((a.0 + b.0) as f32 * 0.5 + 0.5, (a.1 + b.1) as f32 * 0.5 + 0.5)))
 }
 
-fn place(q: &mut Steps, k: Kind, a: Cell, b: Cell) {
-    q.extend([(1.6, Step::Place(k, a, b)), (0.4, Step::Mouse(a, true)), (1.6, Step::Mouse(b, false))]);
+fn place(q: &mut Steps, k: Kind, a: Cell, b: Cell, note: Option<String>) {
+    q.push_back((1.6, Step::Place(k, a, b)));
+    if let Some(text) = note {
+        q.push_back((6., Step::Note(text)));
+    }
+    q.extend([(0.4, Step::Mouse(a, true)), (1.6, Step::Mouse(b, false))]);
     if a != b {
         q.push_back((1.8, Step::Button(H::ConfirmLine)));
     }
 }
 
 fn play(
+    mut commands: Commands,
+    journal: Res<hud::Notices>,
     time: Res<Time<Real>>,
     sim: Res<Sim>,
     problems: Res<hud::LastProblems>,
@@ -167,7 +177,21 @@ fn play(
     }
     if let Some((delay, step)) = p.steps.pop_front() {
         p.next = now + delay;
+        if let Some(entity) = p.caption.take() {
+            commands.entity(entity).despawn();
+        }
         match step {
+            Step::Note(text) => {
+                p.caption = Some(commands.spawn((
+                    Text::new(text), hud::font(16., true), TextColor(Color::WHITE),
+                    Node {
+                        position_type: PositionType::Absolute, left: percent(20), top: percent(13),
+                        width: percent(60), padding: UiRect::all(px(10)), ..default()
+                    },
+                    GlobalZIndex(1100), BackgroundColor(Color::srgb(0.06, 0.13, 0.15)),
+                    bevy::ui::FocusPolicy::Pass, Pickable::IGNORE,
+                )).id());
+            }
             Step::Show(b) => out.push(b),
             Step::Place(k,a,b) => {
                 point.0 = Some(a);
@@ -223,16 +247,17 @@ fn play(
         }
     };
     match action {
-        Move::Build(k, a, b) => {
-            p.next = now;
-            if k.is_home()
-                && let Some(host) = pilot::Pilot::host(&view)
-            {
-                out.push(H::Pause);
-                ponds(q, Some(host.capacity));
+        Move::Lodge(a, capacity, note) => {
+            out.push(H::Pause);
+            if capacity.is_some() {
+                ponds(q, capacity);
                 q.push_back((0.3, Show(H::Overlay(None))));
             }
-            place(q, k, a, b);
+            place(q, Kind::home(), a, a, Some(note));
+        }
+        Move::Build(k, a, b) => {
+            p.next = now;
+            place(q, k, a, b, None);
         }
         Move::District(a, b) => {
             out.extend([focus(a, b), H::DrawDistrict(None)]);
@@ -293,10 +318,25 @@ fn play(
             q.push_back((3., Show(H::Overlay(Some(Overlay::Colony(ColonyTab::Pairing))))));
             q.push_back((4., Show(ledger(LedgerTab::Lodges))));
             ponds(q, capacity);
-            if moved {
+            if !moved.is_empty() {
                 q.push_back((0.3, Show(H::Overlay(None))));
                 q.push_back((5., Show(H::Journal(true))));
+                for page in moved.chunks(4) {
+                    let lines = page.iter()
+                        .map(|(id, name)| view.outcome(*id, name, &journal.0, p.last_review))
+                        .collect::<Vec<_>>();
+                    q.push_back((7., Note(format!("Pilot household check  /  {} completed vacancies left\n{}", view.vacant, lines.join("\n")))));
+                }
                 q.push_back((0.3, Show(H::Journal(false))));
+            }
+            p.last_review = journal.1;
+            for page in view.movers.chunks(6) {
+                let names = page.iter().map(|m| m.1.as_str()).collect::<Vec<_>>().join(", ");
+                q.push_back((5., Note(format!("Pilot forecast at age {}  /  up to {} homes\n{} completed vacancies colony-wide, {} unfinished\n{names}",
+                    sim::colony::LEAVE_HOME_AGE_YEARS, view.movers.len(), view.vacant, view.pending))));
+            }
+            for page in view.habitats.chunks(4) {
+                q.push_back((5., Note(format!("Pilot habitat check  /  include more wet cells to ease crowding\n{}", page.join("\n")))));
             }
         }
         Move::Routes(a, b, shallow, cut) => {
@@ -309,7 +349,7 @@ fn play(
             q.push_back((3., Show(H::GoTo(NoticeAt::Building(a)))));
             q.push_back((4., Button(H::TraceRaft(a, Some(b)))));
             if let Some((x, y)) = cut {
-                place(q, Kind::of("Canal"), x, y);
+                place(q, Kind::of("Canal"), x, y, None);
             }
         }
     }

@@ -12,7 +12,7 @@ pub struct Pilot {
     stalled: HashMap<BuildingId, (i32, usize)>,
     rest: HashMap<&'static str, usize>,
     visits: usize,
-    cohort: Vec<BeaverId>,
+    cohort: Vec<(BeaverId, String)>,
     vacant: usize,
     route: Option<(bool, bool, bool)>,
     trials: HashSet<Cell>,
@@ -61,15 +61,14 @@ impl Pilot {
         {
             return m;
         }
-        let pending = v.sites.iter().filter(|b| b.kind.is_home() && b.working).count();
         let demand = (v.movers.len() + usize::from(v.candidate().is_some())).max(usize::from(alert(Alert::NoFreeLodge)));
-        let moved = self.cohort.iter().any(|id| !v.movers.contains(id));
         if self.cohort != v.movers || !v.movers.is_empty() && self.vacant != v.vacant {
-            self.cohort.clone_from(&v.movers);
+            let mut moved = std::mem::replace(&mut self.cohort, v.movers.clone());
+            moved.retain(|(id, _)| !v.movers.iter().any(|m| m.0 == *id));
             self.vacant = v.vacant;
             return Move::Housing(v.capacity, moved);
         }
-        if demand > v.vacant + pending
+        if demand > v.vacant + v.pending
             && active < 2
             && let Some(m) = self.build(v, home, "Lodge")
         {
@@ -106,7 +105,7 @@ impl Pilot {
                 wants.insert(1, "Forager");
             }
             if operating {
-                wants.insert(if hungry || pending > 0 { wants.len() } else { 1 }, "Rafter");
+                wants.insert(if hungry || v.pending > 0 { wants.len() } else { 1 }, "Rafter");
             }
             if alert(Alert::Wolf) {
                 wants.push("Sentry");
@@ -179,7 +178,7 @@ impl Pilot {
         {
             return m;
         }
-        if active < 2 && (demand <= v.vacant || pending == 0) {
+        if active < 2 && (demand <= v.vacant || v.pending == 0) {
             let mut goals = vec![];
             if count("Stockpile") < 2 && (v.stock("Sticks") >= 18 || food >= 18) {
                 goals.push("Stockpile");
@@ -329,23 +328,44 @@ impl Pilot {
         None
     }
 
-    pub fn host<'a>(v: &'a View) -> Option<&'a super::view::Host> {
-        v.hosts.iter().max_by_key(|h| (h.stocked, h.spare))
-    }
-
     fn build(&mut self, v: &View, home: Cell, key: &'static str) -> Option<Move> {
         let k = Kind::of(key);
         if self.rest.contains_key(key) || !v.available(k) {
             return None;
         }
         self.rest.insert(key, 5);
+        let nearby = |home: Cell| {
+            let mut cells: Vec<_> = (home.0.saturating_sub(28)..=home.0 + 28)
+                .flat_map(|x| (home.1.saturating_sub(28)..=home.1 + 28).map(move |y| (x, y)))
+                .filter(|&p| v.water(p).is_some())
+                .collect();
+            cells.sort_by_key(|&c| distance(c, home));
+            cells
+        };
+        if k.is_home() {
+            let target = v.movers.get(v.vacant + v.pending).map_or_else(|| {
+                if !v.sites.iter().any(|b| b.kind.is_home()) { "founding family" }
+                else if v.candidate().is_some() { "joining household" }
+                else { "next household" }
+            }, |m| m.1.as_str());
+            for index in 0..v.hosts.len().max(1) {
+                let host = v.hosts.get(index);
+                let anchor = host.map_or(home, |h| h.at);
+                let Some(at) = nearby(anchor).into_iter().find(|&c| {
+                    host.is_none_or(|h| v.in_district(c, h.capacity.0)) && v.site(k, c)
+                }) else { continue };
+                let pond = host.map_or_else(|| "Founding area".into(), |h| v.district_name(h.capacity.0));
+                let reason = host.map_or_else(|| "Near the starting camp on explored buildable ground".into(), |h| {
+                    let supplies = if h.stocked { "materials ready" } else { "materials short" };
+                    format!("Near Lodge #{} for local labor, {supplies}, capacity minus residents {:+}", h.lodge.0, h.spare)
+                });
+                let note = format!("Pilot plan for {target}  /  {pond} ({}, {})\n{reason}\nPrefer stocked districts, then spare habitat. Homes add no habitat.", at.0, at.1);
+                return Some(Move::Lodge(at, host.map(|h| h.capacity), note));
+            }
+            return None;
+        }
+        let cells = nearby(home);
         let attempt = self.attempts.entry(k).or_default();
-        let home = if k.is_home() { Self::host(v).map_or(home, |h| h.at) } else { home };
-        let mut cells: Vec<_> = (home.0.saturating_sub(28)..=home.0 + 28)
-            .flat_map(|x| (home.1.saturating_sub(28)..=home.1 + 28).map(move |y| (x, y)))
-            .filter(|&p| v.water(p).is_some())
-            .collect();
-        cells.sort_by_key(|&c| distance(c, home));
         let result = if k.docks_rafts() {
             let first = v.sites.iter().find(|s| s.kind.docks_rafts());
             let mut water = HashSet::new();
@@ -432,19 +452,44 @@ mod tests {
         for b in &mut s.colony.beavers[2..] {
             b.age_days = 1.5 * sim::calendar::YEAR_DAYS as f32;
         }
+        s.colony.beavers[2].name = "Quartz".into();
+        s.colony.beavers[3].name = "Shingle".into();
+        s.fog.reveal((12., 12.), 15.);
         let mut pilot = Pilot::default();
         let v = View::new(&s, &[]);
-        assert_eq!((v.movers.len(), v.vacant), (2, 0));
-        assert!(matches!(pilot.decide(&v), Move::Housing(_, false)));
+        assert_eq!((v.movers.len(), v.vacant, v.pending), (2, 0, 1));
+        assert!(matches!(pilot.decide(&v), Move::Housing(_, changed) if changed.is_empty()));
+        assert!(matches!(pilot.decide(&v), Move::Lodge(at, _, note) if v.site(home, at) && note.contains("Shingle")));
         s.buildings.buildings[1].status = Status::Complete;
         let v = View::new(&s, &[]);
         assert_eq!(v.vacant, 1);
-        assert!(matches!(pilot.decide(&v), Move::Housing(_, false)));
+        assert!(matches!(pilot.decide(&v), Move::Housing(_, changed) if changed.is_empty()));
         s.colony.beavers[2].lodge = Some(BuildingId(2));
         s.colony.beavers.pop();
         let v = View::new(&s, &[]);
         assert_eq!((v.movers.len(), v.vacant), (0, 0));
-        assert!(matches!(pilot.decide(&v), Move::Housing(_, true)));
+        let Move::Housing(_, changed) = pilot.decide(&v) else { panic!() };
+        assert_eq!(changed.len(), 2);
+        let mut log = crate::hud::Notices::default();
+        log.push_grouped(vec![], "Shingle left · no free lodge", 0., None, "dispersed");
+        assert!(v.outcome(changed[0].0, &changed[0].1, &log.0, 0.).contains("Quartz  Lodge #2"));
+        let missing = |since| v.outcome(changed[1].0, &changed[1].1, &log.0, since);
+        assert_eq!(missing(0.), "Shingle left · no free lodge");
+        assert!(missing(1.).contains("unconfirmed"));
+        log.1 = 2.;
+        log.push_grouped(vec![], "Shingle starved", 0., None, "starved");
+        assert_eq!(v.outcome(changed[1].0, &changed[1].1, &log.0, 1.), "Shingle starved");
+    }
+
+    #[test]
+    fn housing_respects_drawn_district_edges() {
+        let mut s = crate::terrain_render::test_flat_sim(32);
+        let pond = sim::ponds::PondId(1);
+        s.ponds.districts.insert(pond, sim::work::Area { min: (4, 4), max: (10, 10) });
+        let v = View::new(&s, &[]);
+        assert!(v.in_district((10, 8), pond));
+        assert!(!v.in_district((11, 8), pond));
+        assert!(!v.in_district((10, 8), sim::ponds::PondId(2)));
     }
 
     #[test]
