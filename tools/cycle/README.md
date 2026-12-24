@@ -4,7 +4,15 @@ From clean local master, use Python 3.11+, Rust, Git, an interactive graphics se
 
     python -B tools/cycle/run.py
 
-The default adapter starts a new ephemeral Codex process per assignment. Set BEAVER_AGENT to a JSON argv array for any noninteractive CLI that takes the assignment on stdin, runs in the supplied directory, and returns the final report on stdout. For example, use ["claude","-p"] with appropriate local permissions. Allow web access only for reference research. For a GUI agent, use the generated .prompt.txt files in new sessions with the indicated working directories. Save each completed response as the matching .md without the completion marker, then resume. The workflow depends on filesystem handoffs, independent sessions, shell, image inspection and research access.
+The default adapter starts a new ephemeral Codex process per assignment. Set BEAVER_AGENT to a JSON argv array for any noninteractive CLI that takes the assignment on stdin, runs in the supplied directory, and returns the final report on stdout. For example, use ["claude","-p"] with appropriate local permissions. Allow web access only for reference research. The workflow depends on filesystem handoffs, independent sessions, shell, image inspection and research access.
+
+## Progress and recovery
+
+Read BeaverCycles/status.json for the active stage, attempt, heartbeat and failure details. The runner updates it every 15 seconds during worker execution. A stale timestamp can indicate an interrupted runner. Windows shows a local desktop alert on terminal errors. The runner does not send remote notifications.
+
+Implementation workers return READY_FOR_CAPTURE after build and focused checks. Only the later video reviewer judges gameplay acceptance. All other workers return COMPLETE. Failed handoffs trigger a fresh worker with the specific error, up to three attempts per stage. Implementation retries inspect existing edits and recheck the build. A worker exceeding 20 minutes without log, output or video growth, 90 minutes total, or five hours total for a recording is terminated and retried.
+
+Each accepted implementation is committed before its report becomes a resume checkpoint. Never fabricate a report to advance a failed stage. Preserve the branch, fix the underlying execution problem and resume using the command below. Retry attempts and gameplay kickbacks have separate limits.
 
 The sibling BeaverCycles directory (override BEAVER_ARCHIVE) holds permanent reports, prompts, logs and the fixed library. Only managed play-0 through play-3 recordings in numeric cycle folders are pruned, oldest first, to retain twelve. Upgrading the dataset is an owner decision. No automatic refresh. Never edit AGENTS.md, GAME_DESIGN.md or docs/IDENTITY.md during a cycle.
 
